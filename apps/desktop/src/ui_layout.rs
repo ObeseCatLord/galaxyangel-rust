@@ -302,8 +302,8 @@ fn resolve_in(dir: &Path, tables: &HubArchive) -> Result<Vec<ResolvedWindow>, Ui
             dir.display()
         ))
     })?;
-    let base = Iidx::parse(&base_raw)
-        .map_err(|e| UiError::BadTable(format!("{BASE_TABLE}: {e}")))?;
+    let base =
+        Iidx::parse(&base_raw).map_err(|e| UiError::BadTable(format!("{BASE_TABLE}: {e}")))?;
     let adv_ptr = base.get_str("TEX32", "ADV").ok_or_else(|| {
         UiError::BrokenChain(format!("{BASE_TABLE} 里没有 TEX32.ADV（段或键缺失）"))
     })?;
@@ -315,26 +315,22 @@ fn resolve_in(dir: &Path, tables: &HubArchive) -> Result<Vec<ResolvedWindow>, Ui
         ))
     })?;
     let adv_raw = {
-        let arch = HubArchive::open(dir, adv_pak).map_err(|e| {
-            UiError::NoTable(format!("打开 gadat{adv_pak:03}.pak 失败: {e}"))
-        })?;
+        let arch = HubArchive::open(dir, adv_pak)
+            .map_err(|e| UiError::NoTable(format!("打开 gadat{adv_pak:03}.pak 失败: {e}")))?;
         read_named(&arch, adv_file).ok_or_else(|| {
             UiError::BrokenChain(format!(
                 "gadat{adv_pak:03}.pak 里没有 {adv_file}（TEX32.ADV 指向它）"
             ))
         })?
     };
-    let adv = Iidx::parse(&adv_raw)
-        .map_err(|e| UiError::BadTable(format!("{adv_file}: {e}")))?;
+    let adv = Iidx::parse(&adv_raw).map_err(|e| UiError::BadTable(format!("{adv_file}: {e}")))?;
     // Adv.tbl 的 PATH 前缀（`dat\gadat032.pak+`），其后的值都接在它后面
     let adv_prefix = adv.get_str("ADV", "PATH").unwrap_or_default();
 
     // ---- 第二层 b：map.tbl，`TIME_WIN` / `SEMICOLON` 只在这里 ----
     // 这张表读不到不算致命：其余 8 个窗口仍然可用。
     let map_raw = read_named_any(dir, tables, MAP_TABLE);
-    let map = map_raw
-        .as_ref()
-        .and_then(|raw| Iidx::parse(raw).ok());
+    let map = map_raw.as_ref().and_then(|raw| Iidx::parse(raw).ok());
     let map_prefix = map
         .as_ref()
         .and_then(|t| t.get_str("ADV", "PATH"))
@@ -399,15 +395,26 @@ pub fn resolve_chain(dir: &Path) -> Result<Vec<ResolvedWindow>, UiError> {
 /// 大小写不影响 hash；但换色深/换语言版时文件名可能整套变，扫描更稳。
 fn load_resource(dir: &Path, pak: Option<u32>, file: &str) -> Result<LoadedTexture, LoadError> {
     match pak {
-        Some(p) => {
-            assets::load_texture_from_pak(dir, p, file).or_else(|_| assets::load_texture_from(dir, file))
-        }
+        Some(p) => assets::load_texture_from_pak(dir, p, file)
+            .or_else(|_| assets::load_texture_from(dir, file)),
         None => assets::load_texture_from(dir, file),
     }
 }
 
+/// 绘制顺序策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DrawOrder {
+    /// 按 `docs/16` §2 的固定层次（`BS_WIN` 垫底、`SEMICOLON` 压顶）。
+    ///
+    /// 默认用这个：10 个窗口一屏可见，才验证得了布局。理由见 [`DRAW_ORDER`]。
+    #[default]
+    Layered,
+    /// 按 T32 头里的 `priority` 升序（**会互相遮挡**，仅用于对照实测）。
+    Priority,
+}
+
 /// 把已解析的清单逐个解码（第三层）。
-fn decode_resolved(dir: &Path, resolved: Vec<ResolvedWindow>) -> UiLoadReport {
+fn decode_resolved(dir: &Path, resolved: Vec<ResolvedWindow>, order: DrawOrder) -> UiLoadReport {
     let mut windows = Vec::with_capacity(resolved.len());
     let mut missing = Vec::new();
 
@@ -415,7 +422,7 @@ fn decode_resolved(dir: &Path, resolved: Vec<ResolvedWindow>) -> UiLoadReport {
         if r.file.is_empty() {
             missing.push(MissingWindow {
                 key: r.key,
-                reason: format!("Adv.tbl 与 map.tbl 的 ADV 段里都没有这个键"),
+                reason: "Adv.tbl 与 map.tbl 的 ADV 段里都没有这个键".to_string(),
             });
             continue;
         }
@@ -432,10 +439,15 @@ fn decode_resolved(dir: &Path, resolved: Vec<ResolvedWindow>) -> UiLoadReport {
         }
     }
 
-    // 绘制顺序：**用 DRAW_ORDER 而不是 priority**，理由见 [`DRAW_ORDER`] 的说明
-    // （实测 priority 6400 的 BS_WIN/TELOP_WIN 会把其余 8 个窗口完全盖住）。
     // 排序只做一次；绘制是每帧的。
-    windows.sort_by_key(|w| layer_rank(&w.key));
+    match order {
+        // 默认：按固定层次（理由见 [`DRAW_ORDER`]）
+        DrawOrder::Layered => windows.sort_by_key(|w| layer_rank(&w.key)),
+        // 对照用：按 priority，同值再按 layer_rank 保证稳定
+        DrawOrder::Priority => {
+            windows.sort_by_key(|w| (w.texture.header.priority, layer_rank(&w.key)))
+        }
+    }
 
     UiLoadReport { windows, missing }
 }
@@ -443,12 +455,17 @@ fn decode_resolved(dir: &Path, resolved: Vec<ResolvedWindow>) -> UiLoadReport {
 /// 完整加载：三层链路 + 像素解码，**不碰 GPU**。
 ///
 /// 找不到的窗口记进 [`UiLoadReport::missing`] 后跳过；只有第一层/第二层
-/// 断了才返回 `Err`。
+/// 断了才返回 `Err`。默认按 [`DrawOrder::Layered`] 排序。
 pub fn decode_windows(dir: &Path) -> Result<UiLoadReport, UiError> {
+    decode_windows_ordered(dir, DrawOrder::Layered)
+}
+
+/// 同 [`decode_windows`]，但可指定绘制顺序策略。
+pub fn decode_windows_ordered(dir: &Path, order: DrawOrder) -> Result<UiLoadReport, UiError> {
     let tables = HubArchive::open(dir, TABLE_PAK)
         .map_err(|e| UiError::NoTable(format!("打开 gadat{TABLE_PAK:03}.pak 失败: {e}")))?;
     let resolved = resolve_in(dir, &tables)?;
-    Ok(decode_resolved(dir, resolved))
+    Ok(decode_resolved(dir, resolved, order))
 }
 
 // ---------------------------------------------------------------------------
@@ -531,7 +548,7 @@ impl UiLayout {
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
         let resolved = resolve_in(&dir, arch)?;
-        let report = decode_resolved(&dir, resolved);
+        let report = decode_resolved(&dir, resolved, DrawOrder::default());
         Ok(Self::from_report(report, renderer))
     }
 
@@ -570,9 +587,7 @@ impl UiLayout {
         self.windows
             .iter()
             .filter(|w| w.visible)
-            .map(|w| {
-                rt_gfx::SpriteDraw::new(w.texture, w.rect.pos_x as f32, w.rect.pos_y as f32)
-            })
+            .map(|w| rt_gfx::SpriteDraw::new(w.texture, w.rect.pos_x as f32, w.rect.pos_y as f32))
             .collect()
     }
 
@@ -617,6 +632,15 @@ mod tests {
         Some(decode_windows(&dir).expect("三层链路应当走得通"))
     }
 
+    /// 同 [`report`]，但换成另一种绘制顺序。
+    fn report_ordered(order: DrawOrder) -> Option<UiLoadReport> {
+        let dir = fmt_hub::data_dir();
+        if !dir.join("gadat000.pak").is_file() && !dir.join("gadat032.pak").is_file() {
+            return None;
+        }
+        Some(decode_windows_ordered(&dir, order).expect("三层链路应当走得通"))
+    }
+
     /// 验收：10 个窗口全部解出，且矩形与 `docs/11` §6.2 的实测值一致。
     #[test]
     fn all_ten_windows_match_documented_rects() {
@@ -629,16 +653,11 @@ mod tests {
             r.windows.len(),
             r.missing
         );
-        assert!(
-            r.missing.is_empty(),
-            "不该有窗口缺失：{:?}",
-            r.missing
-        );
+        assert!(r.missing.is_empty(), "不该有窗口缺失：{:?}", r.missing);
 
         for w in &r.windows {
             let h = w.texture.header;
-            let want = expected_rect(&w.key)
-                .unwrap_or_else(|| panic!("{} 不在期望表里", w.key));
+            let want = expected_rect(&w.key).unwrap_or_else(|| panic!("{} 不在期望表里", w.key));
             assert_eq!(
                 (h.pos_x, h.pos_y, h.width, h.height),
                 want,
@@ -665,7 +684,11 @@ mod tests {
             r.matched(),
             r.windows
                 .iter()
-                .map(|w| (w.key.as_str(), w.texture.header.pos_x, w.texture.header.pos_y))
+                .map(|w| (
+                    w.key.as_str(),
+                    w.texture.header.pos_x,
+                    w.texture.header.pos_y
+                ))
                 .collect::<Vec<_>>()
         );
     }
@@ -715,24 +738,45 @@ mod tests {
     /// 如果哪天这个断言失败了，说明资源换了版本，应当重新评估绘制策略。
     #[test]
     fn raw_priority_order_would_bury_the_ui() {
-        let Some(r) = report() else { return };
-        let by_priority = priority_order(
-            r.windows
-                .iter()
-                .map(|w| (w.key.as_str(), w.texture.header.priority)),
-        );
-        let n = by_priority.len();
+        let Some(layered) = report() else { return };
+        let Some(by_prio) = report_ordered(DrawOrder::Priority) else {
+            return;
+        };
 
-        // 最高优先级的两个是那两块大窗
-        let top2: Vec<&str> = by_priority[n - 2..].to_vec();
+        let layered_keys: Vec<&str> = layered.windows.iter().map(|w| w.key.as_str()).collect();
+        let prio_keys: Vec<&str> = by_prio.windows.iter().map(|w| w.key.as_str()).collect();
+        let n = prio_keys.len();
+
+        // 两种策略必须真的不同 —— 否则 DRAW_ORDER 就是多余的
+        assert_ne!(
+            layered_keys, prio_keys,
+            "两种排序结果一致，说明 priority 可以直接用，DRAW_ORDER 该删掉"
+        );
+
+        // priority 顺序里，最后画（压最上面）的两个就是那两块大窗
+        let top2 = &prio_keys[n - 2..];
         assert!(
             top2.contains(&"BS_WIN") && top2.contains(&"TELOP_WIN"),
             "按 priority 排序最后画的应当是 BS_WIN/TELOP_WIN，实际 {top2:?}"
         );
 
-        // 而它们确实面积巨大：两者合起来的包围盒几乎就是整屏
-        let bs = r.windows.iter().find(|w| w.key == "BS_WIN").unwrap();
-        let telop = r.windows.iter().find(|w| w.key == "TELOP_WIN").unwrap();
+        // priority 顺序单调不减
+        for pair in by_prio.windows.windows(2) {
+            assert!(
+                pair[0].texture.header.priority <= pair[1].texture.header.priority,
+                "Priority 顺序没有单调不减：{:?} > {:?}",
+                (pair[0].key.as_str(), pair[0].texture.header.priority),
+                (pair[1].key.as_str(), pair[1].texture.header.priority)
+            );
+        }
+
+        // 而它们确实面积巨大
+        let bs = by_prio.windows.iter().find(|w| w.key == "BS_WIN").unwrap();
+        let telop = by_prio
+            .windows
+            .iter()
+            .find(|w| w.key == "TELOP_WIN")
+            .unwrap();
         assert!(
             bs.texture.header.width * bs.texture.header.height > 200_000,
             "BS_WIN 应当是一块大窗"
@@ -742,11 +786,12 @@ mod tests {
             "TELOP_WIN 应当是一块大窗"
         );
 
-        // 结论：priority 顺序必须与展示顺序不同，否则就等于只看得见这两块
-        assert_ne!(
-            by_priority,
-            r.windows.iter().map(|w| w.key.as_str()).collect::<Vec<_>>(),
-            "如果两者一致，说明 priority 可以直接用，DRAW_ORDER 的兜底就该删掉"
+        // 采用 Layered 时 BS_WIN 在第一（垫底），priority 时在最后（压顶）
+        assert_eq!(layered_keys[0], "BS_WIN", "Layered 顺序里 BS_WIN 应当垫底");
+        assert_eq!(
+            prio_keys[n - 1],
+            "BS_WIN",
+            "Priority 顺序里 BS_WIN 反而压顶 —— 这就是遮挡的根源"
         );
     }
 
@@ -829,11 +874,7 @@ mod tests {
         let layout = layout_without_gpu(r);
         for w in &layout.windows {
             let (x0, y0, x1, y1) = w.bounds();
-            assert!(
-                x0 >= 0 && y0 >= 0,
-                "{} 位置为负：({x0},{y0})",
-                w.key
-            );
+            assert!(x0 >= 0 && y0 >= 0, "{} 位置为负：({x0},{y0})", w.key);
             assert!(
                 w.fits_screen(rt_gfx::SCREEN_WIDTH, rt_gfx::SCREEN_HEIGHT),
                 "{} 屏幕占用 x {x0}-{x1}, y {y0}-{y1} 超出 {}×{}",
@@ -862,11 +903,20 @@ mod tests {
     /// `PATH` 解析：`docs/11` 里的两种写法都要认。
     #[test]
     fn split_pak_path_handles_real_values() {
-        assert_eq!(split_pak_path("dat\\gadat032.pak+pawwin.t32"), Some((32, "pawwin.t32")));
+        assert_eq!(
+            split_pak_path("dat\\gadat032.pak+pawwin.t32"),
+            Some((32, "pawwin.t32"))
+        );
         // map.tbl 里是大小写混排的
-        assert_eq!(split_pak_path("dat\\gadat032.pak+Patwin.t32"), Some((32, "Patwin.t32")));
+        assert_eq!(
+            split_pak_path("dat\\gadat032.pak+Patwin.t32"),
+            Some((32, "Patwin.t32"))
+        );
         // 大写的 Dat\（SLG 段就是这么写的）
-        assert_eq!(split_pak_path("Dat\\gadat002.pak+SLGF_32.tbl"), Some((2, "SLGF_32.tbl")));
+        assert_eq!(
+            split_pak_path("Dat\\gadat002.pak+SLGF_32.tbl"),
+            Some((2, "SLGF_32.tbl"))
+        );
         // 只是前缀、没有文件名
         assert_eq!(split_pak_path("dat\\gadat032.pak+"), None);
         // 不是容器路径

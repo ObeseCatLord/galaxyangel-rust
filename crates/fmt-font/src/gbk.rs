@@ -46,7 +46,9 @@ pub const fn is_lead(b: u8) -> bool {
 
 /// 把**一个** GBK 字节对解成 `char`；无效返回 `None`。
 fn decode_pair(lead: u8, trail: u8) -> Option<char> {
-    if !is_lead(lead) || trail < GBK_TRAIL_MIN || trail > GBK_TRAIL_MAX || trail == GBK_TRAIL_SKIP
+    if !is_lead(lead)
+        || !(GBK_TRAIL_MIN..=GBK_TRAIL_MAX).contains(&trail)
+        || trail == GBK_TRAIL_SKIP
     {
         return None;
     }
@@ -135,6 +137,62 @@ pub fn decode(bytes: &[u8]) -> String {
             Decoded::Invalid { len } => {
                 out.push('\u{FFFD}');
                 i += len.max(1);
+            }
+        }
+    }
+    out
+}
+
+/// **本 crate 唯一的 GBK 边界入口**：脚本原始字节 → `(UTF-8 文本, 每个字符的原始字节偏移)`。
+///
+/// 调用一次之后，上层（`crate::layout` / `crate::render`）全程按 `char` 处理，
+/// 不再需要知道 GBK 的存在。
+///
+/// `offsets[i]` 是第 `i` 个字符在 `raw` 里的起始字节位置，
+/// 长度恒等于返回文本的 `chars().count()`。有了它，
+/// 还能随时把「字符位置」映射回「原始字节位置」——
+/// 例如将来做打字机效果时，需要按原始字节下标切片。
+///
+/// 无效序列产出 `U+FFFD`，其偏移指向被吃掉的那段字节的起点，保证单调递进。
+pub fn decode_script_text(raw: &[u8]) -> (String, Vec<u32>) {
+    let mut text = String::with_capacity(raw.len());
+    let mut offsets = Vec::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < raw.len() {
+        offsets.push(i as u32);
+        match next(&raw[i..]) {
+            Decoded::Char { ch, len } => {
+                text.push(ch);
+                i += len;
+            }
+            Decoded::Invalid { len } => {
+                text.push('\u{FFFD}');
+                i += len.max(1);
+            }
+        }
+    }
+    (text, offsets)
+}
+
+/// 把一组**2 字节码**逐个解码成字符（供禁则表这类"字节表 → 字符集"的转换用）。
+///
+/// 只处理**非 ASCII 前导字节**的项：ASCII 项（如 `!?` / `!!`）本身就是两个 ASCII
+/// 字符组成的**序列**，不能拆成单字符塞进集合，否则单独的 `!` 也会被误判为禁则。
+/// 那两项由 `crate::layout::is_kinsoku_run` 按序列单独判定。
+///
+/// 无法解码的项被跳过。这是 `crate::layout` 里唯一需要碰 GBK 的地方：
+/// 原版禁则表存的是字节，判定时却要拿 UTF-8 的 `char` 去比，
+/// 所以必须在边界处转一次。
+pub fn decode_pairs_to_chars(pairs: &[[u8; 2]]) -> Vec<char> {
+    let mut out = Vec::with_capacity(pairs.len());
+    for &pair in pairs {
+        // ASCII 项是序列，不参与单字符判定
+        if pair[0].is_ascii() {
+            continue;
+        }
+        for ch in decode(&pair).chars() {
+            if ch != '\u{FFFD}' {
+                out.push(ch);
             }
         }
     }

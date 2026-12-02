@@ -83,13 +83,19 @@ pub enum Action {
         options: Vec<String>,
     },
 
-    /// 脚本级场景切换：跳转目标**不在本 `.scn` 文件内**（跨文件）。
+    /// 脚本级跨文件跳转：`>` / `<` 的 `->` 目标不在已装载的场景里。
     ///
-    /// 触发者只有 `>` / `<` 的 `->` 目标解析不到（见 [`crate::Vm`] 模块文档决策 3）。
+    /// 触发者：`XXXX->IDSyyyy` 里 `IDSyyyy` 与 `XXXX` 都不是已装载的场景
+    /// （见 [`crate::Vm`] 模块文档的解析顺序 4）。上层应当装载 `XXXX.scn`
+    /// 并用 [`crate::Vm::add_script`] 追加，然后 `start("IDSyyyy")`。
+    ///
     /// ⚠ 这**不是** `\SceneChg` 指令 —— `\SceneChg(3,5,0,0,0,0,0)` 的实参是纯数字，
     /// 是演出指令（handler `sub_41F460` 返回状态码 1），归入 [`Action::Other`]。
     SceneChange {
-        /// 跳转目标的原文（形如 `1010->IDS1001` 或 `IDS3001`）。
+        /// 需要装载的脚本名主干（`XXXX->` 里的 `XXXX`，引擎拼成 `XXXX.scn`）。
+        /// 无前缀时为 `None`。
+        file: Option<String>,
+        /// 目标键（通常是场景 ID，形如 `IDS1001`）。
         target: String,
     },
 
@@ -171,7 +177,10 @@ impl fmt::Display for Action {
             Self::PlaySe { id } => write!(f, "PlaySe({id})"),
             Self::Wait { ms } => write!(f, "Wait({ms}ms)"),
             Self::Choice { options } => write!(f, "Choice({} 项)", options.len()),
-            Self::SceneChange { target } => write!(f, "SceneChange({target})"),
+            Self::SceneChange { file, target } => match file {
+                Some(name) => write!(f, "SceneChange({name}->{target})"),
+                None => write!(f, "SceneChange({target})"),
+            },
             Self::Exit => f.write_str("Exit"),
             Self::Other { name, args } => write!(f, "Other({name},{})", args.len()),
             Self::Unknown { name, args } => write!(f, "Unknown({name:?},{})", args.len()),

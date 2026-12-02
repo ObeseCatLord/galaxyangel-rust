@@ -180,7 +180,7 @@ pub fn render_text(
     supersample: u32,
 ) -> Result<Canvas, FontError> {
     let mut canvas = Canvas::filled(width, height, [0, 0, 0, 255]);
-    let lines = crate::layout::wrap_detailed(text, crate::layout::LINE_BYTES);
+    let lines = crate::layout::wrap(text, crate::layout::LINE_BYTES);
     draw_lines(
         &mut canvas,
         font,
@@ -197,7 +197,7 @@ pub fn render_text(
 mod tests {
     use super::*;
     use crate::font::{find_heiti, BODY_CELL_HEIGHT};
-    use crate::layout::wrap_detailed;
+    use crate::layout::wrap;
 
     fn test_font() -> Option<SystemFont> {
         SystemFont::load(find_heiti()?, BODY_CELL_HEIGHT).ok()
@@ -258,7 +258,7 @@ mod tests {
     fn draw_lines_advances_per_char_not_fixed_width() {
         let Some(font) = test_font() else { return };
         let mut canvas = Canvas::new(800, 100);
-        let lines = wrap_detailed("IIIIIIIIII", 0);
+        let lines = wrap("IIIIIIIIII", 0);
         let n = draw_lines(&mut canvas, &font, &lines, (0, 0), 24, 1, 1.0);
         assert_eq!(n, 10, "应画出 10 个字符");
         // I 比 M 窄，画 10 个 I 不应占满 10 个全角宽
@@ -268,7 +268,7 @@ mod tests {
             .filter(|p| p[3] > 0)
             .count();
         let mut canvas2 = Canvas::new(800, 100);
-        let lines2 = wrap_detailed("MMMMMMMMMM", 0);
+        let lines2 = wrap("MMMMMMMMMM", 0);
         draw_lines(&mut canvas2, &font, &lines2, (0, 0), 24, 1, 1.0);
         let wide = canvas2.pixels.chunks_exact(4).filter(|p| p[3] > 0).count();
         assert!(wide > narrow, "M 的墨迹应比 I 多（{wide} vs {narrow}）");
@@ -278,7 +278,7 @@ mod tests {
     fn three_body_lines_land_on_expected_rows() {
         let Some(font) = test_font() else { return };
         let mut canvas = Canvas::new(800, 512);
-        let lines = wrap_detailed("第一行 第二行 第三行", 0);
+        let lines = wrap("第一行 第二行 第三行", 0);
         draw_lines(&mut canvas, &font, &lines, (144, 384), 24, 1, 1.0);
 
         // 384 之上不应有墨迹
@@ -301,7 +301,7 @@ mod tests {
     #[test]
     fn draw_scale_2_doubles_ink_area() {
         let Some(font) = test_font() else { return };
-        let lines = wrap_detailed("中", 0);
+        let lines = wrap("中", 0);
         let mut c1 = Canvas::new(200, 100);
         draw_lines(&mut c1, &font, &lines, (10, 10), 24, 1, 1.0);
         let mut c2 = Canvas::new(200, 100);
@@ -315,7 +315,7 @@ mod tests {
     fn color_escape_changes_rendered_hue() {
         let Some(font) = test_font() else { return };
         let mut canvas = Canvas::new(400, 60);
-        let lines = wrap_detailed("\\c(1)红\\c(5)绿", 0);
+        let lines = wrap("\\c(1)红\\c(5)绿", 0);
         draw_lines(&mut canvas, &font, &lines, (0, 0), 24, 1, 1.0);
 
         let mut saw_red = false;

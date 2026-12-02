@@ -24,6 +24,7 @@ NAMES = {
     0x0041F650: 'Scenario_EscapeFontColor',
     0x004202C0: 'Adv_ParseChoiceBlock',
     0x00420A00: 'Scenario_DispatchCommand',
+    0x00421580: 'Scenario_KinsokuCheck',
 }
 
 COMMENTS = {
@@ -36,13 +37,14 @@ COMMENTS = {
     0x0041F0A0: 'Scenario_Goto | 执行 >Lxxxx 跳转（goto） | [confirmed by rev-flow] docs/08-脚本控制流.md',
     0x0041F1D0: 'Scenario_Call | 执行 <Lxxxx 调用（gosub） | [confirmed by rev-flow] docs/08-脚本控制流.md',
     0x0041F390: 'Scenario_MatchCommand | 匹配脚本指令名，返回指令索引 0~36 | [confirmed by lead] docs/07-脚本指令语义.md §2',
-    0x0041F650: 'Scenario_EscapeFontColor | 把 \\FontColor(n) 转成文本流里的 \\c(n) 转义 | [confirmed by rev-ui] docs/10-UI交互逻辑.md §2',
+    0x0041F650: 'Scenario_EscapeFontColor | 把 \\\\\\\\FontColor(n) 转成文本流里的 \\\\\\\\c(n) 转义 | [confirmed by rev-ui] docs/10-UI交互逻辑.md §2',
     0x004202C0: 'Adv_ParseChoiceBlock | 解析 @(ss ... @)ss 选项块 | [confirmed by rev-ui] docs/10-UI交互逻辑.md §4',
     0x00420A00: 'Scenario_DispatchCommand | 按指令索引分派到 37 个 handler | [confirmed by rev-flow] docs/08-脚本控制流.md',
-    0x004E1B10: 'gBaseTablePath | "dat\\gadat000.pak+ga_base.tbl" —— 全局配置表路径 | [confirmed by fmt-script-spec] docs/04-脚本与音频规格.md',
+    0x00421580: 'Scenario_KinsokuCheck | 禁则判定: strncmp(ptr, entry, 2) 比较原始字节 | [confirmed by m3-text] docs/20-文字渲染实现.md; sub_421580.asm',
+    0x004E1B10: 'gBaseTablePath | "dat\\\\\\\\gadat000.pak+ga_base.tbl" —— 全局配置表路径 | [confirmed by fmt-script-spec] docs/04-脚本与音频规格.md',
     0x004E26F4: 'gScenarioCommandTable | 脚本指令名表，37 项，反序排列 | [confirmed by lead] docs/07-脚本指令语义.md §1.2',
-    0x004E2C6C: 'gScenarioCommandNames | 脚本指令名字符串起始（\\SceneChg( 等） | [confirmed by lead] docs/07 §1.1',
-    0x004E30D8: 'gLineBreakForbiddenSJIS | 换行禁则表 45 项（SJIS 标点/小假名） | [confirmed by rev-ui] docs/10-UI交互逻辑.md §2',
+    0x004E2C6C: 'gScenarioCommandNames | 脚本指令名字符串起始（\\\\\\\\SceneChg( 等） | [confirmed by lead] docs/07 §1.1',
+    0x004E30D8: 'gLineBreakForbiddenSJIS | 换行禁则表 44 项（SJIS 标点/小假名，含 !! 和 !?） | [confirmed by rev-ui] docs/10-UI交互逻辑.md §2',
     0x004E6DF8: 'pszFaceName | 字体名 = GBK 编码的「黑体」(BA DA CC E5) | [confirmed by lead] IDA 实测 0x4E6DF8',
 }
 

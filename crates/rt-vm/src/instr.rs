@@ -93,6 +93,7 @@ impl Instr {
     /// 是否改变控制流（跳转/返回/条件跳转）。
     ///
     /// 统计「空转」时用：只有不改变控制流的指令才可能构成前进。
+    #[allow(dead_code)]
     pub const fn is_control_flow(&self) -> bool {
         matches!(
             self,

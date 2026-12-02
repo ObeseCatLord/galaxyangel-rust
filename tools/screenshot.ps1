@@ -112,6 +112,12 @@ Write-Host "窗口区域: $w x $h @ ($($rect.Left),$($rect.Top))"
 $bmp = New-Object System.Drawing.Bitmap $w, $h
 $gfx = [System.Drawing.Graphics]::FromImage($bmp)
 
+# 客户区尺寸（去掉标题栏/边框）：裁剪要用，先取出来
+$crect = New-Object WinCap+RECT
+[void][WinCap]::GetClientRect($handle, [ref]$crect)
+$origin = New-Object WinCap+POINT
+[void][WinCap]::ClientToScreen($handle, [ref]$origin)
+
 # --- 路径 1：PrintWindow（窗口被遮挡也能拿到）---
 $hdc = $gfx.GetHdc()
 # 0x2 = PW_RENDERFULLCONTENT，D3D/wgpu 交换链需要它
@@ -157,20 +163,57 @@ if ($dir -and -not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -
 $bmp.Save($Out, [System.Drawing.Imaging.ImageFormat]::Png)
 
 # --- 另存一份「纯客户区」版本 ---
-# 上面那张含标题栏，坐标会整体偏移，做像素核对时容易误判。
-# 这里用 GetClientRect + ClientToScreen 精确算出客户区，裁出来。
-$crect = New-Object WinCap+RECT
-[void][WinCap]::GetClientRect($handle, [ref]$crect)
-$origin = New-Object WinCap+POINT
-[void][WinCap]::ClientToScreen($handle, [ref]$origin)
-
+# 为什么不能直接用 GetClientRect + ClientToScreen：
+#   Win10/11 的 DWM 有一圈**不可见的缩放边框**，GetWindowRect 把它算进去了，
+#   而 PrintWindow 渲染的是**可见框**。两者差 2~7 px，直接用 API 的偏移
+#   裁出来会整体错位（实测 API 说 (7,31)，实际是 (9,38)）。
+#
+# 所以改成在像素里**实测**。锚点用清屏色 `(13,13,18)`：
+#   rt-gfx::end_frame 每帧用 Clear(0.05,0.05,0.07) 清屏，而屏幕四角没有任何
+#   窗口覆盖，所以客户区首行/首列一定有这个颜色；标题栏和边框绝不会有。
+#   先找「第一条含大量清屏色的行」= 客户区顶，再在该行找第一个清屏色像素 = 客户区左。
+# 这样不受窗口是否聚焦、标题栏配色、DWM 边框宽度影响。
 $cw = $crect.Right - $crect.Left
 $ch = $crect.Bottom - $crect.Top
+
+$clearColor = [System.Drawing.Color]::FromArgb(13, 13, 18)
+function IsClearColor($p, $tol = 4) {
+    return ([math]::Abs($p.R - $clearColor.R) -le $tol) -and
+           ([math]::Abs($p.G - $clearColor.G) -le $tol) -and
+           ([math]::Abs($p.B - $clearColor.B) -le $tol)
+}
+
+$offY = -1
+for ($y = 0; $y -lt $bmp.Height; $y++) {
+    $hits = 0
+    for ($x = 0; $x -lt $bmp.Width; $x += 4) {
+        if (IsClearColor $bmp.GetPixel($x, $y)) { $hits++ }
+        if ($hits -ge 4) { break }
+    }
+    if ($hits -ge 4) { $offY = $y; break }
+}
+
+$offX = -1
+if ($offY -ge 0) {
+    for ($x = 0; $x -lt $bmp.Width; $x++) {
+        if (IsClearColor $bmp.GetPixel($x, $offY)) { $offX = $x; break }
+    }
+}
+
+if ($offX -lt 0 -or $offY -lt 0) {
+    # 兜底：退回 API 值（可能偏几像素）
+    $offX = $origin.X - $rect.Left
+    $offY = $origin.Y - $rect.Top
+    Write-Host "清屏色锚点没找到，退回 API 偏移" -ForegroundColor Yellow
+}
+
+Write-Host "实测客户区原点: ($offX, $offY)（API 给出 $($origin.X - $rect.Left), $($origin.Y - $rect.Top)）"
+
 $clientOut = [System.IO.Path]::ChangeExtension($Out, '.client.png')
 $client = New-Object System.Drawing.Bitmap $cw, $ch
 $cg = [System.Drawing.Graphics]::FromImage($client)
 $cg.DrawImage($bmp, (New-Object System.Drawing.Rectangle 0, 0, $cw, $ch),
-    (New-Object System.Drawing.Rectangle ($origin.X - $rect.Left), ($origin.Y - $rect.Top), $cw, $ch),
+    (New-Object System.Drawing.Rectangle $offX, $offY, $cw, $ch),
     [System.Drawing.GraphicsUnit]::Pixel)
 $cg.Dispose()
 $client.Save($clientOut, [System.Drawing.Imaging.ImageFormat]::Png)
@@ -178,7 +221,6 @@ $client.Dispose()
 
 Write-Host "已保存: $Out"
 Write-Host "已保存（纯客户区）: $clientOut  ($cw x $ch)"
-Write-Host "客户区在含框截图里的偏移: ($($origin.X - $rect.Left), $($origin.Y - $rect.Top))"
 
 $bmp.Dispose()
 $gfx.Dispose()

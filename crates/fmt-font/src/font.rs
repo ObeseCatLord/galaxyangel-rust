@@ -315,7 +315,6 @@ impl SystemFont {
 
         let mut data = vec![0u8; (w * h) as usize];
         outlined.draw(|x, y, coverage| {
-            let (x, y) = (x as u32, y as u32);
             if x < w && y < h {
                 // f32 0.0..=1.0 → u8，四舍五入
                 data[y as usize * w as usize + x as usize] =

@@ -10,9 +10,11 @@
 
 param(
     [Parameter(Mandatory = $true)][string]$Shot,
-    # 客户区在截图里的左上角偏移；0,0 表示截图已经是纯客户区
+    # 截图里客户区的左上角偏移；0,0 表示截图已是纯客户区
     [int]$OffsetX = 0,
-    [int]$OffsetY = 0
+    [int]$OffsetY = 0,
+    # 开了 --hide 藏起来的窗口（逗号分隔）：它们不该在画面上留内容
+    [string[]]$Hide = @()
 )
 
 $ErrorActionPreference = 'Stop'
@@ -47,11 +49,48 @@ try {
     $fail = 0
 
     # ---- 1. 每个窗口矩形内必须真的有内容 ----
+    # 先把「可见矩形」全收集好再逐个判定：隐藏窗的「露出区域」要对照
+    # **完整的**可见集合，不能依赖遍历顺序（否则排在前面的隐藏窗会拿不到
+    # 后面那些窗口的覆盖信息，导致误报「仍在绘制」）。
+    $visible = @{}
+    foreach ($key in $rects.Keys) {
+        if ($Hide -notcontains $key) { $visible[$key] = $rects[$key] }
+    }
+
     Write-Host ""
     Write-Host "--- 窗口矩形内是否有内容 ---"
     foreach ($key in $rects.Keys) {
         $r = $rects[$key]
         $x, $y, $w, $h = $r
+
+        # 被 --hide 藏掉的窗口：验「它露在外面的那部分（不被其它可见窗口覆盖）是背景」
+        if ($Hide -contains $key) {
+            $drawn = 0; $total = 0
+            for ($py = $y; $py -lt ($y + $h); $py += 2) {
+                for ($px = $x; $px -lt ($x + $w); $px += 2) {
+                    # 只统计没有被其它可见窗口压住的像素
+                    $covered = $false
+                    foreach ($vk in $visible.Keys) {
+                        $r2 = $visible[$vk]
+                        if ($px -ge $r2[0] -and $px -lt ($r2[0] + $r2[2]) -and
+                            $py -ge $r2[1] -and $py -lt ($r2[1] + $r2[3])) { $covered = $true; break }
+                    }
+                    if ($covered) { continue }
+                    $sx = $px + $OffsetX; $sy = $py + $OffsetY
+                    if ($sx -lt 0 -or $sy -lt 0 -or $sx -ge $bmp.Width -or $sy -ge $bmp.Height) { continue }
+                    $total++
+                    if (-not (Is-Clear $bmp.GetPixel($sx, $sy))) { $drawn++ }
+                }
+            }
+            $pct = if ($total -gt 0) { 100.0 * $drawn / $total } else { 0 }
+            # 露出的地方有一点非背景就算没藏住（阈值 1%，留抗锯齿余量）
+            $okHide = $pct -lt 1.0
+            if (-not $okHide) { $fail++ }
+            "{0,-10} 已隐藏：露出的 {1} 像素里非背景 {2:N2}%  {3}" -f `
+                $key, $total, $pct, $(if ($okHide) { "✅ 确实没画" } else { "❌ 仍在绘制" })
+            continue
+        }
+
         $drawn = 0; $total = 0
         # 窗口可能只有边框有像素（中间透明），所以整块稀疏采样
         for ($py = $y; $py -lt ($y + $h); $py += 3) {
@@ -68,6 +107,32 @@ try {
         "{0,-10} ({1},{2},{3},{4})  有内容 {5,6:N1}%  {6}" -f `
             $key, $x, $y, $w, $h, $pct, $(if ($ok) { "✅" } else { "❌ 看不出绘制" })
     }
+
+    # ---- 1b. 所有可见矩形的**并集之外**必须是背景 ----
+    # 这是「位置正确」的硬证据：画歪 1px 都会在并集外留下内容。
+    Write-Host ""
+    Write-Host "--- 可见矩形并集之外应当是背景（位置校验）---"
+    $outsideDrawn = 0; $outsideTotal = 0
+    for ($py = 0; $py -lt $bmp.Height; $py++) {
+        for ($px = 0; $px -lt $bmp.Width; $px++) {
+            # 该点是否落在任一可见矩形内？
+            $inside = $false
+            foreach ($key in $visible.Keys) {
+                $r = $visible[$key]
+                $cx = $px - $OffsetX; $cy = $py - $OffsetY
+                if ($cx -ge $r[0] -and $cx -lt ($r[0] + $r[2]) -and
+                    $cy -ge $r[1] -and $cy -lt ($r[1] + $r[3])) { $inside = $true; break }
+            }
+            if ($inside) { continue }
+            $outsideTotal++
+            if (-not (Is-Clear $bmp.GetPixel($px, $py))) { $outsideDrawn++ }
+        }
+    }
+    $outsidePct = if ($outsideTotal -gt 0) { 100.0 * $outsideDrawn / $outsideTotal } else { 0 }
+    $okOutside = $outsidePct -lt 0.5
+    if (-not $okOutside) { $fail++ }
+    "矩形并集外共 {0} 像素，其中非背景 {1} 个（{2:N2}%）  {3}" -f `
+        $outsideTotal, $outsideDrawn, $outsidePct, $(if ($okOutside) { "✅ 没有画到框外" } else { "❌ 有内容溢出矩形" })
 
     # ---- 2. 没有窗口覆盖的角落必须是清屏色 ----
     Write-Host ""

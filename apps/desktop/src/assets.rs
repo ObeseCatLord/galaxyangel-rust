@@ -76,11 +76,7 @@ pub fn load_texture(name: &str) -> Result<LoadedTexture, LoadError> {
 /// UI 配置已经告诉了我们资源在哪个容器（`Adv.tbl` 的 `PATH` =
 /// `dat\gadat032.pak+`），先精确找能省掉对其余 4 个索引的搜索；
 /// 找不到时调用方通常会退回 [`load_texture_from`] 再扫一遍。
-pub fn load_texture_from_pak(
-    dir: &Path,
-    pak: u32,
-    name: &str,
-) -> Result<LoadedTexture, LoadError> {
+pub fn load_texture_from_pak(dir: &Path, pak: u32, name: &str) -> Result<LoadedTexture, LoadError> {
     // 容器可能不存在（精简安装）：这时按「没找到」处理，而不是报链错误
     if let Ok(archive) = HubArchive::open(dir, pak) {
         if let Some(t) = decode_from(&archive, pak, name)? {

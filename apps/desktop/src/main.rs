@@ -49,13 +49,20 @@ fn main() -> ExitCode {
         .filter(|(a, _)| a.as_str() == "--hide")
         .map(|(_, key)| key.clone())
         .collect();
+    // 默认按 docs/16 §2 的固定层次画；加 `--by-priority` 改成按 T32 头的 priority，
+    // 用来亲眼确认「priority 排序会互相遮挡」这个实测结论。
+    let order = if args.iter().any(|a| a == "--by-priority") {
+        ui_layout::DrawOrder::Priority
+    } else {
+        ui_layout::DrawOrder::Layered
+    };
 
     if args.iter().any(|a| a == "--headless") {
-        return headless(ui);
+        return headless(ui, order);
     }
 
     if ui {
-        windowed_ui(&hide)
+        windowed_ui(&hide, order)
     } else {
         windowed()
     }
@@ -68,6 +75,8 @@ fn print_help() {
     println!();
     println!("  (无参数)       开 {SCREEN_WIDTH}x{SCREEN_HEIGHT} 窗口，绘制 {TALK_WIN}");
     println!("  --ui           开窗，按 docs/11 §6.2 绘制全部 10 个 ADV 窗口");
+    println!("  --hide KEY     配合 --ui：隐藏某个窗口（可重复），例如 --hide BS_WIN");
+    println!("  --by-priority  配合 --ui：按 T32 头的 priority 排序绘制（会互相遮挡，仅作对照）");
     println!("  --headless     不开窗，加载 {TALK_WIN} 并打印尺寸与像素统计");
     println!("  --headless --ui");
     println!("                 不开窗，加载全部 10 个窗口并打印实际矩形（含断言核对）");
@@ -77,7 +86,6 @@ fn print_help() {
     println!("资源目录默认 D:\\ga\\Dat，可用环境变量 GA_DAT_DIR 覆盖。");
 }
 
-
 // ---------------------------------------------------------------------------
 // 模式 1：headless（阶段 1，验收基线）
 // ---------------------------------------------------------------------------
@@ -85,13 +93,13 @@ fn print_help() {
 /// headless 模式：读容器 → 解码 → 打印尺寸与 alpha 统计。
 ///
 /// `ui` 为真时走完整的 10 窗口链路（`docs/11` §6），否则只验 `pawwin.t32`。
-fn headless(ui: bool) -> ExitCode {
+fn headless(ui: bool, order: ui_layout::DrawOrder) -> ExitCode {
     println!("=== GA 桌面壳 · headless 资源验证 ===");
     println!("资源目录: {}", fmt_hub::data_dir().display());
     println!();
 
     if ui {
-        return headless_ui();
+        return headless_ui(order);
     }
 
     let texture = match assets::load_texture(TALK_WIN) {
@@ -172,7 +180,7 @@ fn report(t: &LoadedTexture) {
 ///
 /// 这里**不开 GPU**：三层链路（表 → 资源名 → T32 头）与像素解码都在 CPU 侧，
 /// 所以无 GPU / 无桌面会话也能验收。
-fn headless_ui() -> ExitCode {
+fn headless_ui(order: ui_layout::DrawOrder) -> ExitCode {
     let dir = fmt_hub::data_dir();
 
     // 第一、二层单独先跑一遍：链路在哪一层断的，一眼就能看出来
@@ -198,7 +206,7 @@ fn headless_ui() -> ExitCode {
         }
     }
 
-    let report = match ui_layout::decode_windows(&dir) {
+    let report = match ui_layout::decode_windows_ordered(&dir, order) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("加载 UI 窗口失败：{e}");
@@ -208,8 +216,8 @@ fn headless_ui() -> ExitCode {
 
     println!("--- 10 个 ADV 窗口（第 3 层：T32 头里的矩形）---");
     println!(
-        "{:<10} {:<9} {:<12} {:>5} {:>5} {:>5} {:>5}  {:<18} {}",
-        "键", "出处", "资源", "posX", "posY", "W", "H", "屏幕占用", "核对"
+        "{:<10} {:<9} {:<12} {:>5} {:>5} {:>5} {:>5}  {:<18} 核对",
+        "键", "出处", "资源", "posX", "posY", "W", "H", "屏幕占用"
     );
 
     let mut matched = 0usize;
@@ -251,7 +259,17 @@ fn headless_ui() -> ExitCode {
 
         println!(
             "{:<10} {:<9} {:<12} {:>5} {:>5} {:>5} {:>5}  x {}-{}, y {}-{}{}",
-            w.key, w.table, w.texture.name, h.pos_x, h.pos_y, h.width, h.height, x0, x1, y0, y1,
+            w.key,
+            w.table,
+            w.texture.name,
+            h.pos_x,
+            h.pos_y,
+            h.width,
+            h.height,
+            x0,
+            x1,
+            y0,
+            y1,
             verdict
         );
         println!(
@@ -391,12 +409,12 @@ fn windowed() -> ExitCode {
 ///
 /// 全部可见（便于验证布局），按 `Header.priority` 排序绘制。
 /// `hide` 里的键会被临时藏起来，便于单独看某个窗。
-fn windowed_ui(hide: &[String]) -> ExitCode {
+fn windowed_ui(hide: &[String], order: ui_layout::DrawOrder) -> ExitCode {
     println!("=== GA 桌面壳 · ADV 界面（10 窗口）===");
     println!("资源目录: {}", fmt_hub::data_dir().display());
 
     // CPU 侧先解码：资源问题要在开窗之前报出来，而不是等 GPU 起来再失败
-    let report = match ui_layout::decode_windows(&fmt_hub::data_dir()) {
+    let report = match ui_layout::decode_windows_ordered(&fmt_hub::data_dir(), order) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("加载 UI 窗口失败：{e}");

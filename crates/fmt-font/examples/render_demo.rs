@@ -18,7 +18,7 @@
 use std::path::PathBuf;
 
 use fmt_font::font::{find_heiti, SystemFont, BODY_CELL_HEIGHT};
-use fmt_font::layout::{wrap_detailed, BODY_LINE_HEIGHT, BODY_X, BODY_Y, LINE_BYTES};
+use fmt_font::layout::{wrap, BODY_LINE_HEIGHT, BODY_X, BODY_Y, LINE_BYTES};
 use fmt_font::render::{draw_lines, Canvas};
 use fmt_font::png;
 
@@ -66,10 +66,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         0xEC, 0xCA, 0xB9, 0xB6, 0xD3, 0xCA, 0xDC, 0xC8, 0xCB, 0xD6, 0xF6, 0xC4, 0xBF, 0xCA, 0xC7,
         0xC0, 0xED, 0xCB, 0xF9, 0xB5, 0xB1, 0xC8, 0xBB, 0xB5, 0xC4, 0xA3, 0xAC,
     ];
-    let sentence = fmt_font::gbk::decode(gbk);
+    // **唯一的 GBK 边界**：从这里之后全程 UTF-8 文本
+    let (sentence, offsets) = fmt_font::gbk::decode_script_text(gbk);
+    println!(
+        "\nGBK {} 字节 → UTF-8 {} 字符（{} 字节内存）",
+        gbk.len(),
+        sentence.chars().count(),
+        sentence.len()
+    );
+    assert_eq!(offsets.len(), sentence.chars().count());
     // 再加一句，凑够三行，看看换行是否真的落在 46 字节内
     let long = format!("\\c(4){sentence}\\c(0)这是一句用来检验换行逻辑的中文测试文本，长度应当超过一行。");
-    let lines = wrap_detailed(&long, LINE_BYTES);
+    let lines = wrap(&long, LINE_BYTES);
     println!("\n正文切行（每行 <= {LINE_BYTES} 字节）:");
     for (i, l) in lines.iter().enumerate() {
         println!(
@@ -105,7 +113,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ];
     let sheet_lines: Vec<_> = rows
         .iter()
-        .flat_map(|r| wrap_detailed(r, 0))
+        .flat_map(|r| wrap(r, 0))
         .collect();
     let mut sheet = Canvas::filled(520, 40 + sheet_lines.len() as u32 * 26, [0, 0, 0, 255]);
     draw_lines(&mut sheet, &font, &sheet_lines, (10, 12), 26, 1, 1.0);
@@ -115,23 +123,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 左：中文全角标点（原版 SJIS 表里没有）→ 允许落行首
     // 右：GBK 里编码成 81 78 的「亁」→ 命中 SJIS 表，被挤到上一行
     let mut kinsoku = Canvas::filled(620, 150, [0, 0, 0, 255]);
-    let kinsoku_char = fmt_font::gbk::decode(&[0x81, 0x78]);
+    let (kinsoku_char, _) = fmt_font::gbk::decode_script_text(&[0x81, 0x78]);
     let case_a = format!("{}，中文标点不算禁则", "中".repeat(21));
     let case_b = format!("{}{}这是禁则字", "中".repeat(21), kinsoku_char);
     let mut kl = Vec::new();
-    kl.extend(wrap_detailed(&case_a, LINE_BYTES));
-    kl.extend(wrap_detailed(&case_b, LINE_BYTES));
+    kl.extend(wrap(&case_a, LINE_BYTES));
+    kl.extend(wrap(&case_b, LINE_BYTES));
     draw_lines(&mut kinsoku, &font, &kl, (10, 12), 26, 1, 1.0);
     println!(
         "  禁则对照: GBK 8178 = 「{kinsoku_char}」命中={}；中文「，」命中={}",
-        fmt_font::is_kinsoku_char(kinsoku_char.chars().next().unwrap()),
-        fmt_font::is_kinsoku_char('，')
+        fmt_font::is_kinsoku(kinsoku_char.chars().next().unwrap()),
+        fmt_font::is_kinsoku('，')
     );
     save(&kinsoku, "kinsoku_demo.png")?;
 
     // ---------------------------------------------------------- 4. 超采样对比
     let mut ss = Canvas::filled(560, 90, [0, 0, 0, 255]);
-    let probe = wrap_detailed("永中文字体", 0);
+    let probe = wrap("永中文字体", 0);
     draw_lines(&mut ss, &font, &probe, (10, 10), 26, 1, 1.0); // 1 倍
     draw_lines(&mut ss, &font, &probe, (10, 52), 26, 4, 1.0); // 4 倍超采样
     save(&ss, "supersample_compare.png")?;

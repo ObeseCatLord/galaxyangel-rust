@@ -1,1 +1,1107 @@
-//! 占位（recon 阶段）。
+//! 执行器本体。
+//!
+//! # 为什么 VM 里可以同时装**多个** `.scn`
+//!
+//! 真实引擎的 `>` / `<`（`sub_41F0A0` @ `0x41F0A0`）是这样做的：
+//!
+//! ```c
+//! if (contains(line, "->")) {
+//!     strncpy(dest, line + 1, 4);  strcat(dest, ".scn");
+//!     load_that_file();            // ← 换 buffer（LOADER，不是 VM 状态）
+//!     key_offset = 7;              // 键从 "XXXX->" 之后开始
+//! } else key_offset = 1;           // 键 = ">" 之后
+//! OpenSection(当前文件号);
+//! pos = GetIntFromKey(键);         // ★ 文件级 IIDX 查询，直接得字节偏移
+//! ```
+//!
+//! 关键点：**换文件只是换 buffer，VM 的变量、调用栈、场景表都不动**；
+//! `pos` 被直接赋成新文件里的字节偏移。也就是说在引擎眼里「跨文件」和
+//! 「同文件」的区别仅仅是「buffer 换不换」，控制流是一张**全局图**。
+//!
+//! 实测也支持这个模型（`examples/args_recon6.rs`，318 个真实脚本）：
+//!
+//! | 观测 | 数量 |
+//! |---|---:|
+//! | 场景 ID 全局唯一 | 787 / 787（**0 重名**） |
+//! | 标签全局唯一 | 726 个名字，**0 个跨文件重名**（`L0690001` 里的 `069` 就是文件号） |
+//! | `XXXX->KEY` 跳转 | 1238 次，**全部**能解析（1212 指场景、26 指标签） |
+//! | 无 `->` 跳转 | 985 次，**全部**能解析（958 本文件标签、27 场景 ID） |
+//!
+//! ⇒ **本 VM 用「场景 ID」作主键，天然支持多文件**：
+//! [`Vm::new`] 装一份，[`Vm::add_script`] 再装更多份，跳转直接穿过去。
+//! 只装一份时，跨文件跳转会以 [`Action::SceneChange`] 交出控制权（见 [`Vm::resolve`]）。
+//!
+//! # 跳转目标解析顺序
+//!
+//! | 顺序 | 命中条件 | 结果 |
+//! |---:|---|---|
+//! | 1 | 目标是某个**已装载场景**里的标签 | 换到那个场景的对应 `pc` |
+//! | 2 | 目标本身是某个已装载的**场景 ID** | 该场景第 0 条指令 |
+//! | 3 | `->` 的后半段是某个已装载的**场景 ID** | 同上 |
+//! | 4 | 有 `->`，但前后都找不到 | [`Action::SceneChange`]：请上层装载 `XXXX.scn` |
+//! | 5 | 都没有 | [`VmError::TargetNotFound`]（真实数据 0 例） |
+//!
+//! 顺序 1 优先于 2：实测标签名（`L0690001`）与场景 ID（`IDS0627`）形状不重叠，
+//! 一例两栖的情况不存在，但按「先查标签」排列与引擎「先查 IIDX 键」一致。
+
+use std::collections::HashMap;
+
+use scn_parser::ast::{Arg, CmpOp, Expr, Scene, Script};
+
+use crate::action::Action;
+use crate::error::{Result, VmError};
+use crate::instr::{Instr, Program};
+
+/// 场景主键：`(脚本 ID, 场景 ID)`。
+///
+/// 实测场景 ID 全局唯一（787/787），这里仍带脚本 ID，是为了
+/// 1. 同一份脚本被装两次时能区分；
+/// 2. 报错信息能说清「哪个文件里的哪个场景」。
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SceneKey {
+    /// 脚本 ID（[`Vm::new`] 用 `"main"`，[`Vm::add_script`] 用调用方给的名字）。
+    pub script: String,
+    /// 场景 ID（`IDS0627` 等）。
+    pub scene: String,
+}
+
+impl SceneKey {
+    /// 拼成人读形式：`脚本#场景`。
+    pub fn qualified(&self) -> String {
+        format!("{}#{}", self.script, self.scene)
+    }
+}
+
+impl std::fmt::Display for SceneKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}#{}", self.script, self.scene)
+    }
+}
+
+/// 一个调用帧（`<` 压栈，裸 `/` 弹栈）。
+///
+/// 引擎的帧是 540 字节，语义字段只有 4 个（`docs/08` §8）：文件名、返回偏移、
+/// buffer 基址、buffer 末尾。本 VM 里 buffer 由 [`Vm::scenes`] 统一持有，
+/// 所以只需要「回到哪个场景的哪条指令」。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Frame {
+    /// 返回后所在的场景。
+    pub scene: SceneKey,
+    /// 返回后要执行的 `pc`（= call 指令的**下一条**）。
+    pub pc: usize,
+}
+
+/// 防御性上限。
+///
+/// 真实数据里**不存在**死循环（318 个脚本全部能在配额内跑完），
+/// 这些上限只为「坏数据不许 panic / 不许卡死」这条硬要求存在。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// 单次 [`Vm::step`] 最多执行多少条指令。
+    ///
+    /// 为什么需要：`step` 要「一直跑到产生 Action 为止」，而纯赋值/标签段
+    /// 理论上可以无限长（甚至有 `:L1 >L1` 这种空转）。默认 1_000_000，
+    /// 远大于真实单场景指令数的最大值。
+    pub max_instr_per_step: u32,
+    /// 调用栈最大深度。引擎的栈按 `540 * depth` 动态扩容、没有硬上限；
+    /// 这里的上限只为拦截 `<L` 递归失控。
+    pub max_call_depth: usize,
+    /// 一次 [`Vm::run`] 最多产生多少个动作。
+    pub max_actions: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_instr_per_step: 1_000_000,
+            max_call_depth: 256,
+            max_actions: 500_000,
+        }
+    }
+}
+
+/// 执行器状态。
+///
+/// 单独建模而不是一个 `bool`，因为「走完了」和「交出控制权等上层装载」是
+/// 两件不同的事，而两者都要求**后续 `step` 不得再执行任何指令**
+/// （否则会卡在同一个跳转上无限返回同一个 `SceneChange`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunState {
+    /// 正在执行。
+    Running,
+    /// 本场景已走完（程序末尾 / `\Exit` / 栈空 `/`）。
+    Finished,
+    /// 已交出控制权，等上层装载别的 `.scn` 后 `start()`。
+    AwaitingLoad,
+}
+
+/// 一个已装载的场景。
+#[derive(Debug, Clone)]
+struct SceneEntry {
+    program: Program,
+}
+
+/// 脚本执行器。
+///
+/// # 用法
+///
+/// ```
+/// # use rt_vm::{Action, Vm};
+/// # let script = scn_parser::parse("IDS1:{\r\nw1 = 2\r\n@1(\r\n嗨\r\n@@)\r\n\\Exit(0)\r\n}/\r\n").unwrap();
+/// let mut vm = Vm::new(script);
+/// vm.start("IDS1").unwrap();
+/// let mut ops = 0;
+/// loop {
+///     match vm.step().unwrap() {
+///         Action::Exit => break,
+///         _ => ops += 1,
+///     }
+///     assert!(ops < 100);
+/// }
+/// assert_eq!(vm.var("w1"), 2);
+/// ```
+#[derive(Debug, Clone)]
+pub struct Vm {
+    /// 场景 → 摊平后的程序。
+    scenes: HashMap<SceneKey, SceneEntry>,
+    /// 场景顺序（按装载顺序），用于「第一个场景」与稳定遍历。
+    order: Vec<SceneKey>,
+    /// 标签 → (场景, pc)。实测全局唯一，见模块文档。
+    labels: HashMap<String, (SceneKey, usize)>,
+    /// 当前场景。
+    current: Option<SceneKey>,
+    /// 当前程序计数器。
+    pc: usize,
+    /// 变量表。`w027` / `flg1300` 等，初值 0。
+    vars: HashMap<String, i64>,
+    /// 调用栈。
+    call_stack: Vec<Frame>,
+    /// 最近一次 `\Speaker(n)` —— 对白动作要带上它。
+    speaker: Option<u32>,
+    /// 执行器状态。
+    state: RunState,
+    /// 上限。
+    limits: Limits,
+    /// 执行统计。
+    stats: crate::VmStats,
+}
+
+impl Vm {
+    /// 用一份解析好的脚本建 VM，脚本 ID 记为 `"main"`。
+    ///
+    /// 建 VM 时会把**所有场景摊平成线性指令流并建标签表**
+    /// （[`Program::compile`]）。这一步是 O(脚本大小)，每份脚本只做一次。
+    pub fn new(script: Script) -> Self {
+        let mut vm = Self::empty();
+        vm.add_script("main", script);
+        vm
+    }
+
+    /// 建一个空 VM（一个场景都没有）。
+    pub fn empty() -> Self {
+        Self {
+            scenes: HashMap::new(),
+            order: Vec::new(),
+            labels: HashMap::new(),
+            current: None,
+            pc: 0,
+            vars: HashMap::new(),
+            call_stack: Vec::new(),
+            speaker: None,
+            state: RunState::Finished,
+            limits: Limits::default(),
+            stats: crate::VmStats::default(),
+        }
+    }
+
+    /// 追加一份脚本，返回本次新增的场景主键。
+    ///
+    /// **变量、调用栈、当前位置全部保留** —— 这就是引擎「换 buffer」的等价物
+    /// （见模块文档）。同一 `script_id` 装两次时：场景已存在的跳过，
+    /// 并计入 [`crate::VmStats::duplicate_scenes`]。
+    pub fn add_script(&mut self, script_id: &str, script: Script) -> Vec<SceneKey> {
+        let mut added = Vec::new();
+        for scene in &script.scenes {
+            let key = SceneKey {
+                script: script_id.to_string(),
+                scene: scene.id.clone(),
+            };
+            if self.scenes.contains_key(&key) {
+                self.stats.duplicate_scenes += 1;
+                continue;
+            }
+            self.register_scene(&key, scene);
+            added.push(key);
+        }
+        added
+    }
+
+    fn register_scene(&mut self, key: &SceneKey, scene: &Scene) {
+        let program = Program::compile(scene);
+        for (name, pc) in &program.labels {
+            match self.labels.get(name) {
+                // 实测 0 例跨文件重名；同文件内重名 1 例（取第一个定义）。
+                Some((_, _)) => self.stats.duplicate_labels += 1,
+                None => {
+                    self.labels
+                        .insert(name.clone(), (key.clone(), *pc));
+                }
+            }
+        }
+        self.scenes.insert(
+            key.clone(),
+            SceneEntry {
+                program,
+            },
+        );
+        self.order.push(key.clone());
+    }
+
+    /// 替换上限。
+    pub fn with_limits(mut self, limits: Limits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// 改上限（原地）。
+    pub fn set_limits(&mut self, limits: Limits) {
+        self.limits = limits;
+    }
+
+    /// 当前上限。
+    pub const fn limits(&self) -> Limits {
+        self.limits
+    }
+
+    /// 全部场景主键（按装载顺序）。
+    pub fn scene_keys(&self) -> &[SceneKey] {
+        &self.order
+    }
+
+    /// 全部场景 ID（按装载顺序，已去掉脚本 ID）。
+    pub fn scene_ids(&self) -> Vec<&str> {
+        self.order.iter().map(|k| k.scene.as_str()).collect()
+    }
+
+    /// 第一个场景的主键。
+    pub fn first_scene_key(&self) -> Option<&SceneKey> {
+        self.order.first()
+    }
+
+    /// 第一个场景的 ID。
+    pub fn first_scene(&self) -> Option<&str> {
+        self.order.first().map(|k| k.scene.as_str())
+    }
+
+    /// 从某个场景开始执行。
+    ///
+    /// `scene_id` 可以是裸场景 ID（`IDS0627`）或带脚本 ID 的 `脚本#场景`。
+    ///
+    /// 会**清空调用栈与说话人**（`\Speaker` 是场景内状态），但**保留变量**
+    /// —— 变量是跨场景的存档状态（`docs/08` §7 的 `flg` 位图与 `w` 数组都在
+    /// 引擎对象上，不随换文件重置）。
+    pub fn start(&mut self, scene_id: &str) -> Result<()> {
+        let key = self
+            .resolve_scene(scene_id)
+            .ok_or_else(|| VmError::SceneNotFound {
+                id: scene_id.to_string(),
+                available: self.nearby_scene_ids(scene_id),
+            })?;
+        self.current = Some(key);
+        self.pc = 0;
+        self.call_stack.clear();
+        self.speaker = None;
+        self.state = RunState::Running;
+        Ok(())
+    }
+
+    /// 启动到**第一个场景**（`start(first_scene)` 的便捷写法）。
+    pub fn start_first(&mut self) -> Result<()> {
+        let first = self
+            .first_scene_key()
+            .cloned()
+            .ok_or_else(|| VmError::SceneNotFound {
+                id: String::new(),
+                available: Vec::new(),
+            })?;
+        self.start(&first.qualified())
+    }
+
+    /// 当前场景主键。
+    pub fn current_scene_key(&self) -> Option<&SceneKey> {
+        self.current.as_ref()
+    }
+
+    /// 当前场景 ID（未启动时为 `None`）。
+    pub fn current_scene(&self) -> Option<&str> {
+        self.current.as_ref().map(|k| k.scene.as_str())
+    }
+
+    /// 当前脚本 ID。
+    pub fn current_script(&self) -> Option<&str> {
+        self.current.as_ref().map(|k| k.script.as_str())
+    }
+
+    /// 当前 `pc`。
+    pub const fn pc(&self) -> usize {
+        self.pc
+    }
+
+    /// 调用栈深度。
+    pub fn call_depth(&self) -> usize {
+        self.call_stack.len()
+    }
+
+    /// 调用栈快照（调试用）。
+    pub fn call_stack(&self) -> &[Frame] {
+        &self.call_stack
+    }
+
+    /// 累计统计。
+    pub const fn stats(&self) -> &crate::VmStats {
+        &self.stats
+    }
+
+    /// 取可变统计（上层可以清零）。
+    pub const fn stats_mut(&mut self) -> &mut crate::VmStats {
+        &mut self.stats
+    }
+
+    /// 读变量；未赋过值的返回 0（任务书：初值 0）。
+    pub fn var(&self, name: &str) -> i64 {
+        self.vars.get(name).copied().unwrap_or(0)
+    }
+
+    /// 写变量。
+    pub fn set_var(&mut self, name: &str, v: i64) {
+        self.vars.insert(name.to_string(), v);
+    }
+
+    /// 全部变量（存档 / 调试用）。
+    pub fn vars(&self) -> &HashMap<String, i64> {
+        &self.vars
+    }
+
+    /// 当前场景是否已执行完（走到末尾 / `\Exit` / 跨文件交出控制权）。
+    pub const fn is_finished(&self) -> bool {
+        !matches!(self.state, RunState::Running)
+    }
+
+    /// 是否已交出控制权、正在等上层装载别的脚本（见 `Action::SceneChange`）。
+    pub const fn is_awaiting_load(&self) -> bool {
+        matches!(self.state, RunState::AwaitingLoad)
+    }
+
+    /// 回填选项结果：选择第 `index` 项（0 起），共 `count` 项。
+    ///
+    /// `docs/08` §6.4：引擎读完选项后把 `flg0000+k` 写成 1/0，脚本随后用
+    /// `[ flg0000 == 1 ]{ <Lxxxx }` 链分派。实测 257 个选项块里 236 个后面紧跟
+    /// `[ flg0000 == 1 ]`，1 个跟 `flg0001 == 1`。
+    ///
+    /// 这里只写标志位，**不自动跳转** —— 分派本来就在脚本里。
+    pub fn choose(&mut self, index: usize, count: usize) {
+        for k in 0..count.max(1) {
+            let v = i64::from(k == index);
+            self.set_var(&format!("flg{k:04}"), v);
+        }
+    }
+
+    /// 执行到下一条能产生 [`Action`] 的语句。
+    ///
+    /// 赋值、标签、条件求值、`\Speaker` 这类**纯状态更新**会被连续消化掉，
+    /// 直到遇到对白 / 命令 / 选项 / 结束。
+    ///
+    /// # 错误
+    ///
+    /// - [`VmError::SceneNotFound`]：还没 `start`。
+    /// - [`VmError::TargetNotFound`]：跳转目标解析不到（真实数据 0 例）。
+    /// - [`VmError::StepLimitExceeded`]：单步指令配额用尽（疑似死循环）。
+    /// - [`VmError::CallDepthExceeded`]：`<L` 递归过深。
+    ///
+    /// # 幂等性
+    ///
+    /// 已经结束（[`Vm::is_finished`]）之后再调用，**一律返回 [`Action::Exit`]**
+    /// 且不执行任何指令。这条很重要：`\Exit` 之后不该再跑，跨文件交出控制权
+    /// 之后也不该重跑同一个跳转（否则会无限返回同一个 `SceneChange`）。
+    pub fn step(&mut self) -> Result<Action> {
+        if self.state != RunState::Running {
+            return Ok(Action::Exit);
+        }
+        let Some(start_key) = self.current.clone() else {
+            return Err(VmError::SceneNotFound {
+                id: String::new(),
+                available: Vec::new(),
+            });
+        };
+        let mut executed: u32 = 0;
+
+        loop {
+            if executed >= self.limits.max_instr_per_step {
+                return Err(VmError::StepLimitExceeded {
+                    executed,
+                    scene: self
+                        .current
+                        .as_ref()
+                        .map_or_else(String::new, |k| k.qualified()),
+                    pc: self.pc,
+                });
+            }
+            executed += 1;
+            self.stats.instr += 1;
+
+            let Some(instr) = self.peek_instr().cloned() else {
+                // 走到程序末尾，等价于引擎在最后一条之后把行指针推过 `}/`，
+                // 然后执行 `sub_41EF20`（seek_to_next_line_starting_with("ID")）。
+                self.stats.program_end += 1;
+                if let Some(action) = self.leave_program() {
+                    return Ok(action);
+                }
+                continue;
+            };
+
+            match instr {
+                // 执行期空操作（docs/08 §2.1：`:Lxxxx` 在字符分派表里是 no-op）
+                Instr::Label(_) => self.pc += 1,
+
+                Instr::JumpIfFalse { expr, target } => {
+                    self.stats.conds += 1;
+                    // 先求值再动 pc：eval 可能读变量，且要计入 raw_exprs
+                    let truth = self.eval_bool(&expr);
+                    if truth {
+                        self.pc += 1;
+                    } else {
+                        self.stats.conds_false += 1;
+                        self.pc = target;
+                    }
+                }
+
+                Instr::Assign { var, value } => {
+                    // 复合赋值（`w033 += w012`）是「读-改-写」目标变量，
+                    // 不能当成普通右值求值 —— 见 `Vm::eval` 里 Compound 的说明。
+                    let v = match &value {
+                        Expr::Compound { op, rhs } => {
+                            self.stats.compound_assigns += 1;
+                            let cur = self.var(&var);
+                            let delta = self.eval(rhs);
+                            apply_binop(*op, cur, delta)
+                        }
+                        other => self.eval(other),
+                    };
+                    self.vars.insert(var, v);
+                    self.stats.assigns += 1;
+                    self.pc += 1;
+                }
+
+                Instr::Goto { target, section } => {
+                    self.stats.gotos += 1;
+                    match self.resolve(&target, section.as_deref()) {
+                        Resolution::Local { scene, pc } => {
+                            self.current = Some(scene);
+                            self.pc = pc;
+                        }
+                        Resolution::OtherFile { file, scene } => {
+                            self.state = RunState::AwaitingLoad;
+                            self.stats.scene_changes += 1;
+                            return Ok(Action::SceneChange {
+                                file: Some(file),
+                                target: scene,
+                            });
+                        }
+                        Resolution::Missing => {
+                            self.stats.unresolved_targets += 1;
+                            return Err(VmError::TargetNotFound {
+                                target: target.clone(),
+                                scene: self
+                                    .current
+                                    .as_ref()
+                                    .map_or_else(String::new, SceneKey::qualified),
+                            });
+                        }
+                    }
+                }
+
+                Instr::Call { target, section } => {
+                    self.stats.calls += 1;
+                    match self.resolve(&target, section.as_deref()) {
+                        Resolution::Local { scene, pc } => {
+                            if self.call_stack.len() >= self.limits.max_call_depth {
+                                return Err(VmError::CallDepthExceeded {
+                                    limit: self.limits.max_call_depth,
+                                    scene: self
+                                        .current
+                                        .as_ref()
+                                        .map_or_else(String::new, SceneKey::qualified),
+                                });
+                            }
+                            // 压帧：返回点是 call 的**下一条**（引擎帧 +264 存的是
+                            // 已推进过的偏移，等价于「下一条」）
+                            self.call_stack.push(Frame {
+                                scene: self.current.clone().unwrap_or(start_key.clone()),
+                                pc: self.pc + 1,
+                            });
+                            self.current = Some(scene);
+                            self.pc = pc;
+                        }
+                        Resolution::OtherFile { file, scene } => {
+                            // 跨文件 call：引擎会压帧 + 换 buffer，返回时 buffer 也能还原。
+                            // 只装了一份脚本时没法返回 ⇒ 交出控制权，并**保留调用栈**，
+                            // 让上层装载新脚本后能接着跑。
+                            self.state = RunState::AwaitingLoad;
+                            self.stats.scene_changes += 1;
+                            return Ok(Action::SceneChange {
+                                file: Some(file),
+                                target: scene,
+                            });
+                        }
+                        Resolution::Missing => {
+                            self.stats.unresolved_targets += 1;
+                            return Err(VmError::TargetNotFound {
+                                target: target.clone(),
+                                scene: self
+                                    .current
+                                    .as_ref()
+                                    .map_or_else(String::new, SceneKey::qualified),
+                            });
+                        }
+                    }
+                }
+
+                Instr::Return => {
+                    // 裸 `/`：弹帧还原；栈空 ⇒ 场景结束（docs/08 §3.3）
+                    self.stats.returns += 1;
+                    match self.call_stack.pop() {
+                        Some(frame) => {
+                            self.current = Some(frame.scene);
+                            self.pc = frame.pc;
+                        }
+                        None => {
+                            self.stats.returns_empty_stack += 1;
+                            if let Some(action) = self.leave_program() {
+                                return Ok(action);
+                            }
+                        }
+                    }
+                }
+
+                Instr::Cmd(cmd) => {
+                    self.pc += 1;
+                    if let Some(action) = self.exec_command(&cmd) {
+                        return Ok(action);
+                    }
+                }
+
+                Instr::Dialogue(block) => {
+                    self.pc += 1;
+                    self.stats.dialogues += 1;
+                    self.stats.dialogue_lines += block.lines.len();
+                    return Ok(Action::Dialogue {
+                        speaker: self.speaker,
+                        lines: block.lines,
+                    });
+                }
+
+                Instr::Choice(block) => {
+                    self.pc += 1;
+                    self.stats.choices += 1;
+                    let options = choice_options(&block);
+                    self.stats.choice_options += options.len();
+                    return Ok(Action::Choice { options });
+                }
+
+                Instr::Raw(text) => {
+                    self.pc += 1;
+                    self.stats.unknowns += 1;
+                    return Ok(Action::Unknown {
+                        name: text,
+                        args: Vec::new(),
+                    });
+                }
+            }
+        }
+    }
+
+    /// 一直跑到 `\Exit` / 跨文件 / 场景末尾，返回**所有**动作。
+    ///
+    /// 仅供测试与工具使用；游戏主循环应当自己驱动 [`Vm::step`]，
+    /// 因为真实播放需要在每条动作上等用户输入。
+    pub fn run(&mut self) -> Vec<Action> {
+        let mut out = Vec::new();
+        while out.len() < self.limits.max_actions {
+            match self.step() {
+                Ok(a) => {
+                    let stop = a.is_exit() || matches!(a, Action::SceneChange { .. });
+                    out.push(a);
+                    if stop {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    // 出错了也要把现场记下来，不让调用方静默拿到半截结果
+                    self.stats.errors += 1;
+                    self.stats.last_error = Some(e.to_string());
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    // ------------------------------------------------------------------
+    // 内部：取指令 / 解析目标
+    // ------------------------------------------------------------------
+
+    fn peek_instr(&self) -> Option<&Instr> {
+        let key = self.current.as_ref()?;
+        self.scenes.get(key)?.program.code.get(self.pc).map(|a| &a.instr)
+    }
+
+    /// 离开当前程序块（`}/` 执行期 / 裸 `/` 且栈空 / 掉出程序末尾）。
+    ///
+    /// 复刻 `sub_41EF20`（@ `0x41EF20`）：**读到下一行以 `ID` 开头为止**
+    /// （常量 `aId` @ `0x4E23DC`），即「跳过当前场景，落到下一个场景」。
+    /// `docs/08` §3.3 与 §8 都记了这一条。
+    ///
+    /// 返回 `Some(action)` 表示应当中断本次 [`Vm::step`]：
+    ///
+    /// - 调用栈**非空** ⇒ `}/` 在调用块里 = **返回**（`docs/08` §3.3 的
+    ///   `case '/'` / `case '}'` 两支都在弹帧），不产生动作，继续执行；
+    /// - 栈空且在**同一份脚本**里还有下一个场景 ⇒ 移到那个场景的起点，
+    ///   不产生动作（引擎只是把行指针推到了下一个 `ID` 行）；
+    /// - 栈空且本文件**没有**下一个场景 ⇒ [`Action::Exit`]（整份脚本结束）。
+    fn leave_program(&mut self) -> Option<Action> {
+        // ① 调用块边界 = 返回
+        if let Some(frame) = self.call_stack.pop() {
+            self.stats.returns += 1;
+            self.current = Some(frame.scene);
+            self.pc = frame.pc;
+            return None;
+        }
+
+        // ② 同一脚本里的下一个场景
+        let Some(cur) = self.current.clone() else {
+            self.state = RunState::Finished;
+            return Some(Action::Exit);
+        };
+        let next = self
+            .order
+            .iter()
+            .skip_while(|k| **k != cur)
+            .nth(1)
+            .filter(|k| k.script == cur.script)
+            .cloned();
+        match next {
+            Some(key) => {
+                self.stats.scene_advances += 1;
+                self.current = Some(key);
+                self.pc = 0;
+                // ⚠ 新场景不等于「说话人重置」—— `\Speaker` 是引擎对象上的状态
+                // （`docs/10` §4.3 的页记录里才带 SPEAKER），这里保持原样。
+                None
+            }
+            None => {
+                self.stats.program_end += 1;
+                self.state = RunState::Finished;
+                Some(Action::Exit)
+            }
+        }
+    }
+
+    /// 载入场景失败时给的可选项（尽量贴近请求，方便定位）。
+    fn nearby_scene_ids(&self, requested: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        // `SMELL`: 先给前缀相近的，再给前几个兜底
+        let stem: String = requested
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() && !c.is_ascii_digit())
+            .collect();
+        for k in &self.order {
+            if !stem.is_empty() && k.scene.starts_with(&stem) && out.len() < 8 {
+                out.push(k.qualified());
+            }
+        }
+        for k in &self.order {
+            if out.len() >= 8 {
+                break;
+            }
+            let q = k.qualified();
+            if !out.contains(&q) {
+                out.push(q);
+            }
+        }
+        out
+    }
+
+    /// 把「裸场景 ID」或「`脚本#场景`」解析成场景主键。
+    fn resolve_scene(&self, id: &str) -> Option<SceneKey> {
+        let id = id.trim();
+        if id.is_empty() {
+            return None;
+        }
+        // ① 带脚本 ID 的完整形式
+        if let Some((script, scene)) = id.split_once('#') {
+            let key = SceneKey {
+                script: script.to_string(),
+                scene: scene.to_string(),
+            };
+            if self.scenes.contains_key(&key) {
+                return Some(key);
+            }
+            return None;
+        }
+        // ② 裸场景 ID：优先当前脚本，其次全局搜索（实测 ID 全局唯一）
+        if let Some(cur) = &self.current {
+            let key = SceneKey {
+                script: cur.script.clone(),
+                scene: id.to_string(),
+            };
+            if self.scenes.contains_key(&key) {
+                return Some(key);
+            }
+        }
+        for k in &self.order {
+            if k.scene == id {
+                return Some(k.clone());
+            }
+        }
+        None
+    }
+
+    /// 解析一个跳转目标。
+    fn resolve(&self, target: &str, section: Option<&str>) -> Resolution {
+        let target = target.trim();
+
+        // ① 标签（全局唯一，见模块文档）
+        if let Some((key, pc)) = self.labels.get(target) {
+            return Resolution::Local {
+                scene: key.clone(),
+                pc: *pc,
+            };
+        }
+        // ② 目标就是场景 ID
+        if let Some(key) = self.resolve_scene(target) {
+            return Resolution::Local { scene: key, pc: 0 };
+        }
+        // ③ `XXXX->IDSyyyy`：`->` 后半段是场景 ID
+        if let Some(sec) = section {
+            let sec = sec.trim();
+            if let Some(key) = self.resolve_scene(sec) {
+                return Resolution::Local { scene: key, pc: 0 };
+            }
+            // ④ 前后都不是本地场景 ⇒ 需要装载 `XXXX.scn`（引擎的 strncpy(4)+".scn"）
+            let file = target
+                .chars()
+                .take(4)
+                .collect::<String>()
+                .trim()
+                .to_string();
+            return Resolution::OtherFile {
+                file,
+                scene: sec.to_string(),
+            };
+        }
+        // ⑤ 都没有（真实数据 0 例）
+        Resolution::Missing
+    }
+
+    // ------------------------------------------------------------------
+    // 内部：执行 `\` 指令
+    // ------------------------------------------------------------------
+
+    /// 执行一条 `\` 指令；返回 `Some(action)` 表示要中断本次 step。
+    fn exec_command(&mut self, cmd: &scn_parser::ast::Command) -> Option<Action> {
+        self.stats.commands += 1;
+        *self
+            .stats
+            .command_names
+            .entry(cmd.name.to_ascii_uppercase())
+            .or_default() += 1;
+
+        // 指令名大小写不敏感（引擎 `_strnicmp`，docs/07 §2）
+        let name = cmd.name.to_ascii_uppercase();
+        let args = &cmd.args;
+
+        let action = match name.as_str() {
+            // ---- 纯状态更新（不产生动作）----
+            "SPEAKER" => {
+                self.speaker = arg_int(args, 0).map(|v| v as u32);
+                return None;
+            }
+            // `\SelStart` 单看只是状态指令（置状态码 14，docs/08 §1.3），
+            // 选项文本在紧随其后的 `@(ss` 块里，由 `Instr::Choice` 统一交出。
+            "SELSTART" => return None,
+
+            // ---- 有专用动作 ----
+            // `\Face(a,b,c,d)`：只有 a 是 MINIFACE 编号（docs/10 §6.1）
+            "FACE" => Action::ShowFace {
+                id: arg_int(args, 0).unwrap_or(0) as u32,
+            },
+            // `\Bgm(a,b,c,d,e)`：第 2 个实参是 `BGM_Axx.wav` 的编号（docs/04 §7.3）
+            "BGM" => Action::PlayBgm {
+                id: arg_int(args, 1).unwrap_or(0) as u32,
+            },
+            // `\Voice(name,n)`：第 1 个实参是文件名基名（docs/04 §7.3）
+            "VOICE" => Action::PlayVoice {
+                name: arg_text(args, 0),
+                arg2: arg_int(args, 1),
+            },
+            // `\Se(a,b,c,id)`：第 4 个实参是 `sea_xxxx.wav` 的编号（docs/04 §7.3）
+            "SE" => Action::PlaySe {
+                id: arg_int(args, 3).or_else(|| arg_int(args, 0)).unwrap_or(0) as u32,
+            },
+            // `\Wait(t)`：秒 → 毫秒（docs/08 §1.3 / docs/10 §3.6）
+            "WAIT" => Action::Wait {
+                ms: wait_ms(args),
+            },
+            // `\Exit(n)`：脚本结束（docs/08 §1.3，状态码 15）
+            "EXIT" => {
+                self.state = RunState::Finished;
+                return Some(Action::Exit);
+            }
+
+            // ---- 已知但无专用动作：记进 Other，信息一点不丢 ----
+            _ if is_known_command(&name) => {
+                self.stats.others += 1;
+                Action::Other {
+                    name,
+                    args: args.iter().map(arg_raw).collect(),
+                }
+            }
+
+            // ---- 完全不在 37 条指令表里：Unknown（记录，不 panic）----
+            _ => {
+                self.stats.unknowns += 1;
+                Action::Unknown {
+                    name: cmd.name.clone(),
+                    args: args.iter().map(arg_raw).collect(),
+                }
+            }
+        };
+        Some(action)
+    }
+}
+
+/// 目标解析结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Resolution {
+    /// 已装载的场景内可达。
+    Local {
+        /// 目标场景。
+        scene: SceneKey,
+        /// 目标 `pc`。
+        pc: usize,
+    },
+    /// 需要装载另一份 `.scn`。
+    OtherFile {
+        /// `XXXX->` 的前缀（引擎拼 `XXXX.scn`）；无前缀时为空串。
+        file: String,
+        /// `->` 之后��键。
+        scene: String,
+    },
+    /// 解析不到。
+    Missing,
+}
+
+// ----------------------------------------------------------------------
+// 指令名表
+// ----------------------------------------------------------------------
+
+/// `docs/08` §1.3 的 **37 项**指令表（规范化成大写、去掉反斜杠与 `(`）。
+///
+/// 索引 7 是裸 `\` —— 它在本 crate 里永远不会从 `Stmt::Command` 来
+/// （解析器把 `\` + 非 ASCII 的行落进 `Stmt::Raw`），所以表里不需要它。
+pub const KNOWN_COMMANDS: &[&str] = &[
+    "SCENECHG",
+    "GFLASH",
+    "GSHAKESTART",
+    "GSHAKEOFF",
+    "GFADE",
+    "BMOVE",
+    "GCUT",
+    "WAIT",
+    "CALCFORM",
+    "SELNUM",
+    "SELSTART",
+    "FONTCOLOR",
+    "FONTSIZE",
+    "BGM",
+    "VOICE",
+    "SE",
+    "MOVIE",
+    "SAVELABEL",
+    "GETRAND",
+    "RANDJUMP",
+    "SPEAKER",
+    "EXIT",
+    "ITEMWIN",
+    "FACE",
+    "TIMESET",
+    "TIMEADD",
+    "ICATCH",
+    "PARAMWIN",
+    "TIMECHECK",
+    "RATSHOW",
+    "RATWAIT",
+    "RATCLEAR",
+    "CHAPTER",
+    "FONTCLEAR",
+    "SAVEENABLE",
+    "SESTATECHG",
+];
+
+/// 是不是 `docs/08` 里的已知指令（大小写不敏感）。
+pub fn is_known_command(name: &str) -> bool {
+    KNOWN_COMMANDS.iter().any(|k| k.eq_ignore_ascii_case(name))
+}
+
+// ----------------------------------------------------------------------
+// 实参取值
+// ----------------------------------------------------------------------
+
+/// 取第 `idx` 个实参的整数。非数值实参返回 `None`（**不猜**）。
+fn arg_int(args: &[Arg], idx: usize) -> Option<i64> {
+    match args.get(idx)? {
+        Arg::Int { value, .. } => Some(*value),
+        Arg::Float { value, .. } => Some(*value as i64),
+        // `w004` / `R00001` 这类 Word 在指令里偶有出现
+        // （`\TimeCheck(12:19,w004)`、`\RandJump(R00001,flg0011,6)`），
+        // 语义未验证，不当整数猜。
+        _ => None,
+    }
+}
+
+/// 取第 `idx` 个实参的**原文**（保留前导零，如 `020`）。
+fn arg_text(args: &[Arg], idx: usize) -> String {
+    args.get(idx).map(arg_raw).unwrap_or_default()
+}
+
+/// 实参原文。
+fn arg_raw(a: &Arg) -> String {
+    match a {
+        Arg::Int { text, .. } | Arg::Float { text, .. } | Arg::Time(text) => text.clone(),
+        Arg::Word(w) => w.clone(),
+        Arg::Raw(s) => s.clone(),
+    }
+}
+
+/// `\Wait(t)` 的毫秒数。
+///
+/// `docs/08` §1.3 记参数按 `atof` 当**秒**解析；`docs/10` §3.6 确认用
+/// `GetTickCount` 记账、Ctrl 可跳过。实测 784 次里 783 次是 float
+/// （`1.0` / `0.3` / `0.6`…），1 次是 int。
+fn wait_ms(args: &[Arg]) -> u32 {
+    let secs = match args.first() {
+        Some(Arg::Float { value, .. }) => *value,
+        Some(Arg::Int { value, .. }) => *value as f64,
+        _ => return 0,
+    };
+    if !secs.is_finite() || secs <= 0.0 {
+        return 0;
+    }
+    // 上限 1 小时：防止坏数据把上层卡死
+    ((secs * 1000.0).round() as u64).min(3_600_000) as u32
+}
+
+/// 从选项块里取选项文本。
+///
+/// 实测块内结构恒为 `\SelStart(n)` + N 行纯文本（N = 1..=5）。
+/// 原文普遍带引号（`"对天使队伸出援手！"`），**引号保留** —— 引擎的选项收集
+/// `sub_4202C0` 是整行 `strcpy`，没有去引号的证据。
+fn choice_options(block: &scn_parser::ast::ChoiceBlock) -> Vec<String> {
+    block
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            scn_parser::ast::ChoiceItem::Text(t) => Some(t.trim().to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+// ----------------------------------------------------------------------
+// 表达式求值
+// ----------------------------------------------------------------------
+
+impl Vm {
+    /// 求表达式的整数值。
+    ///
+    /// | 变体 | 求值 |
+    /// |---|---|
+    /// | `Int(i)` | `i` |
+    /// | `Float(f)` | `f as i64`（截断） |
+    /// | `Var(name)` | 变量表，未赋值 = 0 |
+    /// | `Binary` | 四则运算，**除以 0 得 0**（不 panic） |
+    /// | `Compound { op, rhs }` | **恒为 0** —— 见下 |
+    /// | `Compare` | 真 1 / 假 0 |
+    /// | `And` | 全部为真 1，否则 0 |
+    /// | `Raw` | 0，并计入 [`crate::VmStats::raw_exprs`] |
+    ///
+    /// # 复合赋值为什么返回 0
+    ///
+    /// `Expr::Compound` 只是**右值**，真正的语义是「读-改-写目标变量」，
+    /// 由 [`Vm::step`] 在 `Instr::Assign` 分支里完成。它作为裸表达式参与
+    /// 下文求值时没有意义，返回 0 并计入统计，**不猜**
+    /// （`docs/04` §12.2 也把复合赋值含义列为未验证）。
+    pub fn eval(&self, e: &Expr) -> i64 {
+        match e {
+            Expr::Int(i) => *i,
+            Expr::Float(f) => *f as i64,
+            Expr::Var(name) => self.var(name),
+            Expr::Binary { op, lhs, rhs } => {
+                let a = self.eval(lhs);
+                let b = self.eval(rhs);
+                apply_binop(*op, a, b)
+            }
+            Expr::Compound { .. } => 0,
+            Expr::Compare { op, lhs, rhs } => {
+                let a = self.eval(lhs);
+                let b = self.eval(rhs);
+                i64::from(compare(*op, a, b))
+            }
+            Expr::And(items) => i64::from(items.iter().all(|x| self.eval_bool(x))),
+            Expr::Raw(_) => 0,
+        }
+    }
+
+    /// 求布尔值（条件的「真 / 假」）。
+    ///
+    /// 与 [`Vm::eval`] 的区别：这里 `And` **短路**，与 `sub_41ED80`
+    /// （`docs/08` §5.2）的「任一行假立即跳去跳过整块」一致。
+    pub fn eval_bool(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Compare { op, lhs, rhs } => compare(*op, self.eval(lhs), self.eval(rhs)),
+            Expr::And(items) => items.iter().all(|x| self.eval_bool(x)),
+            // 非比较表达式当条件：真实数据 1628 个条件块全是 Compare 或
+            // And(Compare)，这里按「非 0 即真」兜底。
+            other => self.eval(other) != 0,
+        }
+    }
+}
+
+/// 比较运算（`sub_41EB20` @ `0x41EB20`，docs/08 §5.1）。
+fn compare(op: CmpOp, a: i64, b: i64) -> bool {
+    match op {
+        CmpOp::Eq => a == b,
+        CmpOp::Ne => a != b,
+        CmpOp::Ge => a >= b,
+        CmpOp::Le => a <= b,
+        CmpOp::Gt => a > b,
+        CmpOp::Lt => a < b,
+    }
+}
+
+/// 四则运算，**除以 0 得 0**（坏数据不许 panic）。
+fn apply_binop(op: scn_parser::ast::BinOp, a: i64, b: i64) -> i64 {
+    use scn_parser::ast::BinOp;
+    match op {
+        BinOp::Add => a.saturating_add(b),
+        BinOp::Sub => a.saturating_sub(b),
+        BinOp::Mul => a.saturating_mul(b),
+        BinOp::Div => {
+            if b == 0 {
+                0
+            } else {
+                a / b
+            }
+        }
+    }
+}

@@ -4,7 +4,7 @@
 # 不要手改；改用工具写入：
 #   python tools/rev_add.py    --va 0x... --name ... --summary ...
 #   python tools/rev_update.py --va 0x... --field ... --value ...
-# 共 12 个 symbol + 5 个 data
+# 共 13 个 symbol + 5 个 data
 #   python tools/rev_retire.py --va 0x... --reason ...
 # 查询：python tools/rev_query.py 0x... | --grep 关键词 | --list
 
@@ -172,7 +172,7 @@ va = 0x41F650
 module = 'GA_chs_window.exe'
 name = 'Scenario_EscapeFontColor'
 kind = 'function'
-summary = '把 \\FontColor(n) 转成文本流里的 \\c(n) 转义'
+summary = '把 \\\\FontColor(n) 转成文本流里的 \\\\c(n) 转义'
 confidence = 'confirmed'
 verified_by = 'rev-ui'
 verified_at = '2026-12-03'
@@ -216,12 +216,26 @@ switch(index) 编译成跳转表：0x420A9A: jmp ds:jpt_420A9A[edi*4]
 调用 Scenario_MatchCommand (0x41F390) 拿到索引。
 '''
 
+[[symbol]]
+va = 0x421580
+module = 'GA_chs_window.exe'
+name = 'Scenario_KinsokuCheck'
+kind = 'function'
+summary = '禁则判定: strncmp(ptr, entry, 2) 比较原始字节'
+confidence = 'confirmed'
+verified_by = 'm3-text'
+verified_at = '2026-12-03T04:14:33+0900'
+evidence = ['docs/20-文字渲染实现.md; sub_421580.asm']
+notes = '''
+禁则表实际是 44 项不是 45 项（176字节/4）。其中2项是ASCII序列 !! 和 !?。用 strncmp 比 2 字节。
+'''
+
 [[data]]
 va = 0x4E1B10
 module = 'GA_chs_window.exe'
 name = 'gBaseTablePath'
 kind = 'string'
-summary = '"dat\\gadat000.pak+ga_base.tbl" —— 全局配置表路径'
+summary = '"dat\\\\gadat000.pak+ga_base.tbl" —— 全局配置表路径'
 confidence = 'confirmed'
 verified_by = 'fmt-script-spec'
 verified_at = '2026-12-03'
@@ -255,7 +269,7 @@ va = 0x4E2C6C
 module = 'GA_chs_window.exe'
 name = 'gScenarioCommandNames'
 kind = 'string_table'
-summary = '脚本指令名字符串起始（\\SceneChg( 等）'
+summary = '脚本指令名字符串起始（\\\\SceneChg( 等）'
 confidence = 'confirmed'
 verified_by = 'lead'
 verified_at = '2026-12-03'
@@ -270,16 +284,13 @@ va = 0x4E30D8
 module = 'GA_chs_window.exe'
 name = 'gLineBreakForbiddenSJIS'
 kind = 'byte_array'
-summary = '换行禁则表 45 项（SJIS 标点/小假名）'
+summary = '换行禁则表 44 项（SJIS 标点/小假名，含 !! 和 !?）'
 confidence = 'confirmed'
 verified_by = 'rev-ui'
 verified_at = '2026-12-03'
 evidence = ['docs/10-UI交互逻辑.md §2']
 notes = '''
-内容：』」＞】》〉｝］〕）々〃ゞゝヾヽ゜゛？！，。、・ーァィゥェォ…
-注意：这是 SJIS 标点，**中文全角标点不在表内**。
-日文原版遗留，重写版必须照抄才能与原版一致。
-范围 0x4E30D8~0x4E3188。
+内容：44 项不是 45 项（176 字节 / 4）。含 2 个 ASCII 序列 !! 和 !?。用 sub_421580 的 strncmp(ptr,entry,2) 比较原始字节。注意：这是 SJIS 标点，中文全角标点不在表内，日文原版遗留，重写版必须照抄。
 '''
 
 [[data]]
