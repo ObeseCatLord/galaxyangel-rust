@@ -1,0 +1,10 @@
+[package]
+name = "fmt-hub"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "IPF 容器格式：索引 + 分卷 + Z0 解压（只读）"
+
+[dependencies]
+asset-source.workspace = true

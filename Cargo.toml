@@ -2,6 +2,8 @@
 resolver = "2"
 members = [
     "crates/asset-source",
+    "crates/nametable",
+    "crates/fmt-hub",
 ]
 
 [workspace.package]
@@ -11,3 +13,15 @@ rust-version = "1.75"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
+asset-source = { path = "crates/asset-source" }
+nametable = { path = "crates/nametable" }
+fmt-hub = { path = "crates/fmt-hub" }
+
+# 注意：本项目刻意 **不引入任何外部依赖**，全部用标准库实现。
+#
+# 原因：开发代理运行在 Low 完整性级别，Schannel 无法取得凭据，
+# cargo 拉取 crates.io / 镜像一律失败（详见 docs/05-工具链排障.md）。
+# 零依赖让 `cargo build` 永远不需要联网，也顺带让 Android/iOS 交叉编译
+# 少一层供应链风险。
+#
+# 需要 zlib 解压、CRC32、图像解码时，自行在 crate 内实现最小可用版本。

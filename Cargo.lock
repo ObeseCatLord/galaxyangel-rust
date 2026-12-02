@@ -5,3 +5,14 @@ version = 3
 [[package]]
 name = "asset-source"
 version = "0.1.0"
+
+[[package]]
+name = "fmt-hub"
+version = "0.1.0"
+dependencies = [
+ "asset-source",
+]
+
+[[package]]
+name = "nametable"
+version = "0.1.0"
