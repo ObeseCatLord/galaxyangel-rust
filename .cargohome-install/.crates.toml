@@ -1,7 +1,0 @@
-[v1]
-"cargo-ndk 4.1.2 (registry+https://github.com/rust-lang/crates.io-index)" = [
-    "cargo-ndk-env.exe",
-    "cargo-ndk-runner.exe",
-    "cargo-ndk-test.exe",
-    "cargo-ndk.exe",
-]
