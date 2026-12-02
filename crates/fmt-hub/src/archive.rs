@@ -250,7 +250,7 @@ impl HubArchive {
     }
 
     /// 打开一条条目的**原始存储字节**流（不解压，直接从分卷切）。
-    pub fn open_stored<'a>(&'a self, entry: &Entry) -> Result<VolumeSlice> {
+    pub fn open_stored(&self, entry: &Entry) -> Result<VolumeSlice> {
         let handle = self.volume_handle(entry.volume())?;
         Ok(VolumeSlice {
             handle,
@@ -496,7 +496,7 @@ impl Read for VolumeSlice {
         let mut guard = self
             .handle
             .lock()
-            .map_err(|_| io::Error::new(io::ErrorKind::Other, "分卷句柄被毒化"))?;
+            .map_err(|_| io::Error::other("分卷句柄被毒化"))?;
         guard.seek(SeekFrom::Start(self.pos))?;
         let n = guard.read(&mut buf[..want])?;
         self.pos += n as u64;
@@ -589,7 +589,7 @@ impl HubArchive {
         match key {
             AssetKey::Hash(h) => self
                 .find_by_hash(*h)
-                .ok_or_else(|| AssetError::NotFound(AssetKey::Hash(*h))),
+                .ok_or(AssetError::NotFound(AssetKey::Hash(*h))),
             AssetKey::Path(p) => self
                 .find_by_hash(nametable::filehash(p))
                 .ok_or_else(|| AssetError::NotFound(AssetKey::Path(p.clone()))),

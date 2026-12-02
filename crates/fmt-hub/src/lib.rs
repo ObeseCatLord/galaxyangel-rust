@@ -27,21 +27,36 @@
 //! 原始 `*.pak` / `*.p00..pNN` **只读**，解压全在内存里完成，任何情况下
 //! 都不向磁盘写散文件。
 //!
+//! # 流式设计
+//!
+//! 大资源（音频单个可达数 MB）**不整块进内存**：
+//!
+//! | 入口 | 用途 | 内存 |
+//! |---|---|---|
+//! | [`HubArchive::open_reader`] | 首选，返回 `Box<dyn Read>` | 恒定（32 KiB 窗口） |
+//! | [`HubArchive::sniff`] | 只看前 4 字节 | 恒定 |
+//! | [`HubArchive::verify`] | 完整解压一遍做 CRC 校验 | 恒定 |
+//! | [`HubArchive::read_all`] | 整块（仅限小资源） | 全部 |
+//!
+//! 原样存储的条目**根本不进内存**：[`HubArchive::open_stored`] 直接返回
+//! 分卷上的受限切片。
+//!
 //! # 快速上手
 //!
 //! ```no_run
+//! use std::io::Read;
 //! use fmt_hub::{data_dir, HubArchive};
 //!
 //! let archive = HubArchive::open(&data_dir(), 0)?;
 //! for entry in archive.entries() {
-//!     let bytes = archive.read(entry)?;
-//!     println!("{:08X} → {} 字节", entry.hash, bytes.len());
+//!     // 流式读，不会整条进内存
+//!     let mut r = archive.open_reader(entry)?;
+//!     let mut head = [0u8; 4];
+//!     r.read_exact(&mut head)?;
+//!     println!("{:08X} → {:?}", entry.hash, head);
 //! }
 //! # Ok::<(), asset_source::AssetError>(())
 //! ```
-
-// 项目风格：这些是给上层用的完整接口，测试也依赖它们
-#![allow(dead_code)]
 
 pub mod archive;
 pub mod crc32;
@@ -49,14 +64,15 @@ pub mod inflate;
 pub mod z0;
 
 pub use archive::{
-    data_dir, parse_index, Entry, EntryMeta, HubArchive, Storage, DEFAULT_DAT_DIR, ENTRY_LEN,
-    INDEX_HEADER_LEN, IPF_MAGIC, LOCAL_MASK,
+    data_dir, parse_index, Entry, EntryMeta, HubArchive, Storage, VolumeSlice, Z0Reader,
+    DEFAULT_DAT_DIR, ENTRY_LEN, INDEX_HEADER_LEN, IPF_MAGIC, LOCAL_MASK,
 };
 pub use crc32::{crc32, Crc32};
 pub use inflate::{
-    inflate, inflate_prefix, inflate_raw, InflateError, DEFAULT_MAX_OUTPUT, WINDOW_SIZE,
+    inflate, inflate_prefix, inflate_raw, inflate_to_writer, InflateError, Inflater,
+    DEFAULT_MAX_OUTPUT, WINDOW_SIZE,
 };
-pub use z0::{decode_block, is_z0, Z0Header, Z0_HEADER_LEN, Z0_MAGIC};
+pub use z0::{decode_block, is_z0, Z0BlockReader, Z0Header, Z0_HEADER_LEN, Z0_MAGIC};
 
 /// 一组常用类型的前置导入。
 pub mod prelude {
@@ -67,6 +83,7 @@ pub mod prelude {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
     use std::path::PathBuf;
 
     /// 真实资源目录（不存在就跳过依赖它的测试，而不是失败）。
@@ -79,17 +96,23 @@ mod tests {
         }
     }
 
-    /// 用固定种子的伪随机数（不引入外部 crate）。
-    fn lcg(seed: u32) -> impl FnMut() -> u32 {
-        let mut s = seed;
-        move || {
-            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            s
+    /// 流式读取整个条目（分块），同时做长度校验。
+    fn read_streaming(archive: &HubArchive, entry: &Entry, chunk: usize) -> Vec<u8> {
+        let mut r = archive.open_reader(entry).expect("open_reader 失败");
+        let mut out = Vec::new();
+        let mut buf = vec![0u8; chunk];
+        loop {
+            let n = r.read(&mut buf).expect("流式读取失败");
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n]);
         }
+        out
     }
 
     // ------------------------------------------------------------------
-    // 验收 2：gadat000.pak 全部 33 条，解压长度与 Z0 头一致
+    // 验收 2：gadat000.pak 全部 33 条
     // ------------------------------------------------------------------
 
     #[test]
@@ -101,20 +124,26 @@ mod tests {
 
         let mut z0_count = 0;
         let mut raw_count = 0;
-        let mut total = 0usize;
+        let mut total = 0u64;
 
         for (i, entry) in archive.entries().iter().enumerate() {
             let meta = archive.meta(entry).expect("读元信息失败");
-            let bytes = archive
-                .read(entry)
-                .unwrap_or_else(|e| panic!("第 {i} 条（hash {:08X}）读取失败: {e}", entry.hash));
+            let bytes = read_streaming(&archive, entry, 512);
 
-            assert_eq!(bytes.len(), meta.logical_size() as usize, "第 {i} 条长度不符");
+            assert_eq!(
+                bytes.len() as u64,
+                meta.logical_size(),
+                "第 {i} 条长度不符"
+            );
             match meta.storage {
                 Storage::Z0 { .. } => z0_count += 1,
                 Storage::Raw => raw_count += 1,
             }
-            total += bytes.len();
+            // 顺带把 CRC 也验一遍
+            archive
+                .verify(entry)
+                .unwrap_or_else(|e| panic!("第 {i} 条校验失败: {e}"));
+            total += bytes.len() as u64;
         }
 
         // docs/02 §4.1 实测：gadat000 = 29 个 Z0 + 4 条原样
@@ -139,13 +168,91 @@ mod tests {
         assert!(archive.volumes().contains_key(&1));
 
         for (i, entry) in archive.entries().iter().enumerate() {
-            let bytes = archive
-                .read(entry)
-                .unwrap_or_else(|e| panic!("第 {i} 条读取失败: {e}"));
-            assert_eq!(bytes.len(), entry.size as usize, "第 {i} 条原样存储，长度应为 size");
-            // docs/02 §4.1：gadat010 全部原样存储，且全是 WAV
-            assert_eq!(&bytes[0..4], b"RIFF", "第 {i} 条应是 RIFF 波形");
+            let mut r = archive.open_reader(entry).expect("open_reader 失败");
+            let mut head = [0u8; 4];
+            r.read_exact(&mut head).expect("读头失败");
+            assert_eq!(&head, b"RIFF", "第 {i} 条应是 RIFF 波形");
         }
+    }
+
+    // ------------------------------------------------------------------
+    // 验收：流式 —— 只读前 N 字节，不解压全部
+    // ------------------------------------------------------------------
+
+    /// 只读前 N 字节，证明不需要整条解压。
+    #[test]
+    fn streaming_reads_only_prefix() {
+        let Some(dir) = dat_dir() else { return };
+        let archive = HubArchive::open(&dir, 0).expect("打开 gadat000 失败");
+
+        for entry in archive.entries() {
+            let mut r = archive.open_reader(entry).expect("open_reader 失败");
+            let mut head = [0u8; 4];
+            let n = r.read(&mut head).expect("读前缀失败");
+            assert_eq!(n, 4);
+            // gadat000 全是 IIDX
+            assert_eq!(&head, b"IIDX");
+            // 丢掉读取器 —— 从未解压过整条资源
+            drop(r);
+        }
+    }
+
+    /// 分块大小不影响结果：1 字节、7 字节、整块必须一致。
+    #[test]
+    fn streaming_chunk_size_does_not_matter() {
+        let Some(dir) = dat_dir() else { return };
+        let archive = HubArchive::open(&dir, 0).expect("打开 gadat000 失败");
+
+        for entry in archive.entries().iter().take(10) {
+            let whole = read_streaming(&archive, entry, 1 << 20);
+            for chunk in [1usize, 7, 1024] {
+                let got = read_streaming(&archive, entry, chunk);
+                assert_eq!(
+                    got, whole,
+                    "hash {:08X} 在 chunk={chunk} 时结果不一致",
+                    entry.hash
+                );
+            }
+        }
+    }
+
+    /// 原样存储的条目：`open_stored` 直接切分卷，不复制整条数据。
+    #[test]
+    fn raw_entries_are_sliced_not_buffered() {
+        let Some(dir) = dat_dir() else { return };
+        let archive = HubArchive::open(&dir, 10).expect("打开 gadat010 失败");
+
+        let any = archive.entries()[0];
+        assert!(matches!(
+            archive.meta(&any).map(|m| m.storage),
+            Ok(Storage::Raw)
+        ));
+
+        let mut slice = archive.open_stored(&any).expect("open_stored 失败");
+        assert_eq!(slice.remaining(), any.size as u64);
+
+        // 只读 4 字节，剩余量应当相应减少
+        let mut head = [0u8; 4];
+        slice.read_exact(&mut head).expect("读失败");
+        assert_eq!(&head, b"RIFF");
+        assert_eq!(slice.remaining(), any.size as u64 - 4);
+    }
+
+    /// `VolumeSlice` 绝不读过条目边界。
+    #[test]
+    fn volume_slice_never_overruns_entry() {
+        let Some(dir) = dat_dir() else { return };
+        let archive = HubArchive::open(&dir, 10).expect("打开 gadat010 失败");
+        let entry = archive.entries()[0];
+
+        let mut slice = archive.open_stored(&entry).expect("open_stored 失败");
+        // 试图读远超条目大小的数据
+        let mut big = vec![0u8; entry.size as usize + 1000];
+        let n = slice.read(&mut big).expect("读失败");
+        assert_eq!(n, entry.size as usize, "不应读到条目边界之外");
+        assert_eq!(slice.remaining(), 0);
+        // 再读应当返回 0（EOF），而不是继续读分卷
+        assert_eq!(slice.read(&mut big).expect("读失败"), 0);
     }
 
     // ------------------------------------------------------------------
@@ -157,7 +264,6 @@ mod tests {
         let Some(dir) = dat_dir() else { return };
         let archive = HubArchive::open(&dir, 0).expect("打开 gadat000 失败");
 
-        // 找第一条 Z0 条目
         let entry = archive
             .entries()
             .iter()
@@ -166,15 +272,12 @@ mod tests {
             .expect("gadat000 里应当有 Z0 条目");
 
         // 原样可解
-        let good = archive.read(&entry).expect("完好数据应当解压成功");
+        let good = archive.read_all(&entry).expect("完好数据应当解压成功");
         assert!(!good.is_empty());
 
-        // 复制一份 Z0 块，改坏 deflate 数据里的一个字节
         let mut stored = archive.read_stored(&entry).expect("读原始存储字节失败");
-        let payload_start = Z0_HEADER_LEN;
-        assert!(stored.len() > payload_start + 16, "样本太短，不足以改坏");
-        // 改中间一个字节：既破坏长度也可能破坏内容，两种都必须被抓住
-        let mid = payload_start + (stored.len() - payload_start) / 2;
+        assert!(stored.len() > Z0_HEADER_LEN + 16, "样本太短，不足以改坏");
+        let mid = Z0_HEADER_LEN + (stored.len() - Z0_HEADER_LEN) / 2;
         stored[mid] ^= 0xFF;
 
         let err = decode_block(&stored).expect_err("改坏一个字节后必须报错");
@@ -204,52 +307,49 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-    // 全库一致性（重一些，验证「解压长度 == 头记录长度」这条主断言）
+    // 全库一致性（重，手动跑）
     // ------------------------------------------------------------------
 
-    /// 遍历所有 IPF 容器，逐条解压并校验 CRC（22930 条全覆盖）。
+    /// 遍历所有 IPF 容器，逐条流式解压并校验 CRC（22930 条全覆盖）。
     ///
-    /// 这条测试很重（会读约 1.5 GiB 分卷、解压约 600 MiB），默认 `#[ignore]`，
-    /// 用 `cargo test --offline -- --ignored full_library` 手动跑。
+    /// 用 `cargo test --offline --release -p fmt-hub -- --ignored full_library` 手动运行。
     #[test]
     #[ignore = "全库 22930 条，耗时较长，手动运行"]
     fn full_library_all_entries_verify() {
         let Some(dir) = dat_dir() else { return };
 
-        let ids = [
-            0u32, 1, 2, 10, 11, 12, 20, 30, 31, 32, 41, 42,
-        ];
+        let ids = [0u32, 1, 2, 10, 11, 12, 20, 30, 31, 32, 41, 42];
         let mut entries = 0usize;
         let mut z0 = 0usize;
         let mut raw = 0usize;
         let mut decoded = 0u64;
 
         for id in ids {
-            let archive = HubArchive::open(&dir, id).unwrap_or_else(|e| panic!("打开 {id} 失败: {e}"));
+            let archive =
+                HubArchive::open(&dir, id).unwrap_or_else(|e| panic!("打开 {id} 失败: {e}"));
             for entry in archive.entries() {
                 let meta = archive.meta(entry).expect("元信息失败");
-                let bytes = archive
-                    .read(entry)
-                    .unwrap_or_else(|e| panic!("{id}/{:08X} 读取失败: {e}", entry.hash));
+                // 流式读，内存恒定
+                let got = read_streaming(&archive, entry, 64 * 1024);
                 assert_eq!(
-                    bytes.len(),
-                    meta.logical_size() as usize,
+                    got.len() as u64,
+                    meta.logical_size(),
                     "{id}/{:08X} 长度不符",
                     entry.hash
                 );
+                archive
+                    .verify(entry)
+                    .unwrap_or_else(|e| panic!("{id}/{:08X} 校验失败: {e}", entry.hash));
                 match meta.storage {
                     Storage::Z0 { .. } => z0 += 1,
                     Storage::Raw => raw += 1,
                 }
-                decoded += bytes.len() as u64;
+                decoded += got.len() as u64;
                 entries += 1;
             }
         }
 
-        println!(
-            "全库: {entries} 条（Z0={z0}, raw={raw}），解压共 {decoded} 字节"
-        );
-        // docs/02 §4.1 实测总计
+        println!("全库: {entries} 条（Z0={z0}, raw={raw}），解压共 {decoded} 字节");
         assert_eq!(entries, 22930, "全库条目数应为 22930");
         assert_eq!(z0, 7200, "Z0 条目数应为 7200");
         assert_eq!(raw, 15730, "原样条目数应为 15730");
@@ -259,7 +359,6 @@ mod tests {
     // 容器结构校验
     // ------------------------------------------------------------------
 
-    /// 索引长度强校验：`8 + 12*count` 必须精确等于文件大小。
     #[test]
     fn index_size_is_exact_for_all_real_paks() {
         let Some(dir) = dat_dir() else { return };
@@ -276,7 +375,6 @@ mod tests {
         }
     }
 
-    /// 分卷末条目必须精确贴到卷尾（实测 29 卷全部成立）。
     #[test]
     fn volumes_end_exactly_at_file_length() {
         let Some(dir) = dat_dir() else { return };
@@ -295,7 +393,6 @@ mod tests {
         }
     }
 
-    /// hash 在单个容器内升序且无重复（`docs/02` §2.3）。
     #[test]
     fn hashes_are_sorted_and_unique() {
         let Some(dir) = dat_dir() else { return };
@@ -309,7 +406,6 @@ mod tests {
         }
     }
 
-    /// 二分查找必须能命中每一条（并验证 `find_by_hash` 与线性扫描一致）。
     #[test]
     fn hash_lookup_finds_every_entry() {
         let Some(dir) = dat_dir() else { return };
@@ -318,7 +414,10 @@ mod tests {
             let found = archive.find_by_hash(entry.hash).expect("二分查找应当命中");
             assert_eq!(found, entry);
         }
-        assert!(archive.find_by_hash(0xFFFF_FFFF).is_none(), "不存在的 hash 应当返回 None");
+        assert!(
+            archive.find_by_hash(0xFFFF_FFFF).is_none(),
+            "不存在的 hash 应当返回 None"
+        );
     }
 
     /// `logical_size()` 只读 10 字节头部即可，不需要解压。
@@ -328,17 +427,16 @@ mod tests {
         let archive = HubArchive::open(&dir, 0).expect("打开 gadat000 失败");
         for entry in archive.entries() {
             let meta = archive.meta(entry).expect("元信息失败");
+            assert_eq!(meta.logical_size(), archive.logical_size(entry).unwrap());
             match meta.storage {
                 Storage::Z0 { original_size, .. } => {
-                    assert_eq!(meta.logical_size(), original_size);
+                    assert_eq!(meta.logical_size(), original_size as u64);
                 }
-                Storage::Raw => assert_eq!(meta.logical_size(), entry.size),
+                Storage::Raw => assert_eq!(meta.logical_size(), entry.size as u64),
             }
         }
     }
 
-    /// 魔数嗅探：gadat000 的 Z0 条目解开后都是 IIDX，
-    /// 且嗅探只解出前几个字节（不需要整条解压）。
     #[test]
     fn sniff_detects_iidx() {
         let Some(dir) = dat_dir() else { return };
@@ -354,13 +452,11 @@ mod tests {
         assert_eq!(iidx, 33, "gadat000 应当全部是 IIDX");
     }
 
-    /// `AssetSource` 实现：按 hash 读、按 `size` 拿长度、`contains` 判存在。
-    ///
-    /// 注意 `HubArchive` 自己也有一个 `read(&Entry)`（规格要求的接口），
-    /// 它会**遮蔽** trait 里的 `read(&AssetKey)`，所以下面用全限定名调用 trait 方法。
+    /// `AssetSource` 实现（流式接口）。
     #[test]
-    fn asset_source_impl() {
+    fn asset_source_streaming_impl() {
         use asset_source::{AssetKey, AssetSource};
+
         let Some(dir) = dat_dir() else { return };
         let archive = HubArchive::open(&dir, 0).expect("打开 gadat000 失败");
 
@@ -369,42 +465,67 @@ mod tests {
 
         assert!(archive.contains(&key));
         let size = archive.size(&key).expect("size 应当可读");
-        let bytes = AssetSource::read(&archive, &key).expect("read 应当成功");
-        assert_eq!(bytes.len() as u32, size);
+        assert!(size > 0);
+
+        // 流式读
+        let mut r = archive.open(&key).expect("open 应当成功");
+        let mut buf = Vec::new();
+        r.read_to_end(&mut buf).expect("读应当成功");
+        assert_eq!(buf.len() as u64, size);
+
+        // read_small 也应当能用
+        let small = archive.read_small(&key, 1 << 20).expect("read_small");
+        assert_eq!(small, buf);
+
+        // read_into
+        let mut dst = vec![0u8; buf.len()];
+        let n = archive.read_into(&key, &mut dst).expect("read_into");
+        assert_eq!(n, buf.len());
+        assert_eq!(dst, buf);
+
         assert_eq!(AssetSource::resolve_hash(&archive, &key), Some(entry.hash));
 
         // 不存在的 hash
         let missing = AssetKey::hash(0xFFFF_FFFF);
         assert!(!archive.contains(&missing));
-        assert!(AssetSource::read(&archive, &missing).is_err());
+        assert!(archive.open(&missing).is_err());
     }
 
-    /// 分卷缺失时打开容器必须报 `Corrupt`，而不是等到读取才炸。
+    /// 建一个工作区内的临时目录。
+    ///
+    /// **不用 `std::env::temp_dir()`**：本机该路径会返回 8.3 短名
+    /// `C:\Users\ADMINI~1\...`，从 Rust 里在该路径下建子目录会被系统拒绝
+    /// （`Os { code: 5, PermissionDenied }`），导致测试假失败。
+    /// 放在 `target/test-tmp/` 下既稳定，也符合「只在工作区内写文件」的约束，
+    /// 且 `target/` 已在 `.gitignore` 中。
+    fn scratch_dir(tag: &str) -> std::path::PathBuf {
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-tmp");
+        let dir = base.join(format!("{}_{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        dir
+    }
+
+    /// 分卷缺失时打开容器必须报 `Corrupt`。
     #[test]
     fn missing_volume_is_detected_on_open() {
         let Some(dir) = dat_dir() else { return };
-        // 拷一份索引到临时目录，但不拷分卷
-        let tmp = std::env::temp_dir().join(format!("ga_fmt_hub_test_{}", std::process::id()));
-        std::fs::create_dir_all(&tmp).expect("建临时目录");
+        let tmp = scratch_dir("missing_vol");
         std::fs::copy(dir.join("gadat000.pak"), tmp.join("gadat000.pak")).expect("拷索引");
 
         let err = HubArchive::open(&tmp, 0).expect_err("缺分卷应当打开失败");
-        assert!(
-            err.to_string().contains("分卷缺失") || err.to_string().contains("分卷"),
-            "实际: {err}"
-        );
+        assert!(err.to_string().contains("分卷"), "实际: {err}");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
-    /// 截断的分卷必须被抓到（末条目贴不到卷尾）。
+    /// 截断的分卷必须被抓到。
     #[test]
     fn truncated_volume_is_detected() {
         let Some(dir) = dat_dir() else { return };
-        let tmp = std::env::temp_dir().join(format!("ga_fmt_hub_trunc_{}", std::process::id()));
-        std::fs::create_dir_all(&tmp).expect("建临时目录");
+        let tmp = scratch_dir("trunc_vol");
         std::fs::copy(dir.join("gadat000.pak"), tmp.join("gadat000.pak")).expect("拷索引");
-        // 拷一个被截断的分卷
         let vol = std::fs::read(dir.join("gadat000.p00")).expect("读分卷");
         std::fs::write(tmp.join("gadat000.p00"), &vol[..vol.len() / 2]).expect("写截断分卷");
 
@@ -417,17 +538,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
-    /// 端到端：把整条资源拿去做「长度 + 实际重算 CRC」的独立校验。
+    /// `Z0` 头记录的长度/CRC 必须与真实解压结果一致。
     #[test]
     fn z0_header_matches_actual_crc() {
         let Some(dir) = dat_dir() else { return };
         let archive = HubArchive::open(&dir, 2).expect("打开 gadat002 失败");
-        // gadat002 全部是 Z0（docs/02 §4.1）
         let mut checked = 0;
         for entry in archive.entries().iter().take(64) {
             let stored = archive.read_stored(entry).expect("读原始字节");
             let header = Z0Header::parse(&stored).expect("应当是 Z0 块");
-            let bytes = archive.read(entry).expect("解压失败");
+            let bytes = archive.read_all(entry).expect("解压失败");
             assert_eq!(bytes.len(), header.original_size as usize);
             assert_eq!(crc32(&bytes), header.crc32);
             checked += 1;

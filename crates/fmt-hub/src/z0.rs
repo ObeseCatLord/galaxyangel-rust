@@ -21,9 +21,9 @@
 //! 因此本模块按 `u32BE @0x02` 解析，并且**不盲信头部**：
 //! 解压后用**实际长度**与**实际 CRC** 校验，不匹配就报错（见 [`decode_block`]）。
 
-use crate::crc32::crc32;
-use crate::inflate::{inflate_raw, DEFAULT_MAX_OUTPUT};
+use crate::inflate::DEFAULT_MAX_OUTPUT;
 use asset_source::{AssetError, Result};
+use std::io::Read;
 
 /// `Z0` 魔数。
 pub const Z0_MAGIC: [u8; 2] = *b"Z0";
@@ -80,7 +80,14 @@ pub fn is_z0(stored: &[u8]) -> bool {
 pub fn decode_block(stored: &[u8]) -> Result<Vec<u8>> {
     let mut r = Z0BlockReader::open(stored)?;
     let mut out = Vec::new();
-    r.read_to_end(&mut out)?;
+    // 解压/校验类失败统一归到 `Decode`（便于上层区分「数据坏了」与「磁盘/句柄出问题」）
+    r.read_to_end(&mut out).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::InvalidData {
+            AssetError::Decode(e.to_string())
+        } else {
+            AssetError::Io(e)
+        }
+    })?;
     Ok(out)
 }
 
@@ -170,6 +177,7 @@ impl std::io::Read for Z0BlockReader<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crc32::crc32;
 
     /// docs/02 §4.3 的实测样本：`gadat000.p00` 偏移 0 的头。
     #[test]
@@ -228,20 +236,24 @@ mod tests {
         block.extend_from_slice(b"Z0");
         block.extend_from_slice(&(data.len() as u32).to_be_bytes());
         block.extend_from_slice(&crc32(data).to_be_bytes());
-        // 固定 Huffman 流：737472862300
-        block.extend_from_slice(&[0x73, 0x74, 0x72, 0x86, 0x23, 0x00]);
+        // 固定 Huffman 流：73747276842100
+        block.extend_from_slice(&[0x73, 0x74, 0x72, 0x76, 0x84, 0x21, 0x00]);
 
         assert!(decode_block(&block).is_ok());
 
-        // 翻转最后一个字节：长度可能不变，但内容变了 → CRC 必须报错
+        // 翻转最后一个字节：deflate 本身没有校验，篡改后完全可能「解得出东西」
+        // （实测这一例解出 `ABCABCABCABCO`，长度还变成了 13），必须靠 CRC 发现。
         let mut bad = block.clone();
         let last = bad.len() - 1;
         bad[last] ^= 0xFF;
         let err = decode_block(&bad).expect_err("篡改后必须报错");
         let msg = err.to_string();
         assert!(
-            msg.contains("CRC32") || msg.contains("解压"),
-            "错误信息应当指明 CRC 或解压失败，实际: {msg}"
+            msg.contains("CRC32")
+                || msg.contains("解压")
+                || msg.contains("解码失败")
+                || msg.contains("长度不符"),
+            "错误信息应当指明 CRC / 解码失败 / 长度不符，实际: {msg}"
         );
     }
 
@@ -253,7 +265,7 @@ mod tests {
         block.extend_from_slice(b"Z0");
         block.extend_from_slice(&(data.len() as u32).to_be_bytes());
         block.extend_from_slice(&0xDEAD_BEEFu32.to_be_bytes());
-        block.extend_from_slice(&[0x73, 0x74, 0x72, 0x86, 0x23, 0x00]);
+        block.extend_from_slice(&[0x73, 0x74, 0x72, 0x76, 0x84, 0x21, 0x00]);
         let err = decode_block(&block).expect_err("头部 CRC 被改坏必须报错");
         assert!(err.to_string().contains("CRC32"), "实际: {err}");
     }
@@ -266,7 +278,7 @@ mod tests {
         block.extend_from_slice(b"Z0");
         block.extend_from_slice(&99u32.to_be_bytes()); // 谎报 99
         block.extend_from_slice(&crc32(data).to_be_bytes());
-        block.extend_from_slice(&[0x73, 0x74, 0x72, 0x86, 0x23, 0x00]);
+        block.extend_from_slice(&[0x73, 0x74, 0x72, 0x76, 0x84, 0x21, 0x00]);
         let err = decode_block(&block).expect_err("头部长度被改坏必须报错");
         assert!(err.to_string().contains("长度不符"), "实际: {err}");
     }

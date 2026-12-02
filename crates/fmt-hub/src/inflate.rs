@@ -112,17 +112,14 @@ impl std::error::Error for InflateError {}
 /// `hint` 只用于预分配（一般传 `Z0` 头里的原始大小），不参与正确性判断。
 pub fn inflate_raw(input: &[u8], hint: usize, max_output: usize) -> Result<Vec<u8>, InflateError> {
     let mut inf = Inflater::new(input, max_output);
-    let mut out = Vec::new();
-    out.reserve(hint.min(max_output).min(1 << 20));
-
+    let mut out = Vec::with_capacity(hint.min(max_output).min(1 << 20));
+    let mut buf = vec![0u8; 64 * 1024];
     loop {
-        inf.pump(64 * 1024, &mut out)?;
-        if inf.is_finished() {
+        let n = inf.read_into(&mut buf)?;
+        if n == 0 {
             return Ok(out);
         }
-        if out.len() > max_output {
-            return Err(InflateError::OutputLimitExceeded { limit: max_output });
-        }
+        out.extend_from_slice(&buf[..n]);
     }
 }
 
@@ -155,17 +152,22 @@ pub fn inflate_to_writer<W: std::io::Write>(
     }
     Ok(total)
 }
+
 /// 只解出前 `want` 个字节就停（类型嗅探用）。
 ///
 /// 不会为了看一眼魔数把整条资源摊开。流本身比 `want` 短时返回全部。
 pub fn inflate_prefix(input: &[u8], want: usize) -> Result<Vec<u8>, InflateError> {
     let mut inf = Inflater::new(input, DEFAULT_MAX_OUTPUT);
-    let mut out = Vec::new();
-    if want == 0 {
-        return Ok(out);
+    let mut out = vec![0u8; want];
+    let mut got = 0usize;
+    while got < want {
+        let n = inf.read_into(&mut out[got..])?;
+        if n == 0 {
+            break;
+        }
+        got += n;
     }
-    inf.pump(want, &mut out)?;
-    out.truncate(want);
+    out.truncate(got);
     Ok(out)
 }
 
@@ -175,8 +177,8 @@ pub fn inflate_prefix(input: &[u8], want: usize) -> Result<Vec<u8>, InflateError
 
 /// 解压器当前所处的阶段。
 ///
-/// 必须能在两次 [`Inflater::pump`] 之间保存下来 —— Huffman 码表一旦读出来就
-/// 不能重读（比特流已经走过去了），所以整块状态放进这里。
+/// 必须能在两次 [`Inflater::read_into`] 之间保存下来 —— Huffman 码表一旦读出来
+/// 就不能重读（比特流已经走过去了），所以整块状态放进这里。
 enum Phase {
     /// 等下一个块的 `BFINAL` + `BTYPE`
     BlockHeader,
@@ -190,12 +192,15 @@ enum Phase {
 
 /// 可暂停的 raw deflate 解压器。
 ///
-/// 解压器内部常驻一份 32 KiB 的**窗口历史**，因此：
+/// 解压器内部维护两份缓冲：
 ///
-/// - 回溯距离可以跨多次 [`pump`](Self::pump) 引用之前输出的字节；
-/// - `pump` 可以只解一点点就把控制权交回调用方，内存占用恒定。
+/// - `history`：最近 32 KiB 的**已输出**字节，供 LZ77 回溯引用；
+/// - `pending`：已解出但**还没交给调用方**的字节。
 ///
-/// 典型用法（流式读一条资源）：
+/// `pending` 是「不丢数据」的关键：一次解码动作（比如一个最长 258 字节的回溯）
+/// 可能超出调用方当前的缓冲容量，多出来的部分必须留住等下次交付。
+///
+/// 典型用法：
 ///
 /// ```
 /// use fmt_hub::inflate::Inflater;
@@ -218,10 +223,10 @@ enum Phase {
 pub struct Inflater {
     br: BitReader,
     phase: Phase,
-    /// 已输出字节的窗口历史（只保留最后 32 KiB + 本轮新产出）
+    /// 最近 32 KiB 已输出字节（LZ77 窗口）
     history: Vec<u8>,
-    /// `history` 开头有多少字节是「上几轮的旧数据」，只在压缩时清理
-    history_base: usize,
+    /// 已解出、待交付的字节
+    pending: Vec<u8>,
     /// 本次是否有末块标记待生效
     final_pending: bool,
     /// 累计已解出的字节总数
@@ -240,7 +245,7 @@ impl Inflater {
             br: BitReader::new(input.to_vec()),
             phase: Phase::BlockHeader,
             history: Vec::new(),
-            history_base: 0,
+            pending: Vec::new(),
             final_pending: false,
             produced: 0,
             limit,
@@ -252,18 +257,31 @@ impl Inflater {
         matches!(self.phase, Phase::Done)
     }
 
-    /// 累计已解出的字节总数。
+    /// 累计已解出的字节总数（含 `pending` 里尚未交付的部分）。
     pub const fn produced(&self) -> u64 {
         self.produced
     }
 
-    /// 解压到「本次新产出至少 `want` 字节」或流结束为止，追加进 `out`。
+    /// 流式读取：把至多 `buf.len()` 字节写进 `buf`，返回写入量（0 表示读完）。
     ///
-    /// 每次调用结束后，`history` 会被裁剪到最近 32 KiB（窗口上限），
-    /// 因此长时间流式读取的内存占用是恒定的。
-    pub fn pump(&mut self, want: usize, out: &mut Vec<u8>) -> Result<(), InflateError> {
-        let start = out.len();
-        while out.len() - start < want {
+    /// **不会丢数据**：解出来的多余字节留在内部 `pending` 里，下次继续交付。
+    pub fn read_into(&mut self, buf: &mut [u8]) -> Result<usize, InflateError> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        // 攒够一批再交付，避免每字节一次函数调用
+        let want = buf.len();
+        self.decode_until(want)?;
+
+        let n = self.pending.len().min(want);
+        buf[..n].copy_from_slice(&self.pending[..n]);
+        self.pending.drain(..n);
+        Ok(n)
+    }
+
+    /// 解压到「`pending` 里至少 `want` 字节」或流结束为止。
+    fn decode_until(&mut self, want: usize) -> Result<(), InflateError> {
+        while self.pending.len() < want {
             match &mut self.phase {
                 Phase::Done => break,
 
@@ -309,7 +327,7 @@ impl Inflater {
                         return Err(InflateError::OutputLimitExceeded { limit: self.limit });
                     }
                     let bytes = self.br.take_bytes(take)?;
-                    out.extend_from_slice(bytes);
+                    self.pending.extend_from_slice(bytes);
                     self.history.extend_from_slice(bytes);
                     self.produced += take as u64;
                     *remaining -= take;
@@ -324,7 +342,7 @@ impl Inflater {
                         if self.produced + 1 > self.limit as u64 {
                             return Err(InflateError::OutputLimitExceeded { limit: self.limit });
                         }
-                        out.push(sym as u8);
+                        self.pending.push(sym as u8);
                         self.history.push(sym as u8);
                         self.produced += 1;
                         continue;
@@ -350,8 +368,7 @@ impl Inflater {
                     let dextra = self.br.bits(DIST_EXTRA[dsym] as u32)? as usize;
                     let distance = DIST_BASE[dsym] as usize + dextra;
 
-                    // 距离只能引用**已经输出过**的字节，且不能超过 32 KiB 窗口。
-                    // 用 history 判定：它是当前所有可回溯字节的后缀。
+                    // 距离只能引用**已经输出过**的字节，且不超过 32 KiB 窗口
                     if distance == 0 || distance > WINDOW_SIZE || distance > self.history.len() {
                         return Err(InflateError::InvalidDistance(distance as u32));
                     }
@@ -359,17 +376,37 @@ impl Inflater {
                         return Err(InflateError::OutputLimitExceeded { limit: self.limit });
                     }
 
-                    // 回溯复制：写入 out 与 history 各一份
-                    copy_match_into(&mut self.history, distance, length, out);
+                    self.copy_match(distance, length);
                     self.produced += length as u64;
                 }
             }
-        }
 
-        // 裁剪窗口历史，保持内存恒定。必须在每次 pump 结束时做，
-        // 否则长流会把整份输出都留在 history 里。
-        self.trim_history();
+            // 每解一小段就裁剪一次窗口，保证长时间流式读取内存恒定
+            self.trim_history();
+        }
         Ok(())
+    }
+
+    /// LZ77 回溯复制：从 `history` 末尾往前 `distance` 处取 `length` 字节，
+    /// 同时写进 `history` 与 `pending`。
+    ///
+    /// `distance < length` 时源与目标重叠，必须分段推进（每轮最多 `distance` 字节），
+    /// 这正是「重复模式」的编码方式。
+    fn copy_match(&mut self, distance: usize, length: usize) {
+        debug_assert!(distance > 0 && distance <= self.history.len());
+        let base = self.pending.len();
+        let mut remain = length;
+        while remain > 0 {
+            let start = self.history.len() - distance;
+            let take = distance.min(remain);
+            self.history.extend_from_within(start..start + take);
+            remain -= take;
+        }
+        // 刚追加进 history 的那 `length` 字节就是要交付的部分
+        let from = self.history.len() - length;
+        self.pending.reserve(length);
+        self.pending.extend_from_slice(&self.history[from..]);
+        debug_assert_eq!(self.pending.len(), base + length);
     }
 
     /// 当前块结束后应进入的阶段。
@@ -383,48 +420,14 @@ impl Inflater {
 
     /// 把 `history` 裁到最多 32 KiB（保留最近的部分）。
     ///
-    /// 裁剪后 `history` 里最老的字节就是「32 KiB 窗口的左边界」，
-    /// 而距离校验用的是 `history.len()` —— 只要窗口没被裁到小于真实距离，
-    /// 判定就等价于对全量输出做判定（deflate 规定距离 ≤ 32 KiB）。
+    /// 裁剪后 `history` 里最老的字节就是「32 KiB 窗口的左边界」。
+    /// deflate 规定距离 ≤ 32 KiB，因此距离校验等价于对全量输出做判定。
     fn trim_history(&mut self) {
         if self.history.len() > WINDOW_SIZE {
             let drop = self.history.len() - WINDOW_SIZE;
             self.history.drain(..drop);
-            self.history_base = self.history_base.saturating_add(drop);
         }
     }
-
-    /// 流式读取：把至多 `buf.len()` 字节写进 `buf`，返回写入量（0 表示读完）。
-    pub fn read_into(&mut self, buf: &mut [u8]) -> Result<usize, InflateError> {
-        if buf.is_empty() || self.is_finished() {
-            return Ok(0);
-        }
-        let mut tmp = Vec::new();
-        self.pump(buf.len(), &mut tmp)?;
-        let n = tmp.len().min(buf.len());
-        buf[..n].copy_from_slice(&tmp[..n]);
-        Ok(n)
-    }
-}
-
-/// LZ77 回溯复制：从 `hist` 的末尾往前 `distance` 处取 `length` 字节，
-/// **同时**追加到 `hist` 与 `out`。
-///
-/// `distance < length` 时源与目标重叠，必须分段推进（每轮最多 `distance` 字节），
-/// 这正是「重复模式」的编码方式。
-fn copy_match_into(hist: &mut Vec<u8>, distance: usize, length: usize, out: &mut Vec<u8>) {
-    debug_assert!(distance > 0 && distance <= hist.len());
-    let mut remain = length;
-    while remain > 0 {
-        let start = hist.len() - distance;
-        let take = distance.min(remain);
-        hist.extend_from_within(start..start + take);
-        remain -= take;
-    }
-    // 把新产出的那一段同步给调用方
-    let n = length;
-    let from = hist.len() - n;
-    out.extend_from_slice(&hist[from..]);
 }
 // ---------------------------------------------------------------------------
 // 位读取
@@ -570,9 +573,9 @@ impl Huffman {
 
         // 超订检查：从短码开始，每加一层位空间翻倍，减去该层用掉的码字数
         let mut left: i32 = 1;
-        for len in 1..=max_bits as usize {
+        for &used in count.iter().take(max_bits as usize + 1).skip(1) {
             left <<= 1;
-            left -= count[len] as i32;
+            left -= used as i32;
             if left < 0 {
                 return Err(InflateError::OverSubscribed);
             }
@@ -593,7 +596,6 @@ impl Huffman {
             code = (code + count[bits - 1]) << 1;
             next_code[bits] = code;
         }
-
         for (sym, &len) in lengths.iter().enumerate() {
             let len = len as u32;
             if len == 0 {
@@ -1081,16 +1083,36 @@ mod tests {
     }
 
     /// 回溯复制：距离小于长度（重叠）时也要正确。
+    ///
+    /// 直接用真实解压器验证，避免测试复制一份实现。
     #[test]
     fn copy_match_handles_overlap() {
-        // "ab" 然后引用距离 2、长度 6 → "abababab"
-        let mut out = b"ab".to_vec();
-        copy_match(&mut out, 2, 6);
+        // 固定块：输出 "ab" 后再引用距离 2、长度 6 → "abababab"
+        let mut bw = BitWriter::new();
+        bw.write(1, 1); // BFINAL
+        bw.write(1, 2); // BTYPE=01 固定
+        bw.write_fixed_literal(b'a');
+        bw.write_fixed_literal(b'b');
+        // 长度码 260 = 长度 6（RFC 1951 §3.2.5：257→3, 258→4, 259→5, 260→6，均无附加位）
+        bw.write_fixed_len(260);
+        bw.write_code(1, 5); // 距离码 1 → 基准 2
+        bw.write_fixed_len(256); // 块结束
+        let stream = bw.finish();
+
+        let out = inflate(&stream, 32).expect("应当解压成功");
         assert_eq!(out, b"abababab");
 
-        // 距离 1、长度 5 → 单个字节重复（最常见的游程）
-        let mut out = b"x".to_vec();
-        copy_match(&mut out, 1, 5);
+        // 距离 1、长度 5 → 单字节游程
+        let mut bw = BitWriter::new();
+        bw.write(1, 1);
+        bw.write(1, 2);
+        bw.write_fixed_literal(b'x');
+        bw.write_fixed_len(259); // 长度码 259 = 长度 5，无附加位
+        bw.write_code(0, 5); // 距离码 0 → 距离 1
+        bw.write_fixed_len(256);
+        let stream = bw.finish();
+
+        let out = inflate(&stream, 32).expect("应当解压成功");
         assert_eq!(out, b"xxxxxx");
     }
 
