@@ -324,6 +324,7 @@ dependencies = [
  "asset-source",
  "fmt-hub",
  "fmt-image",
+ "fmt-tbl",
  "nametable",
  "rt-gfx",
 ]
@@ -1353,6 +1354,15 @@ dependencies = [
  "pollster",
  "wgpu",
  "winit",
+]
+
+[[package]]
+name = "rt-vm"
+version = "0.1.0"
+dependencies = [
+ "fmt-hub",
+ "nametable",
+ "scn-parser",
 ]
 
 [[package]]

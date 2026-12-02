@@ -1,0 +1,17 @@
+[package]
+name = "fmt-font"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "GBK 解码 + 系统 TTF 光栅化 + 原版排版规则（46 字节换行 / SJIS 禁则 / \\c(n) 字色）"
+
+[dependencies]
+# ab_glyph 是纯 Rust 的 TTF/OTF 字形光栅化器，已在 vendor/ 里
+# （wgpu/winit 的传递依赖，见 tools/vendor-deps.ps1），无需联网。
+ab_glyph = "0.2.32"
+
+[dev-dependencies]
+# 仅测试用：从真实容器里取 Font.tbl 做回归。
+fmt-hub.workspace = true
+fmt-tbl.workspace = true

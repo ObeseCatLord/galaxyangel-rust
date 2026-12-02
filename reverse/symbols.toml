@@ -1,0 +1,329 @@
+# 逆向知识库 —— 单一事实源
+#
+# 用途：子代理动手前先查，避免重复逆向。
+# 查询：python tools/rev_query.py 0x41F390
+#          python tools/rev_query.py --grep 跳转
+#          python tools/rev_query.py --list
+#
+# 字段说明：
+#   va         虚拟地址（模块内 RVA，非运行时绝对地址）
+#   name       建议名称（IDA 里可以用）
+#   module     所属模块
+#   kind       function / data / pointer_array / struct
+#   summary    一句话说明
+#   confidence confirmed（有 VA 证据 + 数据验证）/ probable / guess
+#   verified_by 谁逆向的
+#   verified_at 什么时候
+#   evidence   证据来源（文档章节 / 实测）
+#   notes      详细说明
+#
+# ⚠ 只记录**有证据**的结论。推测必须标 confidence = "guess" 并在 notes 说明。
+
+# ==========================================================================
+# 脚本系统（docs/07 + docs/08）
+# ==========================================================================
+
+[[symbol]]
+va = 0x41F390
+name = "Scenario_MatchCommand"
+module = "GA_chs_window.exe"
+kind = "function"
+summary = "匹配脚本指令名，返回指令索引 0~36"
+confidence = "confirmed"
+verified_by = "lead"
+verified_at = "2026-12-03"
+evidence = ["docs/07-脚本指令语义.md §2", "IDA 反编译实测"]
+notes = """
+_strnicmp 前缀匹配，大小写不敏感。
+从 0x4E26F4 开始遍历 37 项指针表，表尾 0x4E2788。
+匹配后自动跳过指令名长度，若后面是 '(' 再前进 1。
+返回索引供 sub_420A00 分派。
+脚本缓冲区在 this+1776，解析位置在 this+572*4。
+"""
+
+[[symbol]]
+va = 0x420A00
+name = "Scenario_DispatchCommand"
+module = "GA_chs_window.exe"
+kind = "function"
+summary = "按指令索引分派到 37 个 handler"
+confidence = "confirmed"
+verified_by = "rev-flow"
+verified_at = "2026-12-03"
+evidence = ["docs/08-脚本控制流.md"]
+calls = []
+notes = """
+switch(index) 编译成跳转表：0x420A9A: jmp ds:jpt_420A9A[edi*4]
+跳转表体在 0x420E1C，共 37 项，与指令表一一对应。
+调用 Scenario_MatchCommand (0x41F390) 拿到索引。
+"""
+
+[[symbol]]
+va = 0x41F0A0
+name = "Scenario_Goto"
+module = "GA_chs_window.exe"
+kind = "function"
+summary = "执行 >Lxxxx 跳转（goto）"
+confidence = "confirmed"
+verified_by = "rev-flow"
+verified_at = "2026-12-03"
+evidence = ["docs/08-脚本控制流.md"]
+notes = """
+核心在 0x41F198：pos = idx.get_int(key)。
+不搜索标签、不动栈。目标偏移来自 IIDX 文件（name -> decimal offset）。
+"""
+
+[[symbol]]
+va = 0x41F1D0
+name = "Scenario_Call"
+module = "GA_chs_window.exe"
+kind = "function"
+summary = "执行 <Lxxxx 调用（gosub）"
+confidence = "confirmed"
+verified_by = "rev-flow"
+verified_at = "2026-12-03"
+evidence = ["docs/08-脚本控制流.md"]
+calls = [0x41F0A0]
+notes = """
+压入 540 字节调用帧：
+  +264 = 返回字节偏移
+  +268 = 缓冲区基址
+  +536 = 缓冲区末尾
+然后尾调用 Scenario_Goto。
+"""
+
+[[symbol]]
+va = 0x41EC60
+name = "Scenario_Return"
+module = "GA_chs_window.exe"
+kind = "function"
+summary = "执行单独一行的 / （return），弹出调用帧"
+confidence = "confirmed"
+verified_by = "rev-flow"
+verified_at = "2026-12-03"
+evidence = ["docs/08-脚本控制流.md"]
+notes = """
+弹出 Scenario_Call (0x41F1D0) 压的帧并完全还原。
+数据验证：<L 目标块以单独一行 / 结尾 50/50 零例外；>L 目标从不是 / 0/870。
+"""
+
+[[symbol]]
+va = 0x41ED80
+name = "Scenario_EvalCondition"
+module = "GA_chs_window.exe"
+kind = "function"
+summary = "求值条件块 [ var op 值 ]{ }"
+confidence = "confirmed"
+verified_by = "rev-flow"
+verified_at = "2026-12-03"
+evidence = ["docs/08-脚本控制流.md"]
+calls = [0x41EB20]
+notes = """
+没有 else 分支。条件为假时 0x41EE4B 前向扫描：
+'[' 递增、'}' 递减，深度 0 停止；过程中还会弹出调用帧。
+遇到 / 或 }/ 边界也会停。
+"""
+
+[[symbol]]
+va = 0x41EB20
+name = "Scenario_Compare"
+module = "GA_chs_window.exe"
+kind = "function"
+summary = "比较运算，实现 == != <= >= < >"
+confidence = "confirmed"
+verified_by = "rev-flow"
+verified_at = "2026-12-03"
+evidence = ["docs/08-脚本控制流.md"]
+notes = """
+六个运算符都实现，但数据里 != 和 > 从未出现。
+多行条件是隐式 AND（0x41EE45 的 jbe 循环证明）。
+&& 和 || 符号不支持（从未实现）。
+"""
+
+[[symbol]]
+va = 0x41F650
+name = "Scenario_EscapeFontColor"
+module = "GA_chs_window.exe"
+kind = "function"
+summary = "把 \\FontColor(n) 转成文本流里的 \\c(n) 转义"
+confidence = "confirmed"
+verified_by = "rev-ui"
+verified_at = "2026-12-03"
+evidence = ["docs/10-UI交互逻辑.md §2"]
+notes = """
+不是直接设颜色，而是 strcat(buf, "\\c(n)") 塞进文本流。
+游戏自己用 "\\c(0)%s" / "\\c(4)%s\\c(0)" 包裹文本。
+"""
+
+# ==========================================================================
+# 数据表（docs/07）
+# ==========================================================================
+
+[[data]]
+va = 0x4E26F4
+name = "gScenarioCommandTable"
+module = "GA_chs_window.exe"
+kind = "pointer_array"
+count = 37
+element = "const char*"
+summary = "脚本指令名表，37 项，反序排列"
+confidence = "confirmed"
+verified_by = "lead"
+verified_at = "2026-12-03"
+evidence = ["docs/07-脚本指令语义.md §1.2", "IDA 实测 0x4E2780/0x4E2784"]
+notes = """
+索引 0 = \\SceneChg(，7 = \\（单字符），11 = \\SelStart，
+15 = \\Voice(，21 = \\Speaker(，24 = \\Face(，
+34 = \\FontClear，35 = \\SaveEnable(，36 = \\SeStateChg(。
+表尾边界 0x4E2788（不是指针，是循环上界）。
+实际字符串在 0x4E2C6C~0x4E2DF8。
+"""
+
+[[data]]
+va = 0x4E2C6C
+name = "gScenarioCommandNames"
+module = "GA_chs_window.exe"
+kind = "string_table"
+count = 37
+element = "const char*"
+summary = "脚本指令名字符串起始（\\SceneChg( 等）"
+confidence = "confirmed"
+verified_by = "lead"
+verified_at = "2026-12-03"
+evidence = ["docs/07 §1.1"]
+notes = """
+ASCII，形如 \\SceneChg( \\Voice( \\Face( \\Speaker( \\SelStart \\Wait(
+无括号的表示无参数指令。
+"""
+
+[[data]]
+va = 0x4E6DF8
+name = "pszFaceName"
+module = "GA_chs_window.exe"
+kind = "string"
+summary = "字体名 = GBK 编码的「黑体」(BA DA CC E5)"
+confidence = "confirmed"
+verified_by = "lead"
+verified_at = "2026-12-03"
+evidence = ["IDA 实测 0x4E6DF8", "docs/17-渲染策略.md"]
+notes = """
+0x4E23A8 处也是同样字节「黑体」。
+CreateFontA 的 pszFaceName 参数指向这里。
+"""
+
+[[data]]
+va = 0x4E30D8
+name = "gLineBreakForbiddenSJIS"
+module = "GA_chs_window.exe"
+kind = "byte_array"
+count = 45
+element = "const char*"
+summary = "换行禁则表 45 项（SJIS 标点/小假名）"
+confidence = "confirmed"
+verified_by = "rev-ui"
+verified_at = "2026-12-03"
+evidence = ["docs/10-UI交互逻辑.md §2"]
+notes = """
+内容：』」＞】》〉｝］〕）々〃ゞゝヾヽ゜゛？！，。、・ーァィゥェォ…
+注意：这是 SJIS 标点，**中文全角标点不在表内**。
+日文原版遗留，重写版必须照抄才能与原版一致。
+范围 0x4E30D8~0x4E3188。
+"""
+
+# ==========================================================================
+# UI 系统（docs/10 + docs/11）
+# ==========================================================================
+
+[[symbol]]
+va = 0x40ED80
+name = "AdvUi_CreateWindows"
+module = "GA_chs_window.exe"
+kind = "function"
+summary = "创建 ADV 界面的窗口对象（TALK_WIN 等）"
+confidence = "confirmed"
+verified_by = "rev-ui"
+verified_at = "2026-12-03"
+evidence = ["docs/10-UI交互逻辑.md §1", "docs/11-IIDX格式与UI配置.md §6"]
+calls = [0x40F4F7, 0x40F55B]
+notes = """
+用 GetStrFromKey 从配置表取资源名，再 CGMan::OpenGObj 打开。
+**代码里没有任何 x/y/w/h 常量**，坐标由 T32 纹理头自带。
+完整链路（三层）：
+  ga_base.tbl:TEX32.ADV -> "dat\\gadat000.pak+Adv.tbl"
+  Adv.tbl:ADV.TALK_WIN -> "pawwin.t32"
+  pawwin.t32 的 T32 头 -> posX=122 posY=341 W=504 H=134
+
+同时创建字体：
+  MulDiv(15,96,72) = 20，cHeight = -20，charset=0x86(GB2312)
+  CreateFontA @ 0x40EE0D
+"""
+
+[[symbol]]
+va = 0x411060
+name = "Adv_OnClick"
+module = "GA_chs_window.exe"
+kind = "function"
+summary = "点击推进对话"
+confidence = "confirmed"
+verified_by = "rev-ui"
+verified_at = "2026-12-03"
+evidence = ["docs/10-UI交互逻辑.md §3"]
+calls = [0x401CB0, 0x410BE0]
+notes = """
+热区 = 全屏 BG 对象。
+状态 1 + 点中 this+4692 -> 状态 2 + 脚本读器(1->2) + 显示全部 UI。
+"""
+
+[[symbol]]
+va = 0x4202C0
+name = "Adv_ParseChoiceBlock"
+module = "GA_chs_window.exe"
+kind = "function"
+summary = "解析 @(ss ... @)ss 选项块"
+confidence = "confirmed"
+verified_by = "rev-ui"
+verified_at = "2026-12-03"
+evidence = ["docs/10-UI交互逻辑.md §4"]
+notes = """
+最多 5 个选项，每个 35 字节。
+存放在 this+2860，条数在 this+2856。
+@"(ss" 和 "@)ss" 是 4 字符完整字面量，硬匹配。
+选项调度不是自动的：脚本在 @)ss 之后用 [flg000N == 1]{ <L... } 分派。
+253 个 @(ss = 253 个 \\SelStart = 253 个 @)ss。
+"""
+
+[[symbol]]
+va = 0x411480
+name = "Adv_ShowMiniFace"
+module = "GA_chs_window.exe"
+kind = "function"
+summary = "显示 MINIFACE（小立绘）"
+confidence = "confirmed"
+verified_by = "rev-ui"
+verified_at = "2026-12-03"
+evidence = ["docs/10-UI交互逻辑.md"]
+notes = """
+\\Face(a,b,c,d) 的**第 1 个参数**是 MINIFACE 编号，按 %03d 格式构键。
+b/c/d 语义未知（被 \\Bgm/\\Se 复用，不应视作坐标）。
+立绘对象存于 this+11836/40/44/48。
+"""
+
+# ==========================================================================
+# 容器 / 格式层（docs/02, docs/11）
+# ==========================================================================
+
+[[data]]
+va = 0x4E1B10
+name = "gBaseTablePath"
+module = "GA_chs_window.exe"
+kind = "string"
+summary = "\"dat\\gadat000.pak+ga_base.tbl\" —— 全局配置表路径"
+confidence = "confirmed"
+verified_by = "fmt-script-spec"
+verified_at = "2026-12-03"
+evidence = ["docs/04-脚本与音频规格.md"]
+notes = """
+这是硬编码的启动入口：游戏启动时先加载 ga_base.tbl。
+该表是 IIDX 格式，5 段 62 键，映射功能名 -> 资源路径。
+另有 0x4E1AF0 = "dat\\gadat000.pak+ga_base.tbl"（带 pak 前缀形式）。
+"""

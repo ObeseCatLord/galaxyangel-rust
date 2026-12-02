@@ -12,8 +12,9 @@ name = "desktop"
 path = "src/main.rs"
 
 [dependencies]
-# 资源链路：容器 → 名字哈希 → 贴图解码。三层都是现成的，这里只做编排。
+# 资源链路：容器 → 名字哈希 → IIDX 表 → 贴图解码。四层都是现成的，这里只做编排。
 fmt-hub.workspace = true
+fmt-tbl.workspace = true
 nametable.workspace = true
 fmt-image.workspace = true
 asset-source.workspace = true

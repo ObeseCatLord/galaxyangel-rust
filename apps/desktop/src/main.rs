@@ -20,6 +20,7 @@
 //! 这里只做编排与命令行解析。
 
 mod assets;
+mod ui_layout;
 
 use std::process::ExitCode;
 
@@ -38,11 +39,19 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    // `--ui` 只改变「画什么」，不改变「开不开窗」：
+    // `--headless --ui` 打印 10 个窗口的矩形，`--ui` 单独用则开窗画全部窗口。
+    let ui = args.iter().any(|a| a == "--ui");
+
     if args.iter().any(|a| a == "--headless") {
-        return headless();
+        return headless(ui);
     }
 
-    windowed()
+    if ui {
+        windowed_ui()
+    } else {
+        windowed()
+    }
 }
 
 fn print_help() {
@@ -50,23 +59,33 @@ fn print_help() {
     println!();
     println!("用法: desktop [选项]");
     println!();
-    println!("  (无参数)     开 {SCREEN_WIDTH}x{SCREEN_HEIGHT} 窗口，绘制 {TALK_WIN}");
-    println!("  --headless   不开窗，加载 {TALK_WIN} 并打印尺寸与像素统计");
-    println!("  -h, --help   显示本帮助");
+    println!("  (无参数)       开 {SCREEN_WIDTH}x{SCREEN_HEIGHT} 窗口，绘制 {TALK_WIN}");
+    println!("  --ui           开窗，按 docs/11 §6.2 绘制全部 10 个 ADV 窗口");
+    println!("  --headless     不开窗，加载 {TALK_WIN} 并打印尺寸与像素统计");
+    println!("  --headless --ui");
+    println!("                 不开窗，加载全部 10 个窗口并打印实际矩形（含断言核对）");
+    println!("  -h, --help     显示本帮助");
     println!();
     println!("窗口模式下按 Esc 退出。");
     println!("资源目录默认 D:\\ga\\Dat，可用环境变量 GA_DAT_DIR 覆盖。");
 }
+
 
 // ---------------------------------------------------------------------------
 // 模式 1：headless（阶段 1，验收基线）
 // ---------------------------------------------------------------------------
 
 /// headless 模式：读容器 → 解码 → 打印尺寸与 alpha 统计。
-fn headless() -> ExitCode {
+///
+/// `ui` 为真时走完整的 10 窗口链路（`docs/11` §6），否则只验 `pawwin.t32`。
+fn headless(ui: bool) -> ExitCode {
     println!("=== GA 桌面壳 · headless 资源验证 ===");
     println!("资源目录: {}", fmt_hub::data_dir().display());
     println!();
+
+    if ui {
+        return headless_ui();
+    }
 
     let texture = match assets::load_texture(TALK_WIN) {
         Ok(t) => t,
@@ -139,6 +158,153 @@ fn report(t: &LoadedTexture) {
 }
 
 // ---------------------------------------------------------------------------
+// 模式 1b：headless + UI（阶段 M3 线 A 验收）
+// ---------------------------------------------------------------------------
+
+/// headless 版 UI 验证：把 10 个窗口的实际矩形全打出来，并逐一核对期望值。
+///
+/// 这里**不开 GPU**：三层链路（表 → 资源名 → T32 头）与像素解码都在 CPU 侧，
+/// 所以无 GPU / 无桌面会话也能验收。
+fn headless_ui() -> ExitCode {
+    let dir = fmt_hub::data_dir();
+
+    // 第一、二层单独先跑一遍：链路在哪一层断的，一眼就能看出来
+    match ui_layout::resolve_chain(&dir) {
+        Ok(list) => {
+            println!("--- 三层链路（第 1、2 层：表 → 资源名）---");
+            for r in &list {
+                let pak = r
+                    .pak
+                    .map(|p| format!("gadat{p:03}.pak"))
+                    .unwrap_or_else(|| "（PATH 缺失，退回扫描）".to_owned());
+                if r.file.is_empty() {
+                    println!("{:<10} ← （键缺失）", r.key);
+                } else {
+                    println!("{:<10} ← {:<9} {} + {}", r.key, r.table, pak, r.file);
+                }
+            }
+            println!();
+        }
+        Err(e) => {
+            eprintln!("链路在 IIDX 层中断：{e}");
+            return ExitCode::FAILURE;
+        }
+    }
+
+    let report = match ui_layout::decode_windows(&dir) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("加载 UI 窗口失败：{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    println!("--- 10 个 ADV 窗口（第 3 层：T32 头里的矩形）---");
+    println!(
+        "{:<10} {:<12} {:>5} {:>5} {:>5} {:>5}  {:<18} {}",
+        "键", "资源", "posX", "posY", "W", "H", "屏幕占用", "核对"
+    );
+
+    let mut matched = 0usize;
+    let mut overflows = 0usize;
+    let mut mismatched: Vec<String> = Vec::new();
+    for w in &report.windows {
+        let h = w.texture.header;
+        let (x0, y0, x1, y1) = (
+            h.pos_x,
+            h.pos_y,
+            h.pos_x + h.width as i32,
+            h.pos_y + h.height as i32,
+        );
+
+        // 与 docs/11 §6.2 的实测值逐字段比对
+        let verdict = match ui_layout::expected_rect(&w.key) {
+            Some(want) if want == (h.pos_x, h.pos_y, h.width, h.height) => {
+                matched += 1;
+                "✅ 与实测一致"
+            }
+            Some(want) => {
+                // 不符就是链路出问题了（键指到了别的资源，或头读错了偏移），
+                // 直接报错退出，别让后面「看起来能跑」掩盖它
+                eprintln!(
+                    "❌ {} 矩形不符：实际 ({},{},{},{}), 期望 ({},{},{},{})",
+                    w.key, h.pos_x, h.pos_y, h.width, h.height, want.0, want.1, want.2, want.3
+                );
+                mismatched.push(w.key.clone());
+                "❌ 与实测不符"
+            }
+            None => "（无期望值）",
+        };
+
+        // 出屏不会 panic，只是画不出来，所以单独计数
+        let fits = x0 >= 0
+            && y0 >= 0
+            && x1 <= SCREEN_WIDTH as i32
+            && y1 <= SCREEN_HEIGHT as i32;
+        if !fits {
+            overflows += 1;
+        }
+
+        println!(
+            "{:<10} {:<12} {:>5} {:>5} {:>5} {:>5}  x {}-{}, y {}-{}  {}",
+            w.key, w.texture.name, h.pos_x, h.pos_y, h.width, h.height, x0, x1, y0, y1, verdict
+        );
+        println!(
+            "           priority={}, parts={}, 容器 gadat{:03}.pak",
+            h.priority, h.parts, w.texture.pak
+        );
+    }
+
+    println!();
+    if report.missing.is_empty() {
+        println!("窗口缺失：无");
+    } else {
+        println!("窗口缺失（已跳过，未 panic）：");
+        for m in &report.missing {
+            println!("  {}: {}", m.key, m.reason);
+        }
+    }
+
+    println!();
+    println!(
+        "绘序（后 → 前）：{}",
+        report
+            .windows
+            .iter()
+            .map(|w| w.key.as_str())
+            .collect::<Vec<_>>()
+            .join(" → ")
+    );
+    println!(
+        "合计：加载 {} / 10，矩形吻合 {}，其中超出 640×480 的 {} 个",
+        report.windows.len(),
+        matched,
+        overflows
+    );
+    println!();
+
+    // 验收硬门：至少 8 个吻合
+    if !mismatched.is_empty() {
+        eprintln!(
+            "❌ 有 {} 个窗口矩形与实测不符：{}",
+            mismatched.len(),
+            mismatched.join(", ")
+        );
+        return ExitCode::FAILURE;
+    }
+    if matched < 8 {
+        eprintln!("❌ 矩形吻合的窗口只有 {matched}/10，要求至少 8 个");
+        return ExitCode::FAILURE;
+    }
+    if overflows > 0 {
+        eprintln!("⚠ 有 {overflows} 个窗口超出 640×480 画面");
+    }
+
+    println!("✅ headless UI 验收通过：{matched}/10 个窗口矩形与 docs/11 §6.2 一致");
+    ExitCode::SUCCESS
+}
+
+// ---------------------------------------------------------------------------
 // 模式 2：窗口（阶段 3）
 // ---------------------------------------------------------------------------
 
@@ -192,6 +358,103 @@ fn windowed() -> ExitCode {
             eprintln!("窗口模式失败：{e}");
             eprintln!("  可以先用 `--headless` 验证资源链路：");
             eprintln!("  cargo run --offline -p desktop -- --headless");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 模式 2b：窗口 + 全部 10 个 UI 窗口（M3 线 A）
+// ---------------------------------------------------------------------------
+
+/// 窗口模式：开 640×480 的窗，按 `docs/11` §6.2 把 10 个 ADV 窗口全画出来。
+///
+/// 全部可见（便于验证布局），按 `Header.priority` 排序绘制。
+fn windowed_ui() -> ExitCode {
+    println!("=== GA 桌面壳 · ADV 界面（10 窗口）===");
+    println!("资源目录: {}", fmt_hub::data_dir().display());
+
+    // CPU 侧先解码：资源问题要在开窗之前报出来，而不是等 GPU 起来再失败
+    let report = match ui_layout::decode_windows(&fmt_hub::data_dir()) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("加载 UI 窗口失败：{e}");
+            eprintln!("  可以先用 `--headless --ui` 看链路在哪一层断：");
+            eprintln!("  cargo run --offline -p desktop -- --headless --ui");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let loaded = report.windows.len();
+    for w in &report.windows {
+        let h = w.texture.header;
+        let ok = ui_layout::expected_rect(&w.key) == Some((h.pos_x, h.pos_y, h.width, h.height));
+        println!(
+            "  {:<10} {} ({},{},{},{}) priority={}{}",
+            w.key,
+            w.texture.name,
+            h.pos_x,
+            h.pos_y,
+            h.width,
+            h.height,
+            h.priority,
+            if ok { "" } else { "  ← 与实测不符" }
+        );
+    }
+    for m in &report.missing {
+        eprintln!("  跳过 {}: {}", m.key, m.reason);
+    }
+    println!(
+        "共 {} 个窗口，吻合 {} 个，缺 {} 个",
+        loaded,
+        report.matched(),
+        report.missing.len()
+    );
+    println!("开窗 {SCREEN_WIDTH}x{SCREEN_HEIGHT}…（Esc 退出）");
+
+    // 一个窗口都加载不上就没必要开窗了
+    if loaded == 0 {
+        eprintln!("没有任何窗口加载成功，不开窗。");
+        return ExitCode::FAILURE;
+    }
+
+    // 贴图必须在 on_ready 里上传（此刻才有 GPU），所以把已解码的资源移进闭包。
+    // `SetupFn` 是 `FnMut`（resumed 可能多次调用），不能按值移出捕获变量，
+    // 因此用 `Option::take` 在第一次就绪时取走。
+    let mut pending = Some(report);
+    let app = App::new(
+        format!("GA — ADV 界面（{loaded} 窗口）"),
+        (SCREEN_WIDTH, SCREEN_HEIGHT),
+    )
+    .on_ready(Box::new(move |renderer: &mut Renderer| {
+        // 第二次 resumed 时已经没有东西可上传了，返回上一帧的绘制列表由 App 保留
+        let Some(report) = pending.take() else {
+            return Vec::new();
+        };
+        let layout = ui_layout::UiLayout::from_report(report, renderer);
+        println!(
+            "已上传 {} 张窗口贴图到 GPU，绘序（后 → 前）：{}",
+            layout.windows.len(),
+            layout
+                .windows
+                .iter()
+                .map(|w| w.key.as_str())
+                .collect::<Vec<_>>()
+                .join(" → ")
+        );
+        // rt-gfx 的 SpriteDraw 只有位置，尺寸取贴图自身大小 —— 正好等于 T32 头的 W/H
+        layout.sprites()
+    }));
+
+    match app.run() {
+        Ok(()) => {
+            println!("窗口已关闭。");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("窗口模式失败：{e}");
+            eprintln!("  可以先用 headless 验证资源链路：");
+            eprintln!("  cargo run --offline -p desktop -- --headless --ui");
             ExitCode::FAILURE
         }
     }

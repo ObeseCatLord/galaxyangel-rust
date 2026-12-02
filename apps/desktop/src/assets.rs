@@ -71,49 +71,83 @@ pub fn load_texture(name: &str) -> Result<LoadedTexture, LoadError> {
     load_texture_from(&data_dir(), name)
 }
 
+/// 只在一个**指定容器**里找贴图。
+///
+/// UI 配置已经告诉了我们资源在哪个容器（`Adv.tbl` 的 `PATH` =
+/// `dat\gadat032.pak+`），先精确找能省掉对其余 4 个索引的搜索；
+/// 找不到时调用方通常会退回 [`load_texture_from`] 再扫一遍。
+pub fn load_texture_from_pak(
+    dir: &Path,
+    pak: u32,
+    name: &str,
+) -> Result<LoadedTexture, LoadError> {
+    // 容器可能不存在（精简安装）：这时按「没找到」处理，而不是报链错误
+    if let Ok(archive) = HubArchive::open(dir, pak) {
+        if let Some(t) = decode_from(&archive, pak, name)? {
+            return Ok(t);
+        }
+    }
+    Err(LoadError::NotFound {
+        name: name.to_owned(),
+        dir: dir.to_path_buf(),
+    })
+}
+
 /// 同 [`load_texture`]，但指定资源目录（测试用）。
 pub fn load_texture_from(dir: &Path, name: &str) -> Result<LoadedTexture, LoadError> {
-    let hash = nametable::filehash(name);
-
     for pak in TEXTURE_PAKS {
-        // 容器可能不存在（精简安装），跳过而不是失败
         let Ok(archive) = HubArchive::open(dir, pak) else {
             continue;
         };
-        let Some(entry) = archive.find_by_hash(hash) else {
-            continue;
-        };
-
-        let bytes = archive
-            .read_all(entry)
-            .map_err(|e| LoadError::Chain(format!("{name}（gadat{pak:03}）读取失败: {e}")))?;
-
-        // 先判类型，再解码：错误信息能区分「不是贴图」与「贴图坏了」
-        let kind = fmt_image::sniff(&bytes).ok_or_else(|| {
-            LoadError::Chain(format!(
-                "{name} 不是已知贴图（magic = {:02X?}）",
-                &bytes[..4.min(bytes.len())]
-            ))
-        })?;
-
-        // 头部与像素都由 fmt-image 负责；这里只读结果
-        let header = fmt_image::Header::parse(&bytes)
-            .map_err(|e| LoadError::Chain(format!("{name} 头部解析失败: {e}")))?;
-        let surface = fmt_image::Surface::decode(&bytes)
-            .map_err(|e| LoadError::Chain(format!("{name}（{kind:?}）解码失败: {e}")))?;
-
-        return Ok(LoadedTexture {
-            name: name.to_owned(),
-            pak,
-            header,
-            surface,
-        });
+        if let Some(t) = decode_from(&archive, pak, name)? {
+            return Ok(t);
+        }
     }
 
     Err(LoadError::NotFound {
         name: name.to_owned(),
         dir: dir.to_path_buf(),
     })
+}
+
+/// 在一个已打开的容器里查名字并解码。
+///
+/// 返回 `Ok(None)` = 这个容器里没有这个名字（调用方继续找下一个）；
+/// 返回 `Err` = 找到了但读不出/解不了（真错误，不该被当成「没找到」吞掉）。
+fn decode_from(
+    archive: &HubArchive,
+    pak: u32,
+    name: &str,
+) -> Result<Option<LoadedTexture>, LoadError> {
+    let hash = nametable::filehash(name);
+    let Some(entry) = archive.find_by_hash(hash) else {
+        return Ok(None);
+    };
+
+    let bytes = archive
+        .read_all(entry)
+        .map_err(|e| LoadError::Chain(format!("{name}（gadat{pak:03}）读取失败: {e}")))?;
+
+    // 先判类型，再解码：错误信息能区分「不是贴图」与「贴图坏了」
+    let kind = fmt_image::sniff(&bytes).ok_or_else(|| {
+        LoadError::Chain(format!(
+            "{name} 不是已知贴图（magic = {:02X?}）",
+            &bytes[..4.min(bytes.len())]
+        ))
+    })?;
+
+    // 头部与像素都由 fmt-image 负责；这里只读结果
+    let header = fmt_image::Header::parse(&bytes)
+        .map_err(|e| LoadError::Chain(format!("{name} 头部解析失败: {e}")))?;
+    let surface = fmt_image::Surface::decode(&bytes)
+        .map_err(|e| LoadError::Chain(format!("{name}（{kind:?}）解码失败: {e}")))?;
+
+    Ok(Some(LoadedTexture {
+        name: name.to_owned(),
+        pak,
+        header,
+        surface,
+    }))
 }
 
 /// 像素统计：透明/半透明/不透明各占多少。
