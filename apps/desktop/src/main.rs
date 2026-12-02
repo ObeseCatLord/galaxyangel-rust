@@ -22,6 +22,7 @@
 mod adv_driver;
 mod adv_text;
 mod assets;
+mod assets_source;
 mod ui_layout;
 
 use std::process::ExitCode;
@@ -622,23 +623,13 @@ fn dump_window(key: &str) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// 在容器里按 hash 找一份 `.scn` 并解析。
+///
+/// 走 [`assets_source::Assets`] 而不是直接 `HubArchive::open`，
+/// 这样将来插 mod 覆盖层时这里不用改（`docs/23-可维护性与扩展性.md` §5）。
 fn load_script_by_hash(hash: u32) -> Result<scn_parser::Script, String> {
-    use std::io::Read;
-    let dir = fmt_hub::data_dir();
-    let archive =
-        fmt_hub::HubArchive::open(&dir, 1).map_err(|e| format!("打开 gadat001 失败：{e}"))?;
-    let entry = archive
-        .entries()
-        .iter()
-        .find(|e| e.hash == hash)
-        .ok_or_else(|| format!("容器里没有 hash {hash:08X}"))?;
-    let mut reader = archive
-        .open_reader(entry)
-        .map_err(|e| format!("open_reader 失败：{e}"))?;
-    let mut bytes = Vec::new();
-    reader
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("读取失败：{e}"))?;
+    let assets = assets_source::Assets::open_default()?;
+    let bytes = assets.read_hash(hash)?;
     scn_parser::parse_bytes(&bytes).map_err(|e| format!("解析失败：{e}"))
 }
 

@@ -17,6 +17,7 @@ fmt-hub.workspace = true
 fmt-tbl.workspace = true
 nametable.workspace = true
 fmt-image.workspace = true
+# `AssetSource` trait —— 所有资源读取都应经过它，为将来的 mod 覆盖层留口
 asset-source.workspace = true
 # 窗口与 GPU 渲染。只有窗口模式才用到；`--headless` 不走这条路。
 rt-gfx.workspace = true
