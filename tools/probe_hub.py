@@ -139,15 +139,27 @@ def detect_filetype(sig):
 
 
 def probe_z0(part, local, size):
-    """Analyse the 10-byte 'Z0' block header. Returns dict or None."""
+    """Analyse the 10-byte 'Z0' block header. Returns dict or None.
+
+    Measured layout (verified on all 7200 Z0 blocks in D:\\ga\\Dat):
+
+        +0x00  char[2]   "Z0"                (0x5A 0x30)
+        +0x02  uint32 BE original_size       decoded length (may exceed 65535)
+        +0x06  uint32 BE crc32               CRC-32 (IEEE) of decoded bytes
+        +0x0A  ...       raw deflate         zlib wbits = -15, NO zlib header
+
+    Note: there is NO version/flag field.  The two "middle" fields are back to
+    back: 4 bytes of size then 4 bytes of CRC.  Reading +0x02 as uint16 and
+    +0x04 as uint32 is WRONG -- it silently passes for small payloads (because
+    the high 16 bits of the size are zero) and fails for anything over 64 KiB.
+    """
     hdr = read(part, local, 10)
     if len(hdr) < 10 or u16le(hdr, 0) != 0x305A:
         return None
     return {
         "magic": hdr[0:2],
-        "u16_2": u16le(hdr, 2),
-        "u32_4": u32le(hdr, 4),
-        "u32_8_lo": u16le(hdr, 8),
+        "original_size": u32be(hdr, 2),
+        "crc32": u32be(hdr, 6),
         "raw": hdr,
     }
 
@@ -247,11 +259,22 @@ def report_pak(pak_path, verbose=False):
         e = info["entry"]
         p = part_path(pak_path, e["vol"])
         ok, outlen, head = try_inflate(p, e["local"], e["size"], 10)
-        print("    Z0 entry#%d: hdr=%s  u16@2=%d u32@4=%d u16@8=%d  compressed_payload=%d"
-              % (e["index"], info["raw"].hex(" "), info["u16_2"], info["u32_4"],
-                 info["u32_8_lo"], e["size"] - 10))
-        print("       inflate(skip=10, raw-deflate) ok=%s outlen=%d (entry.size-10=%d) head=%r"
-              % (ok, outlen, e["size"] - 10, head[:16]))
+        size_ok = "n/a"
+        crc_ok = "n/a"
+        if ok:
+            blob = read(p, e["local"] + 10, e["size"] - 10)
+            try:
+                out = zlib.decompressobj(-15).decompress(blob)
+                size_ok = "OK" if len(out) == info["original_size"] else "MISMATCH"
+                crc_ok = "OK" if (zlib.crc32(out) & 0xFFFFFFFF) == info["crc32"] else "MISMATCH"
+            except zlib.error:
+                size_ok = crc_ok = "inflate-failed"
+        print("    Z0 entry#%d: hdr=%s" % (e["index"], info["raw"].hex(" ")))
+        print("       original_size(BE@2)=%d  crc32(BE@6)=%08X"
+              % (info["original_size"], info["crc32"]))
+        print("       stored=%d payload=%d  inflate(raw-deflate,-15) ok=%s outlen=%d "
+              "[size %s, crc %s] head=%r"
+              % (e["size"], e["size"] - 10, ok, outlen, size_ok, crc_ok, head[:16]))
 
     if verbose:
         print("  entries:")

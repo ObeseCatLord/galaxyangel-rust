@@ -3,56 +3,82 @@
 //! # 设计约束（详见 `docs/01-路线与决策.md`）
 //!
 //! - **C2 不改资源存储格式**：容器（`*.pak` + `*.p00..pNN`）以原始形态**只读**打开，
-//!   解密与解压在内存中完成，任何情况下不向磁盘写散文件。
-//! - 上层（渲染、脚本、音频）只面对 [`AssetSource`]，完全不知道分卷、压缩、
-//!   哈希索引的存在。
+//!   解压在内存中完成，任何情况下不向磁盘写散文件。
+//! - 上层（渲染、脚本、音频）只面对 [`AssetSource`]，不关心分卷、压缩、哈希索引。
+//!
+//! # 为什么主键是路径字符串
+//!
+//! 容器索引里只有 `uint32 hash`，没有文件名字符串。但经实测
+//! （`docs/06-规格仲裁与整合.md` §1 裁决 1），用 `Filehash` 算法对 `list.txt`
+//! 建表可以反查 **92.25%** 的条目，因此：
+//!
+//! - **对外主键 = 路径字符串**（如 `pacsr.tan`），这才是人写得出来、脚本引用得到的东西
+//! - **hash 是内部实现细节**，仅用于在索引里定位
+//! - 未命中那 7.75% 的条目只能靠 hash 访问，见 [`AssetKey::Hash`]
 //!
 //! # 分层
 //!
 //! ```text
-//! 上层 (rt-*)            ← 只认 AssetSource
+//! 上层 (rt-*, scn)        ← 只认 AssetSource + 路径
 //!     ↓
-//! asset-source (本 crate) ← 本层：统一的只读资源接口
+//! asset-source (本 crate) ← 统一的只读资源接口
 //!     ↓
-//! fmt-hub 等格式实现      ← 具体容器解析（待 P0 规格确定后实现）
+//! fmt-hub                 ← IPF 索引 / 分卷 / Z0
 //! ```
 
 use std::fmt;
 
-/// 资源标识。
+/// 资源定位键。
 ///
-/// 容器内的条目**没有文件名字符串**，只有 32 位哈希（见 `docs/02-容器格式规格.md`）。
-/// 因此在运行时，一个资源要靠 `(容器号, 哈希)` 唯一定位，而不是靠路径字符串。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct AssetId {
-    /// 容器序号，例如 `gadat011` 里的 `11`。
-    pub container: u32,
-    /// 容器内条目哈希（原始 uint32，非字符串）。
-    pub hash: u32,
+/// 优先用路径（可读、脚本里怎么写就怎么查）；
+/// 名字表里查不到时退回原始 hash（见 `docs/06` §3 的 1778 条未反查条目）。
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum AssetKey {
+    /// 相对路径，大小写不敏感（引擎侧 `Filehash` 会小写化）。
+    Path(String),
+    /// 原始 32 位哈希，用于名字表未覆盖的条目。
+    Hash(u32),
 }
 
-impl AssetId {
-    pub const fn new(container: u32, hash: u32) -> Self {
-        Self { container, hash }
+impl AssetKey {
+    pub fn path(p: impl Into<String>) -> Self {
+        Self::Path(p.into().to_ascii_lowercase())
+    }
+
+    pub const fn hash(h: u32) -> Self {
+        Self::Hash(h)
     }
 }
 
-impl fmt::Display for AssetId {
+impl fmt::Display for AssetKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "gadat{:03}:{:08X}", self.container, self.hash)
+        match self {
+            Self::Path(p) => write!(f, "{p}"),
+            Self::Hash(h) => write!(f, "#{h:08X}"),
+        }
+    }
+}
+
+impl From<&str> for AssetKey {
+    fn from(s: &str) -> Self {
+        Self::path(s)
+    }
+}
+
+impl From<String> for AssetKey {
+    fn from(s: String) -> Self {
+        Self::path(s)
     }
 }
 
 /// 资源读取错误。
 #[derive(Debug)]
 pub enum AssetError {
-    /// 容器不存在。
-    ContainerNotFound(u32),
-    /// 容器内没有这个哈希的条目。
-    EntryNotFound(AssetId),
-    /// 索引或数据损坏。
+    /// 名字表与容器里都找不到这个键。
+    NotFound(AssetKey),
+    /// 容器索引损坏（长度不符、条目越界、分卷缺失）。
     Corrupt(String),
-    /// 解压/解密失败。
+    /// 解压或 CRC 校验失败。
     Decode(String),
     /// 底层 I/O 错误。
     Io(std::io::Error),
@@ -63,8 +89,7 @@ pub enum AssetError {
 impl fmt::Display for AssetError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::ContainerNotFound(c) => write!(f, "容器不存在: gadat{c:03}"),
-            Self::EntryNotFound(id) => write!(f, "条目不存在: {id}"),
+            Self::NotFound(k) => write!(f, "资源不存在: {k}"),
             Self::Corrupt(m) => write!(f, "数据损坏: {m}"),
             Self::Decode(m) => write!(f, "解码失败: {m}"),
             Self::Io(e) => write!(f, "I/O 错误: {e}"),
@@ -92,28 +117,21 @@ pub type Result<T> = std::result::Result<T, AssetError>;
 
 /// 只读资源来源。
 ///
-/// 实现者负责把 `AssetId` 解析成**完整、已解压解密**的字节流。
-/// 调用方拿到的是最终字节，不需要也不允许再处理分卷或压缩。
+/// 实现者负责把键解析成**完整、已解压**的字节流，并保证 CRC 校验通过。
 pub trait AssetSource {
-    /// 读出条目的完整字节。
-    fn read(&self, id: AssetId) -> Result<Vec<u8>>;
+    /// 读出资源的完整字节。
+    fn read(&self, key: &AssetKey) -> Result<Vec<u8>>;
 
-    /// 列出某个容器内的全部条目，按哈希排序。
-    fn list(&self, container: u32) -> Result<Vec<AssetId>>;
+    /// 资源解压后的大小（字节），不解压全部数据即可得到。
+    fn size(&self, key: &AssetKey) -> Result<u32>;
 
-    /// 条目解压后的大小（字节）。
-    ///
-    /// 上层做预分配或流式解码时需要它，避免先 `read` 再测长度。
-    fn size(&self, id: AssetId) -> Result<u32>;
-
-    /// 该条目是否存在于容器中。
-    fn contains(&self, id: AssetId) -> Result<bool> {
-        match self.size(id) {
-            Ok(_) => Ok(true),
-            Err(AssetError::EntryNotFound(_)) => Ok(false),
-            Err(e) => Err(e),
-        }
+    /// 该资源是否存在。
+    fn contains(&self, key: &AssetKey) -> bool {
+        self.size(key).is_ok()
     }
+
+    /// 按文件名反查 hash，用于诊断「哪些条目没被名字表覆盖」。
+    fn resolve_hash(&self, key: &AssetKey) -> Option<u32>;
 }
 
 #[cfg(test)]
@@ -121,17 +139,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn asset_id_display() {
-        let id = AssetId::new(11, 0xDEADBEEF);
-        assert_eq!(id.to_string(), "gadat011:DEADBEEF");
+    fn path_key_is_case_insensitive() {
+        assert_eq!(AssetKey::path("PacSR.TAN"), AssetKey::path("pacsr.tan"));
     }
 
     #[test]
-    fn asset_id_ordering_is_stable() {
-        let a = AssetId::new(1, 10);
-        let b = AssetId::new(1, 20);
-        let c = AssetId::new(2, 5);
-        assert!(a < b);
-        assert!(b < c);
+    fn key_display() {
+        assert_eq!(AssetKey::path("a/b.t32").to_string(), "a/b.t32");
+        assert_eq!(AssetKey::hash(0xDEADBEEF).to_string(), "#DEADBEEF");
+    }
+
+    #[test]
+    fn from_str_normalizes() {
+        let k: AssetKey = "PACSR.TAN".into();
+        assert_eq!(k, AssetKey::Path("pacsr.tan".into()));
     }
 }
