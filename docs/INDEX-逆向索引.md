@@ -3,11 +3,12 @@
 > 由 `tools/rev_gen.py` 从 `reverse/symbols.toml` 生成。
 > 查询用 `python tools/rev_query.py <地址|--grep 关键词>`。
 
-共 **18** 条记录。
+共 **19** 条记录。
 
 | 地址 | 名称 | 类型 | 摘要 | 状态 | 验证者 | 详见 |
 |---|---|---|---|---|---|---|
 | `0x0040ED80` | `AdvUi_CreateWindows` | function | 创建 ADV 界面的窗口对象（TALK_WIN 等） | ✅ | rev-ui | docs/10-UI交互逻辑.md §1 |
+| `0x0040F0C0` | `AdvUi_LoadWindows` | function | 按 ga_base.tbl 三层链路加载 UI 窗口资源 | 🔶 | m3-ui | docs/11 §6; apps/desktop/src/ui_layout.rs |
 | `0x00411060` | `Adv_OnClick` | function | 点击推进对话 | ✅ | rev-ui | docs/10-UI交互逻辑.md §3 |
 | `0x00411480` | `Adv_ShowMiniFace` | function | 显示 MINIFACE（小立绘） | ✅ | rev-ui | docs/10-UI交互逻辑.md |
 | `0x0041EB20` | `Scenario_Compare` | function | 比较运算，实现 == != <= >= < > | ✅ | rev-flow | docs/08-脚本控制流.md |

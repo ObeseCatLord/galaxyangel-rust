@@ -13,6 +13,7 @@ import ida_bytes
 
 NAMES = {
     0x0040ED80: 'AdvUi_CreateWindows',
+    0x0040F0C0: 'AdvUi_LoadWindows',
     0x00411060: 'Adv_OnClick',
     0x00411480: 'Adv_ShowMiniFace',
     0x0041EB20: 'Scenario_Compare',
@@ -29,6 +30,7 @@ NAMES = {
 
 COMMENTS = {
     0x0040ED80: 'AdvUi_CreateWindows | 创建 ADV 界面的窗口对象（TALK_WIN 等） | [confirmed by rev-ui] docs/10-UI交互逻辑.md §1',
+    0x0040F0C0: 'AdvUi_LoadWindows | 按 ga_base.tbl 三层链路加载 UI 窗口资源 | [probable by m3-ui] docs/11 §6; apps/desktop/src/ui_layout.rs',
     0x00411060: 'Adv_OnClick | 点击推进对话 | [confirmed by rev-ui] docs/10-UI交互逻辑.md §3',
     0x00411480: 'Adv_ShowMiniFace | 显示 MINIFACE（小立绘） | [confirmed by rev-ui] docs/10-UI交互逻辑.md',
     0x0041EB20: 'Scenario_Compare | 比较运算，实现 == != <= >= < > | [confirmed by rev-flow] docs/08-脚本控制流.md',
