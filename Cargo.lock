@@ -11,6 +11,7 @@ name = "fmt-hub"
 version = "0.1.0"
 dependencies = [
  "asset-source",
+ "nametable",
 ]
 
 [[package]]

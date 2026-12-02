@@ -5,6 +5,14 @@ members = [
     "crates/nametable",
     "crates/fmt-hub",
 ]
+# 注意：crates/rt-gfx 在 vendor 依赖之前**不加入 members**。
+# 它依赖 wgpu/winit，而当前环境无法拉 crates.io，一旦加入会让
+# 整个 workspace 的 `cargo test --offline` 全部失败（依赖在 workspace
+# 层面解析，一个成员缺依赖就全挂）。
+# vendor 完成后由 tools/vendor-deps.ps1 自动加入。
+exclude = [
+    "crates/rt-gfx",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -16,12 +24,3 @@ license = "MIT OR Apache-2.0"
 asset-source = { path = "crates/asset-source" }
 nametable = { path = "crates/nametable" }
 fmt-hub = { path = "crates/fmt-hub" }
-
-# 注意：本项目刻意 **不引入任何外部依赖**，全部用标准库实现。
-#
-# 原因：开发代理运行在 Low 完整性级别，Schannel 无法取得凭据，
-# cargo 拉取 crates.io / 镜像一律失败（详见 docs/05-工具链排障.md）。
-# 零依赖让 `cargo build` 永远不需要联网，也顺带让 Android/iOS 交叉编译
-# 少一层供应链风险。
-#
-# 需要 zlib 解压、CRC32、图像解码时，自行在 crate 内实现最小可用版本。

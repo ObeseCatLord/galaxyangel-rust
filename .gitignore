@@ -65,6 +65,9 @@ __pycache__/
 .cargohome/
 node_modules/
 
+# ── vendor 依赖（体积大，由人执行 tools/vendor-deps.ps1 重建）──
+vendor/
+
 # ── 沙箱期临时产物（见 docs/01 §3）──
 .probe
 .il_probe

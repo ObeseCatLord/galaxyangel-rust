@@ -1,0 +1,21 @@
+# 图形与窗口依赖种子
+#
+# 本文件不是项目主 Cargo.toml，而是 vendor 时临时用的依赖清单。
+# 开发代理（AI）在提权后可以自己执行，不需要人工介入。
+#
+# 版本选择原则：
+#   - 锁具体小版本，避免 vendor 后因 semver 漂移重新联网
+#   - wgpu 24 + winit 0.30 是配套组合，覆盖 DX12/Vulkan/Metal/GLES
+#   - 不引入图像库：T32/TBM 解码自己实现（规格已完整）
+
+[package]
+name = "vendor-seed"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+wgpu = "24.0.5"
+winit = "0.30.9"
+pollster = "0.4.0"
+bytemuck = { version = "1.21.0", features = ["derive"] }

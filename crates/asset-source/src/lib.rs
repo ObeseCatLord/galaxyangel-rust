@@ -1,37 +1,36 @@
 //! 只读资源访问抽象层。
 //!
-//! # 设计约束（详见 `docs/01-路线与决策.md`）
+//! # 硬约束（见 `docs/00-项目章程.md`）
 //!
-//! - **C2 不改资源存储格式**：容器（`*.pak` + `*.p00..pNN`）以原始形态**只读**打开，
-//!   解压在内存中完成，任何情况下不向磁盘写散文件。
-//! - 上层（渲染、脚本、音频）只面对 [`AssetSource`]，不关心分卷、压缩、哈希索引。
+//! - **资源原样不动**：容器以原始形态只读打开，不落散文件、不重打包
+//! - **流式优先**：大块数据走 [`Read`] 管道或分块回调，**不要默认整块读进内存**
+//! - **不缓存解压结果到磁盘**：每次从原容器读
 //!
 //! # 为什么主键是路径字符串
 //!
-//! 容器索引里只有 `uint32 hash`，没有文件名字符串。但经实测
-//! （`docs/06-规格仲裁与整合.md` §1 裁决 1），用 `Filehash` 算法对 `list.txt`
-//! 建表可以反查 **92.25%** 的条目，因此：
+//! 容器索引里只有 `uint32 hash`。但用 `Filehash` 对 `list.txt` 建表可反查
+//! **92.25%** 的条目（`docs/06` §1 裁决 1），所以：
 //!
-//! - **对外主键 = 路径字符串**（如 `pacsr.tan`），这才是人写得出来、脚本引用得到的东西
-//! - **hash 是内部实现细节**，仅用于在索引里定位
-//! - 未命中那 7.75% 的条目只能靠 hash 访问，见 [`AssetKey::Hash`]
+//! - 对外主键 = **路径字符串**（人写得出来、脚本引用得到）
+//! - hash 是内部实现细节
+//! - 那 7.75% 只能按 hash 访问，见 [`AssetKey::Hash`]
 //!
-//! # 分层
+//! # 流式设计
 //!
-//! ```text
-//! 上层 (rt-*, scn)        ← 只认 AssetSource + 路径
-//!     ↓
-//! asset-source (本 crate) ← 统一的只读资源接口
-//!     ↓
-//! fmt-hub                 ← IPF 索引 / 分卷 / Z0
-//! ```
+//! 三层读取接口，按数据量选择：
+//!
+//! | 方法 | 适用 | 内存 |
+//! |---|---|---|
+//! | [`AssetSource::open`] | 任意大小，**首选** | 流式，恒定 |
+//! | [`AssetSource::read_into`] | 已知目标缓冲 | 复用调用方缓冲 |
+//! | [`AssetSource::read_small`] | 明显很小的资源（< 64 KiB 量级） | 整块 |
+//!
+//! 贴图动辄几百 KB 到数 MB，音频单个可达上 MB，**一律用 `open`**。
 
 use std::fmt;
+use std::io::{self, Read};
 
 /// 资源定位键。
-///
-/// 优先用路径（可读、脚本里怎么写就怎么查）；
-/// 名字表里查不到时退回原始 hash（见 `docs/06` §3 的 1778 条未反查条目）。
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum AssetKey {
     /// 相对路径，大小写不敏感（引擎侧 `Filehash` 会小写化）。
@@ -74,15 +73,12 @@ impl From<String> for AssetKey {
 /// 资源读取错误。
 #[derive(Debug)]
 pub enum AssetError {
-    /// 名字表与容器里都找不到这个键。
     NotFound(AssetKey),
     /// 容器索引损坏（长度不符、条目越界、分卷缺失）。
     Corrupt(String),
     /// 解压或 CRC 校验失败。
     Decode(String),
-    /// 底层 I/O 错误。
-    Io(std::io::Error),
-    /// 该来源不支持的操作。
+    Io(io::Error),
     Unsupported(&'static str),
 }
 
@@ -107,8 +103,8 @@ impl std::error::Error for AssetError {
     }
 }
 
-impl From<std::io::Error> for AssetError {
-    fn from(e: std::io::Error) -> Self {
+impl From<io::Error> for AssetError {
+    fn from(e: io::Error) -> Self {
         Self::Io(e)
     }
 }
@@ -117,20 +113,56 @@ pub type Result<T> = std::result::Result<T, AssetError>;
 
 /// 只读资源来源。
 ///
-/// 实现者负责把键解析成**完整、已解压**的字节流，并保证 CRC 校验通过。
+/// 实现者负责把键解析成**已解压**的字节流，并保证校验通过。
 pub trait AssetSource {
-    /// 读出资源的完整字节。
-    fn read(&self, key: &AssetKey) -> Result<Vec<u8>>;
+    /// 打开资源的流式读取器（**首选**，内存恒定）。
+    ///
+    /// 解压按需推进，不会先解压整个条目。
+    fn open(&self, key: &AssetKey) -> Result<Box<dyn Read + '_>>;
 
-    /// 资源解压后的大小（字节），不解压全部数据即可得到。
-    fn size(&self, key: &AssetKey) -> Result<u32>;
+    /// 解压后的字节数，不解压即可得到（来自 Z0 头）。
+    fn size(&self, key: &AssetKey) -> Result<u64>;
+
+    /// 流式写入调用方提供的缓冲，返回写入字节数。
+    ///
+    /// 适合「解码器需要连续输入」或「已知目标尺寸」的场景，
+    /// 相比 [`open`](Self::open) 少一层动态分发。
+    fn read_into(&self, key: &AssetKey, buf: &mut [u8]) -> Result<usize> {
+        let mut r = self.open(key)?;
+        let mut filled = 0;
+        while filled < buf.len() {
+            match r.read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(filled)
+    }
+
+    /// 整块读出，**仅用于确实很小的资源**（脚本行、配置、中小表）。
+    ///
+    /// 有 `max` 上限保护：超过就报错，避免误用导致大文件整块进内存。
+    fn read_small(&self, key: &AssetKey, max: usize) -> Result<Vec<u8>> {
+        let size = self.size(key)?;
+        if size > max as u64 {
+            return Err(AssetError::Unsupported(
+                "read_small: 资源超出上限，请改用 open() 流式读取",
+            ));
+        }
+        let mut buf = Vec::with_capacity(size as usize);
+        let mut r = self.open(key)?;
+        r.read_to_end(&mut buf)?;
+        Ok(buf)
+    }
 
     /// 该资源是否存在。
     fn contains(&self, key: &AssetKey) -> bool {
         self.size(key).is_ok()
     }
 
-    /// 按文件名反查 hash，用于诊断「哪些条目没被名字表覆盖」。
+    /// 按名字反查 hash，用于诊断「哪些条目没被名字表覆盖」。
     fn resolve_hash(&self, key: &AssetKey) -> Option<u32>;
 }
 
