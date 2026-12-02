@@ -121,30 +121,39 @@ pub enum GameMode {
 impl GameMode {
     /// 该模式下常驻显示的 UI 窗口键。
     ///
-    /// # ⚠ 这是**推测**，不是从原版代码里读出来的
+    /// # ⚠ 这张表仍是**推测**，不是从原版代码里读出来的
     ///
-    /// TODO(lead): 这张表是按"窗口尺寸/位置/模式语义"猜的，**没有 IDA 证据**。
-    /// 正确做法是在 `Iks2DGrp.dll` / 主 exe 里找到原版的「现在该显示哪些对象」
-    /// 函数，照实现。线索见 `docs/22-UI分层细化.md` §7.1。
+    /// TODO(lead): 正确做法是在 `Iks2DGrp.dll` / 主 exe 里找到原版的
+    /// 「现在该显示哪些对象」函数，照实现。线索见 `docs/22-UI分层细化.md` §7.1。
     ///
-    /// 已知的直接反例：`BS_WIN`（`pabwin.t32`，523×454 @ 61,7）不只是一块底板，
-    /// 它的右上角还带着 `PREVIOUS MESSAGE` 标题装饰。整块关掉会连带藏掉标题
-    /// —— 这正是负责人指出的问题。根治办法是把窗口拆成「部件」或给渲染加裁剪，
-    /// 见 `docs/22-UI分层细化.md` §4。
+    /// # 各窗口是什么（已用 `--dump-window` 逐张看过资源）
     ///
-    /// # 依据
+    /// * `TALK_WIN`（`pawwin.t32`）—— 对话框底板
+    /// * `FACE_WIN`（`pafwin.t32`）—— 立绘框
+    /// * `PLACE_WIN`（`papwin.t32`）—— **场景名框**。资源是一条空蓝框，
+    ///   场景名文字是游戏运行时画进去的。
+    /// * `TIME_WIN`（`Patwin.t32`，来自 `map.tbl`）—— **日期/曜日**控件，
+    ///   资源里烤着「天」和一块品红方块。
+    /// * `SEMICOLON`（`Patsc.t32`）—— 3×11 的小分隔符，夹在 `TIME_WIN` 旁。
+    /// * `BS_WIN`（`pabwin.t32`）—— backlog（历史记录）大窗，
+    ///   右上角的 `PREVIOUS MESSAGE` 是**这个窗的标题装饰**，不是常驻 HUD。
+    /// * `TELOP_WIN` / `ITEM_WIN` / `SEL_WIN1` / `SEL_WIN2` —— 各类弹出窗。
     ///
-    /// * `Story`：对话框 + 立绘框。负责人明确说"那个图层正常情况下不显示"，
-    ///   所以剧情模式**不含**地点/时间 HUD。
-    /// * `ShipWalk`：加上左上角那组 HUD（`PLACE_WIN` / `TIME_WIN` / `SEMICOLON`，
-    ///   三个位置相邻，都在 0-250 × 0-83 区域，很可能是一组）。
-    /// * `Battle` / `Cutscene`：窗口集**未逆向**，暂时返回空
-    ///   —— 宁可什么都不画，也不让全屏模态窗糊住画面。
+    /// # 依据（负责人 2026-12-03 说明）
     ///
-    /// `ITEM_WIN` / `SEL_WIN1` / `SEL_WIN2` 是按需弹出的模态窗，不属于常驻层。
+    /// 游戏有四个模式：剧情 / 舰内游走（自由行动）/ 战斗 / 过场动画。
+    /// 负责人原话：「那个『天』的图层正常情况下也不是不显示的，
+    /// 它是舰内游走模式才显示的」—— 所以 `TIME_WIN` 只在 `ShipWalk` 出现，
+    /// 而**场景名框 `PLACE_WIN` 在剧情模式也显示**。
+    ///
+    /// `Battle` / `Cutscene`：窗口集**未逆向**，暂时返回空
+    /// —— 宁可什么都不画，也不让全屏模态窗糊住画面。
     pub fn ambient_windows(self) -> &'static [&'static str] {
         match self {
-            Self::Story => &["TALK_WIN", "FACE_WIN"],
+            // 剧情：对话框 + 立绘 + **场景名框**（负责人确认场景名在剧情也显示）
+            Self::Story => &["TALK_WIN", "FACE_WIN", "PLACE_WIN"],
+            // 舰内游走：再加日期/曜日控件与分隔符（负责人："那个『天』的图层
+            // 正常情况下不显示，是舰内游走模式才显示的"）
             Self::ShipWalk => &["TALK_WIN", "FACE_WIN", "PLACE_WIN", "TIME_WIN", "SEMICOLON"],
             Self::Battle | Self::Cutscene => &[],
         }
@@ -177,14 +186,14 @@ impl GameMode {
     }
 }
 
-/// 该窗口键是否属于 ADV 常驻层（兼容旧调用）。
-///
-/// ⚠ 新代码请用 [`GameMode::shows`]，因为它区分模式。
-pub fn is_ambient(key: &str) -> bool {
-    GameMode::Story.shows(key)
-}
-
 /// `BS_WIN` 里 `PREVIOUS MESSAGE` 标题装饰在贴图内的矩形 `(x, y, w, h)`。
+///
+/// # ⚠ 目前**未使用**，保留作备用
+///
+/// 这是 backlog 窗的标题装饰，正常情况下跟着 `BS_WIN` 一起隐藏，
+/// 不需要单独显示。保留这个常量与 `UiLayout::set_clip` 是因为
+/// 「一张 T32 里有多个逻辑部件、要分别控制可见性」这种情况还会遇到
+/// （见 `docs/22-UI分层细化.md`），届时直接可用。
 ///
 /// # 怎么量出来的（不是猜的）
 ///
@@ -199,12 +208,10 @@ pub fn is_ambient(key: &str) -> bool {
 /// ```
 ///
 /// 所以标题占 `x 390..=522`（宽 133）、`y 0..=14`（高 15）。
-/// 取高 15 是因为 y=5 起就是底板了，但标题的边框在 y=5..14 仍在右侧
-/// （看 y=5..14 的 `max_x` 是 522，与底板左边界 3 并存 —— 说明是两块叠在一条扫描线上）。
-///
-/// ⚠ 这个矩形是**从像素量出来的**，不是从原版代码读出来的。
-/// 是否有独立的 `PREVIOUS MESSAGE` 资源仍需在 IDA 里确认
-/// （见 `docs/22-UI分层细化.md` §2）。
+#[allow(
+    dead_code,
+    reason = "backlog 标题装饰；正常随窗隐藏，保留供拆分部件时用"
+)]
 pub const BS_WIN_TITLE_RECT: (u32, u32, u32, u32) = (390, 0, 133, 15);
 
 #[cfg(test)]

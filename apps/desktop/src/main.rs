@@ -744,18 +744,12 @@ fn windowed_adv(script: Option<&str>, mode: adv_text::GameMode) -> ExitCode {
             for key in &hidden {
                 layout.set_visible(key, false);
             }
-            // `BS_WIN` 是特例：底板不该常驻（会糊住画面），但它右上角烧着
-            // `PREVIOUS MESSAGE` 标题 —— 那个是 ADV 界面的一部分。
-            // 所以显示它，但只裁剪出标题那一块（矩形由像素量出来，见 adv_text）。
-            // TODO(lead): 这是"从像素反推"的临时办法。正确做法是在 IDA 里确认
-            // 原版是否有独立的 PREVIOUS MESSAGE 对象。见 docs/22-UI分层细化.md §2。
-            if layout.set_visible("BS_WIN", true) {
-                layout.set_clip("BS_WIN", Some(adv_text::BS_WIN_TITLE_RECT));
-            }
-            println!(
-                "  常驻窗口: {}（+ BS_WIN 的 PREVIOUS MESSAGE 标题条）",
-                mode.ambient_windows().join(" / ")
-            );
+            // 注：`BS_WIN`（`pabwin.t32`）是 backlog 大窗，右上角的
+            // `PREVIOUS MESSAGE` 是**这个窗的标题装饰**，不是常驻 HUD。
+            // 曾经误把它当场景名框放出来 —— 那是错的，恢复为随窗隐藏。
+            // 真正的场景名框是 `PLACE_WIN`（`papwin.t32`），已在
+            // `GameMode::ambient_windows` 里按模式列出。
+            println!("  常驻窗口: {}", mode.ambient_windows().join(" / "));
             let mut sprites = layout.sprites();
 
             // 文字层：画在所有窗口最上层

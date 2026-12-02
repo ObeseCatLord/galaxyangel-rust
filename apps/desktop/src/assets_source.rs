@@ -3,7 +3,8 @@
 //! # 为什么需要这一层
 //!
 //! `asset-source` 定义了 [`AssetSource`] trait，`fmt-hub` 的 [`HubArchive`] 实现了它。
-//! 但 `desktop` 里的代码曾经**直接调 `HubArchive::open`**，绕过 trait —— 共 8 处。
+//! 但 `desktop` 里的代码曾经**直接调 `HubArchive::open`**，绕过 trait —— 共 6 处
+//! （`assets.rs:81`、`assets.rs:95`、`ui_layout.rs:261`、`:318`、`:383`、`:465`）。
 //! 那样做有两个后果：
 //!
 //! 1. **将来做 mod 时装不进覆盖层**。mod 的核心需求是「先查 mod 目录，没有再查原版」，
@@ -44,6 +45,7 @@ pub struct Assets {
     /// 资源来源，按优先级从高到低。
     sources: Vec<Box<dyn AssetSource>>,
     /// 数据目录（用于诊断信息）。
+    #[allow(dead_code, reason = "诊断接口，供未来的报错信息与 mod 路径解析使用")]
     dir: PathBuf,
 }
 
@@ -79,11 +81,13 @@ impl Assets {
     }
 
     /// 数据目录。
+    #[allow(dead_code, reason = "诊断接口，供未来的报错信息与 mod 路径解析使用")]
     pub fn dir(&self) -> &Path {
         &self.dir
     }
 
     /// 已加载的容器层数。
+    #[allow(dead_code, reason = "诊断接口；测试里已用")]
     pub fn layer_count(&self) -> usize {
         self.sources.len()
     }
@@ -91,6 +95,10 @@ impl Assets {
     /// 按路径读一个资源的全部字节（脚本、配置等中小文件）。
     ///
     /// 会依次问每一层 source，第一个能打开就返回。
+    #[allow(
+        dead_code,
+        reason = "统一入口的另一半；脚本目前按 hash 读，贴图迁移后启用"
+    )]
     pub fn read_path(&self, path: &str) -> Result<Vec<u8>, String> {
         let key = AssetKey::Path(path.to_string());
         self.read_key(&key)
@@ -122,11 +130,13 @@ impl Assets {
     }
 
     /// 资源是否存在（任一层有就算有）。
+    #[allow(dead_code, reason = "mod 覆盖层判定要用")]
     pub fn contains(&self, key: &AssetKey) -> bool {
         self.sources.iter().any(|s| s.contains(key))
     }
 
     /// 资源解压后大小（任一层能回答就行）。
+    #[allow(dead_code, reason = "流式读取要在打开前分配缓冲，届时要用")]
     pub fn size(&self, key: &AssetKey) -> Option<u64> {
         self.sources.iter().find_map(|s| s.size(key).ok())
     }

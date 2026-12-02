@@ -6,18 +6,12 @@ members = [
     "crates/fmt-hub",
     "crates/fmt-tbl",
     "crates/fmt-image",
-    "crates/fmt-tbl",
     "crates/scn-parser",
     "crates/fmt-font",
     "crates/rt-vm",
     "crates/rt-gfx",
     "apps/desktop",
 ]
-# 注意：crates/rt-gfx 在 vendor 依赖之前**不加入 members**。
-# 它依赖 wgpu/winit，而当前环境无法拉 crates.io，一旦加入会让
-# 整个 workspace 的 `cargo test --offline` 全部失败（依赖在 workspace
-# 层面解析，一个成员缺依赖就全挂）。
-# vendor 完成后由 tools/vendor-deps.ps1 自动加入。
 [workspace.package]
 version = "0.1.0"
 edition = "2021"

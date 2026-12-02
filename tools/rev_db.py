@@ -114,7 +114,7 @@ def write_toml(conn: sqlite3.Connection) -> int:
     lines = [
         "# 逆向知识库 —— 单一事实源",
         "#",
-        "# ⚠ 本文件由 tools/rev_export.py 从 reverse/rev.db 生成。",
+        "# ⚠ 本文件由 tools/rev_sync.py --export 从 reverse/rev.db 生成。",
         "# 不要手改；改用工具写入：",
         "#   python tools/rev_add.py    --va 0x... --name ... --summary ...",
         "#   python tools/rev_update.py --va 0x... --field ... --value ...",

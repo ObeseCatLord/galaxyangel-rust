@@ -61,6 +61,11 @@ pub struct AdvState {
 
 impl AdvState {
     /// 当前是否有内容可显示（台词或选项）。
+    ///
+    /// 目前没有被调用点 —— 它是给"渲染前先判断要不要画文字层"用的，
+    /// 现在恒画文字层（空白时不画任何字，开销可忽略）。保留是因为
+    /// 模式切换时（战斗/过场无对话框）会用到。
+    #[allow(dead_code, reason = "为无对话框的模式预留的判断")]
     pub fn ready(&self) -> bool {
         !self.lines.is_empty() || !self.choices.is_empty()
     }

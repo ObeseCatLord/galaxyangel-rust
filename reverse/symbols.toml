@@ -1,6 +1,6 @@
 # 逆向知识库 —— 单一事实源
 #
-# ⚠ 本文件由 tools/rev_export.py 从 reverse/rev.db 生成。
+# ⚠ 本文件由 tools/rev_sync.py --export 从 reverse/rev.db 生成。
 # 不要手改；改用工具写入：
 #   python tools/rev_add.py    --va 0x... --name ... --summary ...
 #   python tools/rev_update.py --va 0x... --field ... --value ...
@@ -34,12 +34,29 @@ notes = '''
 实测（m3-ui）：TIME_WIN / SEMICOLON 只来自 map.tbl 的 ADV 段，
 其余 8 个来自 Adv.tbl。
 
+【每个窗口到底是什么 —— 用 desktop --dump-window KEY 逐张导看过资源】
+  TALK_WIN   pawwin.t32  对话框底板
+  FACE_WIN   pafwin.t32  立绘框
+  PLACE_WIN  papwin.t32  【场景名框】资源是一条空蓝框，场景名文字是
+                         游戏运行时画进去的（不是烤在图里）
+  TIME_WIN   Patwin.t32  日期/曜日控件，资源里烤着「天」+ 品红方块
+  SEMICOLON  Patsc.t32   3x11 小分隔符，夹在 TIME_WIN 旁
+  BS_WIN     pabwin.t32  backlog（历史记录）大窗。右上角烧着
+                         PREVIOUS MESSAGE 标题，那是这个窗的装饰，
+                         不是常驻 HUD
+  TELOP_WIN  patel.t32   纯底板型弹出窗
+  ITEM_WIN / SEL_WIN1 / SEL_WIN2  各类弹出窗
+
 【重要】窗口显示条件按游戏模式划分（负责人 2026-12-03 说明）：
 游戏有四个模式：剧情 / 舰内游走(自由行动) / 战斗 / 过场动画。
-  story    : TALK_WIN, FACE_WIN
-  shipwalk : 上面 + PLACE_WIN, TIME_WIN, SEMICOLON（左上角那组 HUD）
+  story    : TALK_WIN, FACE_WIN, PLACE_WIN（场景名框在剧情也显示）
+  shipwalk : 上面 + TIME_WIN, SEMICOLON（负责人：那个「天」的图层
+             正常情况下不显示，只有舰内游走模式才显示）
   battle / cutscene : 未逆向
 负责人原话：那个图层正常情况下不显示，只有舰内游走模式才显示。
+
+【踩过的坑】我曾误把 BS_WIN 的 PREVIOUS MESSAGE 当成「场景名」放出来，
+被负责人纠正。场景名框是左上角的 PLACE_WIN，不是右上角 backlog 标题。
 
 T32 头 priority 实测值（不能直接用于绘制排序）：
   ITEM_WIN/FACE_WIN 4352 | TALK_WIN/PLACE_WIN/SEL_WIN1/2 4368
