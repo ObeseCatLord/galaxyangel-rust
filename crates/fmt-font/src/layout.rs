@@ -421,8 +421,8 @@ pub fn wrap_detailed(text: &str, max_bytes: usize) -> Vec<Line> {
 pub fn text_to_gbk_bytes(text: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(text.len());
     for ch in text.chars() {
-        if let Some(&pair) = gbk_reverse().get(&ch).as_ref() {
-            out.extend_from_slice(&pair);
+        if let Some(pair) = gbk_reverse().get(&ch) {
+            out.extend_from_slice(pair);
         } else if ch.is_ascii() {
             out.push(ch as u8);
         } else {
@@ -720,7 +720,7 @@ mod tests {
 
     #[test]
     fn real_gbk_sentence_wraps_within_46() {
-        // 「……不过，虽说天使队受人瞩目是理所当然的，」
+        // 同一句真 GBK；第 13 字是 U+5631「嘱」（见 gbk 模块的说明）
         let gbk: &[u8] = &[
             0xA1, 0xAD, 0xA1, 0xAD, 0xB2, 0xBB, 0xB9, 0xFD, 0xA3, 0xAC, 0xCB, 0xE4, 0xCB, 0xB5,
             0xCC, 0xEC, 0xCA, 0xB9, 0xB6, 0xD3, 0xCA, 0xDC, 0xC8, 0xCB, 0xD6, 0xF6, 0xC4, 0xBF,
@@ -728,7 +728,7 @@ mod tests {
         ];
         let lines = wrap_bytes(gbk, LINE_BYTES);
         let joined: String = lines.iter().map(|l| l.text()).collect();
-        assert_eq!(joined, "……不过，虽说天使队受人瞩目是理所当然的，");
+        assert_eq!(joined, "……不过，虽说天使队受人嘱目是理所当然的，");
         for l in &lines {
             assert!(l.used_bytes <= LINE_BYTES);
         }

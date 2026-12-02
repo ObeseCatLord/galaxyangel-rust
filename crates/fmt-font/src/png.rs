@@ -185,8 +185,13 @@ mod tests {
 
     #[test]
     fn writes_readable_png_header() {
-        let dir = std::env::temp_dir().join("fmt_font_png_test");
-        let path = dir.join("gray.png");
+        // 沙箱下系统临时目录不一定可写，测试文件落到 workspace 的 target/ 下
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("font_debug");
+        let path = dir.join("png_selftest_gray.png");
         let data = vec![128u8; 4 * 3];
         write_gray(&path, &data, 4, 3).expect("写 PNG 失败");
         let bytes = std::fs::read(&path).expect("读回失败");

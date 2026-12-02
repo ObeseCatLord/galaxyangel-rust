@@ -66,6 +66,13 @@ __pycache__/
 .cargohome-*/
 node_modules/
 
+# ── 逆向知识库运行期文件 ──
+# reverse/symbols.toml 是事实源（入库）；
+# rev.db 是本地生成的查询索引，可随时 rev_sync.py 重建。
+reverse/rev.db
+reverse/rev.db-wal
+reverse/rev.db-shm
+
 # ── vendor 依赖（体积大，由人执行 tools/vendor-deps.ps1 重建）──
 vendor/
 

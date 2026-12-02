@@ -150,8 +150,11 @@ pub fn is_ascii(bytes: &[u8]) -> bool {
 mod tests {
     use super::*;
 
-    /// `scn-parser` 测试里用过的那句真 GBK：
-    /// 「……不过，虽说天使队受人瞩目是理所当然的，」
+    /// `scn-parser` 测试里用过的那句真 GBK（42 字节）。
+    ///
+    /// ⚠ 注意第 13 个字：`D6 F6` 按 GBK 是 **U+5631「嘱」**，不是「瞩」。
+    /// Python 的 `bytes(...).decode('gbk')` 给出同样的结果，
+    /// 所以 `scn-parser::text` 里那句注释的「瞩」是笔误，**不是本表错了**。
     const REAL_GBK: &[u8] = &[
         0xA1, 0xAD, 0xA1, 0xAD, 0xB2, 0xBB, 0xB9, 0xFD, 0xA3, 0xAC, 0xCB, 0xE4, 0xCB, 0xB5, 0xCC,
         0xEC, 0xCA, 0xB9, 0xB6, 0xD3, 0xCA, 0xDC, 0xC8, 0xCB, 0xD6, 0xF6, 0xC4, 0xBF, 0xCA, 0xC7,
@@ -161,7 +164,17 @@ mod tests {
     #[test]
     fn decodes_real_gbk_sentence() {
         let got = decode(REAL_GBK);
-        assert_eq!(got, "……不过，虽说天使队受人瞩目是理所当然的，");
+        assert_eq!(got, "……不过，虽说天使队受人嘱目是理所当然的，");
+        // 与逐码位表的对照（防止整串碰巧相等）
+        let cps: Vec<u32> = got.chars().map(u32::from).collect();
+        assert_eq!(
+            cps,
+            vec![
+                0x2026, 0x2026, 0x4E0D, 0x8FC7, 0xFF0C, 0x867D, 0x8BF4, 0x5929, 0x4F7F, 0x961F,
+                0x53D7, 0x4EBA, 0x5631, 0x76EE, 0x662F, 0x7406, 0x6240, 0x5F53, 0x7136, 0x7684,
+                0xFF0C,
+            ]
+        );
     }
 
     #[test]
@@ -200,8 +213,26 @@ mod tests {
     fn truncated_lead_byte_is_invalid_not_panic() {
         assert_eq!(next(&[0xD6]), Decoded::Invalid { len: 1 });
         assert_eq!(decode(&[0xD6]), "\u{FFFD}");
-        // 孤立前导字节后面还有别的字节时，仍只吞 1 个，保持对齐
-        assert_eq!(decode(&[0xD6, b'A']), "\u{FFFD}A");
+        // 注意：GBK 的尾字节范围 0x40..=0xFE **包含** ASCII 的 'A'(0x41)，
+        // 所以 `D6 41` 是合法的 GBK 对（U+8AE5），不是「孤立前导字节 + A」。
+        // 孤立前导字节只会出现在串尾，或后随非法尾字节时。
+        assert_eq!(
+            next(&[0xD6, b'A']),
+            Decoded::Char {
+                ch: '\u{8AE5}',
+                len: 2
+            }
+        );
+    }
+
+    #[test]
+    fn lead_byte_followed_by_invalid_trail_consumes_one() {
+        // 0xFF 不是合法尾字节 → 只吞前导字节，后面的重新对齐
+        assert_eq!(next(&[0xD6, 0xFF]), Decoded::Invalid { len: 1 });
+        // 0xFF 本身也不是前导字节，所以它自己也产出 1 个占位符
+        assert_eq!(decode(&[0xD6, 0xFF, b'A']), "\u{FFFD}\u{FFFD}A");
+        // 换成合法尾字节则能正常解出，后面的 A 才是 ASCII
+        assert_eq!(decode(&[0xD6, 0xD0, b'A']), "中A");
     }
 
     #[test]

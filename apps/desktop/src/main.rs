@@ -42,13 +42,20 @@ fn main() -> ExitCode {
     // `--ui` 只改变「画什么」，不改变「开不开窗」：
     // `--headless --ui` 打印 10 个窗口的矩形，`--ui` 单独用则开窗画全部窗口。
     let ui = args.iter().any(|a| a == "--ui");
+    // `--hide KEY` 可重复：默认全显示（便于验证布局），临时藏几个窗便于对照截图。
+    let hide: Vec<String> = args
+        .iter()
+        .zip(args.iter().skip(1))
+        .filter(|(a, _)| a.as_str() == "--hide")
+        .map(|(_, key)| key.clone())
+        .collect();
 
     if args.iter().any(|a| a == "--headless") {
         return headless(ui);
     }
 
     if ui {
-        windowed_ui()
+        windowed_ui(&hide)
     } else {
         windowed()
     }
@@ -201,13 +208,14 @@ fn headless_ui() -> ExitCode {
 
     println!("--- 10 个 ADV 窗口（第 3 层：T32 头里的矩形）---");
     println!(
-        "{:<10} {:<12} {:>5} {:>5} {:>5} {:>5}  {:<18} {}",
-        "键", "资源", "posX", "posY", "W", "H", "屏幕占用", "核对"
+        "{:<10} {:<9} {:<12} {:>5} {:>5} {:>5} {:>5}  {:<18} {}",
+        "键", "出处", "资源", "posX", "posY", "W", "H", "屏幕占用", "核对"
     );
 
     let mut matched = 0usize;
-    let mut overflows = 0usize;
     let mut mismatched: Vec<String> = Vec::new();
+    let mut overflows: Vec<String> = Vec::new();
+
     for w in &report.windows {
         let h = w.texture.header;
         let (x0, y0, x1, y1) = (
@@ -221,33 +229,30 @@ fn headless_ui() -> ExitCode {
         let verdict = match ui_layout::expected_rect(&w.key) {
             Some(want) if want == (h.pos_x, h.pos_y, h.width, h.height) => {
                 matched += 1;
-                "✅ 与实测一致"
+                "  ✅ 与实测一致"
             }
             Some(want) => {
                 // 不符就是链路出问题了（键指到了别的资源，或头读错了偏移），
-                // 直接报错退出，别让后面「看起来能跑」掩盖它
+                // 直接记下来，别让后面「看起来能跑」掩盖它
                 eprintln!(
                     "❌ {} 矩形不符：实际 ({},{},{},{}), 期望 ({},{},{},{})",
                     w.key, h.pos_x, h.pos_y, h.width, h.height, want.0, want.1, want.2, want.3
                 );
                 mismatched.push(w.key.clone());
-                "❌ 与实测不符"
+                "  ❌ 与实测不符"
             }
-            None => "（无期望值）",
+            None => "  ← 无期望值",
         };
 
-        // 出屏不会 panic，只是画不出来，所以单独计数
-        let fits = x0 >= 0
-            && y0 >= 0
-            && x1 <= SCREEN_WIDTH as i32
-            && y1 <= SCREEN_HEIGHT as i32;
-        if !fits {
-            overflows += 1;
+        // 出屏不会 panic，只是画不出来，所以单独记下来
+        if !(x0 >= 0 && y0 >= 0 && x1 <= SCREEN_WIDTH as i32 && y1 <= SCREEN_HEIGHT as i32) {
+            overflows.push(w.key.clone());
         }
 
         println!(
-            "{:<10} {:<12} {:>5} {:>5} {:>5} {:>5}  x {}-{}, y {}-{}  {}",
-            w.key, w.texture.name, h.pos_x, h.pos_y, h.width, h.height, x0, x1, y0, y1, verdict
+            "{:<10} {:<9} {:<12} {:>5} {:>5} {:>5} {:>5}  x {}-{}, y {}-{}{}",
+            w.key, w.table, w.texture.name, h.pos_x, h.pos_y, h.width, h.height, x0, x1, y0, y1,
+            verdict
         );
         println!(
             "           priority={}, parts={}, 容器 gadat{:03}.pak",
@@ -267,7 +272,7 @@ fn headless_ui() -> ExitCode {
 
     println!();
     println!(
-        "绘序（后 → 前）：{}",
+        "绘序（后 → 前，实际采用）：{}",
         report
             .windows
             .iter()
@@ -275,11 +280,26 @@ fn headless_ui() -> ExitCode {
             .collect::<Vec<_>>()
             .join(" → ")
     );
+    // 附上「如果直接用 Header.priority」会得到什么，方便核实为什么不采用
+    println!(
+        "绘序（后 → 前，仅按 priority）：{}",
+        ui_layout::priority_order(
+            report
+                .windows
+                .iter()
+                .map(|w| (w.key.as_str(), w.texture.header.priority))
+        )
+        .join(" → ")
+    );
+    println!(
+        "  ↑ priority 最大的两个（BS_WIN / TELOP_WIN，6400）是 523×454 与 519×329 的模态大窗，"
+    );
+    println!("    直接按它排会把其余 8 个窗口完全盖住，所以改用 docs/16 §2 的顺序。");
     println!(
         "合计：加载 {} / 10，矩形吻合 {}，其中超出 640×480 的 {} 个",
         report.windows.len(),
         matched,
-        overflows
+        overflows.len()
     );
     println!();
 
@@ -296,8 +316,8 @@ fn headless_ui() -> ExitCode {
         eprintln!("❌ 矩形吻合的窗口只有 {matched}/10，要求至少 8 个");
         return ExitCode::FAILURE;
     }
-    if overflows > 0 {
-        eprintln!("⚠ 有 {overflows} 个窗口超出 640×480 画面");
+    if !overflows.is_empty() {
+        eprintln!("⚠ 超出 640×480 画面的窗口：{}", overflows.join(", "));
     }
 
     println!("✅ headless UI 验收通过：{matched}/10 个窗口矩形与 docs/11 §6.2 一致");
@@ -370,7 +390,8 @@ fn windowed() -> ExitCode {
 /// 窗口模式：开 640×480 的窗，按 `docs/11` §6.2 把 10 个 ADV 窗口全画出来。
 ///
 /// 全部可见（便于验证布局），按 `Header.priority` 排序绘制。
-fn windowed_ui() -> ExitCode {
+/// `hide` 里的键会被临时藏起来，便于单独看某个窗。
+fn windowed_ui(hide: &[String]) -> ExitCode {
     println!("=== GA 桌面壳 · ADV 界面（10 窗口）===");
     println!("资源目录: {}", fmt_hub::data_dir().display());
 
@@ -421,6 +442,7 @@ fn windowed_ui() -> ExitCode {
     // 贴图必须在 on_ready 里上传（此刻才有 GPU），所以把已解码的资源移进闭包。
     // `SetupFn` 是 `FnMut`（resumed 可能多次调用），不能按值移出捕获变量，
     // 因此用 `Option::take` 在第一次就绪时取走。
+    let hide = hide.to_vec();
     let mut pending = Some(report);
     let app = App::new(
         format!("GA — ADV 界面（{loaded} 窗口）"),
@@ -431,13 +453,34 @@ fn windowed_ui() -> ExitCode {
         let Some(report) = pending.take() else {
             return Vec::new();
         };
-        let layout = ui_layout::UiLayout::from_report(report, renderer);
+        let mut layout = ui_layout::UiLayout::from_report(report, renderer);
+
+        for key in &hide {
+            if !layout.set_visible(key, false) {
+                eprintln!("  警告：--hide {key} 对应的窗口没加载，忽略");
+            }
+        }
+        for m in &layout.missing {
+            eprintln!("  跳过 {}: {}", m.key, m.reason);
+        }
+        for w in &layout.windows {
+            if !w.fits_screen(SCREEN_WIDTH, SCREEN_HEIGHT) {
+                let (x0, y0, x1, y1) = w.bounds();
+                eprintln!(
+                    "  ⚠ {} 超出画面：x {x0}-{x1}, y {y0}-{y1}（部分内容看不到）",
+                    w.key
+                );
+            }
+        }
+
         println!(
-            "已上传 {} 张窗口贴图到 GPU，绘序（后 → 前）：{}",
+            "已上传 {} 张窗口贴图到 GPU，当前可见 {} 个，绘序（后 → 前）：{}",
             layout.windows.len(),
+            layout.visible_count(),
             layout
                 .windows
                 .iter()
+                .filter(|w| w.visible)
                 .map(|w| w.key.as_str())
                 .collect::<Vec<_>>()
                 .join(" → ")

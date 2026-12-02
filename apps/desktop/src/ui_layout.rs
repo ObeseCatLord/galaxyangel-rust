@@ -83,8 +83,27 @@ pub const EXPECTED_RECTS: [(&str, i32, i32, u32, u32); 10] = [
 
 /// 从后往前的绘制层次（`docs/16` §2 给定的兜底顺序）。
 ///
-/// 只在这些窗口 `priority` 相同（或都是 0，等于没给）时用它定序。
-/// `BS_WIN` 是 523×454 的回想大窗，垫在最后；`SEMICOLON` 是 3×11 的冒号，压在最上。
+/// # 为什么最终用它、而不是 `Header.priority`
+///
+/// 实测的 `priority` 只有 5 档，且**把它们叠在一起时会互相完全遮挡**：
+///
+/// | priority | 窗口 | 尺寸 |
+/// |---|---|---|
+/// | 4352 | `ITEM_WIN` / `FACE_WIN` | 217×216 / 108×124 |
+/// | 4368 | `TALK_WIN` / `PLACE_WIN` / `SEL_WIN1` / `SEL_WIN2` | 最大 504×134 |
+/// | 4384 | `TIME_WIN` | 134×52 |
+/// | 4385 | `SEMICOLON` | 3×11 |
+/// | **6400** | **`BS_WIN` / `TELOP_WIN`** | **523×454 / 519×329** |
+///
+/// 按 priority 升序画（数值大 = 后画 = 在上），6400 的两个**模态大窗**会压在最前面，
+/// 把另外 8 个窗口全盖住 —— 那正是任务书说的「遮挡严重」。
+/// 而且从语义上讲 `BS_WIN`（回想）/ `TELOP_WIN`（字幕）在原作里是**独占的模态层**，
+/// 本来就不会和 `TALK_WIN` 同屏，priority 高是为了盖住**别的**模态，不是为了盖住正文框。
+///
+/// 所以这里采用任务书给的兜底顺序：`BS_WIN` 垫底、`SEMICOLON` 压顶，
+/// 目的是「10 个窗口一屏之内都能看到」这个**验证**需求。
+/// 真实的模态切换留给后续状态机（那时一次只显示 1 组窗口，顺序问题自然消失）。
+/// [`priority_order`] 保留了按 priority 算出来的顺序，供对照。
 pub const DRAW_ORDER: [&str; 10] = [
     "BS_WIN",
     "TELOP_WIN",
@@ -112,6 +131,23 @@ fn layer_rank(key: &str) -> usize {
         .iter()
         .position(|k| *k == key)
         .unwrap_or(usize::MAX)
+}
+
+/// 按 `Header.priority` 升序算出的绘制顺序（后 → 前），**仅供参考**。
+///
+/// 实测结果是 `BS_WIN` / `TELOP_WIN`（priority 6400）压在最后，
+/// 会盖住其余 8 个窗口，见 [`DRAW_ORDER`] 的说明。
+pub fn priority_order<'a, I>(keys: I) -> Vec<&'a str>
+where
+    I: IntoIterator<Item = (&'a str, u32)> + Clone,
+{
+    let mut v: Vec<(&str, u32, usize)> = keys
+        .into_iter()
+        .map(|(k, p)| (k, p, layer_rank(k)))
+        .collect();
+    // 同 priority 时用 DRAW_ORDER 兜底，保证结果稳定可复现
+    v.sort_by_key(|&(_, p, r)| (p, r));
+    v.into_iter().map(|(k, _, _)| k).collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -396,9 +432,10 @@ fn decode_resolved(dir: &Path, resolved: Vec<ResolvedWindow>) -> UiLoadReport {
         }
     }
 
-    // priority 是 T32 头里的绘制优先级；相同（或都为 0）时用 DRAW_ORDER 兜底。
-    // 排序放在这里而不是 draw 里：绘制是每帧的，排序只该做一次。
-    windows.sort_by_key(|w| (w.texture.header.priority, layer_rank(&w.key)));
+    // 绘制顺序：**用 DRAW_ORDER 而不是 priority**，理由见 [`DRAW_ORDER`] 的说明
+    // （实测 priority 6400 的 BS_WIN/TELOP_WIN 会把其余 8 个窗口完全盖住）。
+    // 排序只做一次；绘制是每帧的。
+    windows.sort_by_key(|w| layer_rank(&w.key));
 
     UiLoadReport { windows, missing }
 }
@@ -439,6 +476,12 @@ impl UiWindow {
             self.rect.pos_x + self.rect.width as i32,
             self.rect.pos_y + self.rect.height as i32,
         )
+    }
+
+    /// 矩形是否完整落在 `width × height` 的画面内。
+    pub fn fits_screen(&self, width: u32, height: u32) -> bool {
+        let (x0, y0, x1, y1) = self.bounds();
+        x0 >= 0 && y0 >= 0 && x1 <= width as i32 && y1 <= height as i32
     }
 }
 
@@ -649,56 +692,153 @@ mod tests {
         }
     }
 
-    /// 绘制顺序：`BS_WIN` 垫底、`SEMICOLON` 压顶（priority 相同时的兜底）。
+    /// 绘制顺序：`BS_WIN` 垫底、`SEMICOLON` 压顶（任务书给的兜底顺序）。
     #[test]
     fn draw_order_puts_bs_win_at_back() {
         let Some(r) = report() else { return };
         let keys: Vec<&str> = r.windows.iter().map(|w| w.key.as_str()).collect();
+        assert_eq!(keys, DRAW_ORDER, "绘制顺序应当与 DRAW_ORDER 完全一致");
 
-        let bs = keys.iter().position(|k| *k == "BS_WIN").expect("BS_WIN");
-        let semi = keys
-            .iter()
-            .position(|k| *k == "SEMICOLON")
-            .expect("SEMICOLON");
-        assert!(bs <= 1, "BS_WIN 应当几乎垫底，实际第 {bs} 个：{keys:?}");
+        let bs = keys.iter().position(|k| *k == "BS_WIN").unwrap();
+        let semi = keys.iter().position(|k| *k == "SEMICOLON").unwrap();
+        assert_eq!(bs, 0, "BS_WIN 必须垫底：{keys:?}");
+        assert_eq!(semi, keys.len() - 1, "SEMICOLON 必须压顶：{keys:?}");
+    }
+
+    /// 记录一个实测发现：**直接按 `Header.priority` 排序会把画面盖死**。
+    ///
+    /// `BS_WIN`(523×454) 与 `TELOP_WIN`(519×329) 的 priority 是 6400，
+    /// 比其他窗口的 4352–4385 都大；升序绘制时它们最后画 → 压在最前面，
+    /// 两者合起来几乎覆盖整个 640×480，其余 8 个窗口全被盖住。
+    /// 这就是不直接用 priority 的原因（见 [`DRAW_ORDER`]）。
+    ///
+    /// 如果哪天这个断言失败了，说明资源换了版本，应当重新评估绘制策略。
+    #[test]
+    fn raw_priority_order_would_bury_the_ui() {
+        let Some(r) = report() else { return };
+        let by_priority = priority_order(
+            r.windows
+                .iter()
+                .map(|w| (w.key.as_str(), w.texture.header.priority)),
+        );
+        let n = by_priority.len();
+
+        // 最高优先级的两个是那两块大窗
+        let top2: Vec<&str> = by_priority[n - 2..].to_vec();
         assert!(
-            semi >= keys.len() - 2,
-            "SEMICOLON 应当接近压顶，实际第 {semi} 个：{keys:?}"
+            top2.contains(&"BS_WIN") && top2.contains(&"TELOP_WIN"),
+            "按 priority 排序最后画的应当是 BS_WIN/TELOP_WIN，实际 {top2:?}"
         );
 
-        // 排序键单调不减
-        for pair in r.windows.windows(2) {
-            let a = (pair[0].texture.header.priority, layer_rank(&pair[0].key));
-            let b = (pair[1].texture.header.priority, layer_rank(&pair[1].key));
-            assert!(a <= b, "绘制顺序没有单调不减：{a:?} > {b:?}");
+        // 而它们确实面积巨大：两者合起来的包围盒几乎就是整屏
+        let bs = r.windows.iter().find(|w| w.key == "BS_WIN").unwrap();
+        let telop = r.windows.iter().find(|w| w.key == "TELOP_WIN").unwrap();
+        assert!(
+            bs.texture.header.width * bs.texture.header.height > 200_000,
+            "BS_WIN 应当是一块大窗"
+        );
+        assert!(
+            telop.texture.header.width * telop.texture.header.height > 150_000,
+            "TELOP_WIN 应当是一块大窗"
+        );
+
+        // 结论：priority 顺序必须与展示顺序不同，否则就等于只看得见这两块
+        assert_ne!(
+            by_priority,
+            r.windows.iter().map(|w| w.key.as_str()).collect::<Vec<_>>(),
+            "如果两者一致，说明 priority 可以直接用，DRAW_ORDER 的兜底就该删掉"
+        );
+    }
+
+    /// 全量量出「谁完全包住谁」，并把结果**钉死成表**。
+    ///
+    /// 实测（10 个窗口两两比对，共 10 对完全包含）分三类：
+    ///
+    /// | 覆盖者 | 被覆盖 | 面积比 | 性质 |
+    /// |---|---|---:|---|
+    /// | `TIME_WIN` | `SEMICOLON` | 0.005 | **设计如此**：冒号本来就画在时间窗上 |
+    /// | `SEL_WIN2` | `SEL_WIN1` | 0.70 | **互斥**：同一个选项框的两种样式（docs/11 §8.3） |
+    /// | `BS_WIN` | `ITEM_WIN` / `SEL_WIN1` / `SEL_WIN2` / `TELOP_WIN` / `SEMICOLON` | 0.20–0.72 | **模态盖死** |
+    /// | `TELOP_WIN` | `ITEM_WIN` / `SEL_WIN1` / `SEL_WIN2` | 0.27–0.39 | **模态盖死** |
+    ///
+    /// 这张表是「为什么不直接按 priority 画」的完整依据：
+    /// `BS_WIN` / `TELOP_WIN` 各自都能盖掉半屏以上的窗口，它们的 priority 又最大，
+    /// 升序绘制就会把 8 个窗口全埋掉。
+    ///
+    /// 注意 `BS_WIN` **没有**完全盖住 `TALK_WIN`：前者 x 到 584，后者 x 到 626，
+    /// 正文框右下角会露出来（y 到 475 vs 461 也是）。这也是实测结论。
+    #[test]
+    fn containment_table_is_pinned() {
+        let Some(r) = report() else { return };
+
+        let covers = |outer: &WindowAsset, inner: &WindowAsset| -> bool {
+            let (ox0, oy0) = (outer.texture.header.pos_x, outer.texture.header.pos_y);
+            let ox1 = ox0 + outer.texture.header.width as i32;
+            let oy1 = oy0 + outer.texture.header.height as i32;
+            let (ix0, iy0) = (inner.texture.header.pos_x, inner.texture.header.pos_y);
+            let ix1 = ix0 + inner.texture.header.width as i32;
+            let iy1 = iy0 + inner.texture.header.height as i32;
+            ox0 <= ix0 && oy0 <= iy0 && ox1 >= ix1 && oy1 >= iy1
+        };
+
+        let mut got: Vec<(&str, &str)> = Vec::new();
+        for outer in &r.windows {
+            for inner in &r.windows {
+                if outer.key != inner.key && covers(outer, inner) {
+                    got.push((outer.key.as_str(), inner.key.as_str()));
+                }
+            }
         }
+        got.sort_unstable();
+
+        let want: Vec<(&str, &str)> = vec![
+            // 设计如此：小部件落在容器里
+            ("TIME_WIN", "SEMICOLON"),
+            // 互斥：同一个选项框的样式 1 / 样式 2
+            ("SEL_WIN2", "SEL_WIN1"),
+            // 模态：三块大窗
+            ("BS_WIN", "ITEM_WIN"),
+            ("BS_WIN", "SEL_WIN1"),
+            ("BS_WIN", "SEL_WIN2"),
+            ("BS_WIN", "SEMICOLON"),
+            ("BS_WIN", "TELOP_WIN"),
+            ("TELOP_WIN", "ITEM_WIN"),
+            ("TELOP_WIN", "SEL_WIN1"),
+            ("TELOP_WIN", "SEL_WIN2"),
+        ];
+        let mut want = want;
+        want.sort_unstable();
+
+        assert_eq!(got, want, "完全包含关系与实测表不符");
+
+        // 关键反例：BS_WIN 盖不住 TALK_WIN（正文框右下角露在回想窗外）
+        assert!(
+            !got.contains(&("BS_WIN", "TALK_WIN")),
+            "BS_WIN 不该被算成完全盖住 TALK_WIN：前者 x→584/y→461，后者 x→626/y→475"
+        );
+        assert!(
+            !got.contains(&("TELOP_WIN", "TALK_WIN")),
+            "TELOP_WIN 不该完全盖住 TALK_WIN"
+        );
     }
 
     /// 每个矩形都得落在 640×480 里，否则是位置读错了。
     #[test]
     fn every_rect_fits_the_screen() {
         let Some(r) = report() else { return };
-        for w in &r.windows {
-            let h = w.texture.header;
+        let layout = layout_without_gpu(r);
+        for w in &layout.windows {
+            let (x0, y0, x1, y1) = w.bounds();
             assert!(
-                h.pos_x >= 0 && h.pos_y >= 0,
-                "{} 位置为负：({},{})",
-                w.key,
-                h.pos_x,
-                h.pos_y
+                x0 >= 0 && y0 >= 0,
+                "{} 位置为负：({x0},{y0})",
+                w.key
             );
             assert!(
-                h.pos_x as u32 + h.width <= rt_gfx::SCREEN_WIDTH,
-                "{} 右边界 {} 超出 {}",
+                w.fits_screen(rt_gfx::SCREEN_WIDTH, rt_gfx::SCREEN_HEIGHT),
+                "{} 屏幕占用 x {x0}-{x1}, y {y0}-{y1} 超出 {}×{}",
                 w.key,
-                h.pos_x as u32 + h.width,
-                rt_gfx::SCREEN_WIDTH
-            );
-            assert!(
-                h.pos_y as u32 + h.height <= rt_gfx::SCREEN_HEIGHT,
-                "{} 下边界 {} 超出 {}",
-                w.key,
-                h.pos_y as u32 + h.height,
+                rt_gfx::SCREEN_WIDTH,
                 rt_gfx::SCREEN_HEIGHT
             );
         }

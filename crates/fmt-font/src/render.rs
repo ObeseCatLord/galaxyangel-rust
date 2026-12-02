@@ -322,10 +322,11 @@ mod tests {
         let mut saw_green = false;
         for px in canvas.pixels.chunks_exact(4) {
             if px[3] > 60 {
-                if px[0] > px[1] + 40 && px[0] > px[2] + 40 {
+                let (r, g, b) = (i32::from(px[0]), i32::from(px[1]), i32::from(px[2]));
+                if r > g + 40 && r > b + 40 {
                     saw_red = true;
                 }
-                if px[1] > px[0] + 40 && px[1] > px[2] + 40 {
+                if g > r + 40 && g > b + 40 {
                     saw_green = true;
                 }
             }

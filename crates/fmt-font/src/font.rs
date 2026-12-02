@@ -94,7 +94,7 @@ impl std::error::Error for FontError {
 /// 坐标语义（与 `ab_glyph` 的 `px_bounds` 一致）：
 /// 把 [`GlyphBitmap::left`] / [`GlyphBitmap::top`] 加到绘制原点
 /// （= 该行的**左上角**，不是基线）上，就是这张位图的左上角。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct GlyphBitmap {
     /// 位图宽（像素）。
     pub width: u32,
@@ -267,61 +267,67 @@ impl SystemFont {
     }
 
     fn rasterize_at(&self, ch: char, supersample: u32) -> Option<GlyphBitmap> {
-        let scaled = self.font.as_scaled(self.scale);
+        // 几何（宽/高/left/top/advance）**永远**由 1 倍光栅化决定，
+        // 这样超采样不会让字形错位。高分只用来给出更准的覆盖率，
+        // 再重采样回 1 倍的格子。
+        //
+        // 为什么不能直接用「高分 px_bounds 除以倍数」：`ab_glyph` 的
+        // `px_bounds` 是按**整数像素网格**量化的（simhei 的 unitsPerEm 只有 256），
+        // 放大 2 倍时「永」的包围盒是 28×29 而不是 30×30，
+        // 除以倍数后与 1 倍的 15×15 对不上，字形会逐字漂移。
+        let base = self.rasterize_mask(ch, 1)?;
+        if supersample <= 1 {
+            return Some(base);
+        }
+
+        let hi = self.rasterize_mask(ch, supersample.clamp(2, 8))?;
+        let resampled = area_resample(&hi.data, hi.width, hi.height, base.width, base.height);
+        Some(GlyphBitmap {
+            data: resampled,
+            ..base
+        })
+    }
+
+    /// 在 `ss` 倍缩放下光栅化，返回该缩放下的位图与包围盒。
+    fn rasterize_mask(&self, ch: char, ss: u32) -> Option<GlyphBitmap> {
         let advance = self.advance(ch);
+        let scale = PxScale::from(self.scale.y * ss as f32);
+        let scaled = self.font.as_scaled(scale);
 
-        let hi_scale = PxScale::from(self.scale.y * supersample as f32);
         let font = &self.font;
-        let hi_scaled = font.as_scaled(hi_scale);
-
         let id = font.glyph_id(ch);
         let id = if id.0 == 0 {
             font.glyph_id('\u{FFFD}')
         } else {
             id
         };
-        // 定位在 (0, ascent)：这样 px_bounds 的 y 就是「相对行顶」的偏移，
+        // 定位在 (0, ascent)：px_bounds 的 y 就是「相对行顶」的偏移，
         // 与 GlyphBitmap::top 的语义一致，不用再换基线。
-        let glyph = id.with_scale_and_position(
-            hi_scale,
-            ab_glyph::point(0.0, hi_scaled.ascent()),
-        );
+        let glyph = id.with_scale_and_position(scale, ab_glyph::point(0.0, scaled.ascent()));
         let outlined = font.outline_glyph(glyph)?;
         let bounds = outlined.px_bounds();
 
-        let hi_w = bounds.width() as u32;
-        let hi_h = bounds.height() as u32;
-        if hi_w == 0 || hi_h == 0 {
+        let w = bounds.width().max(0.0) as u32;
+        let h = bounds.height().max(0.0) as u32;
+        if w == 0 || h == 0 {
             return None;
         }
 
-        // 高分蒙版（1 字节/像素）
-        let mut hi = vec![0u8; (hi_w * hi_h) as usize];
+        let mut data = vec![0u8; (w * h) as usize];
         outlined.draw(|x, y, coverage| {
             let (x, y) = (x as u32, y as u32);
-            if x < hi_w && y < hi_h {
+            if x < w && y < h {
                 // f32 0.0..=1.0 → u8，四舍五入
-                let v = (coverage.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                hi[y as usize * hi_w as usize + x as usize] = v;
+                data[y as usize * w as usize + x as usize] =
+                    (coverage.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
             }
         });
 
-        let ss = supersample as i32;
-        let out_w = (hi_w as i32 / ss).max(1) as u32;
-        let out_h = (hi_h as i32 / ss).max(1) as u32;
-
-        let data = if ss == 1 {
-            hi
-        } else {
-            downsample_box(&hi, hi_w, hi_h, out_w, out_h, ss as u32)
-        };
-
         Some(GlyphBitmap {
-            width: out_w,
-            height: out_h,
-            // 高分坐标缩回 1 倍
-            left: bounds.min.x.round() as i32 / ss,
-            top: bounds.min.y.round() as i32 / ss,
+            width: w,
+            height: h,
+            left: bounds.min.x.round() as i32,
+            top: bounds.min.y.round() as i32,
             advance,
             data,
         })
@@ -343,30 +349,75 @@ fn height_at(font: &FontVec, scale: PxScale) -> f32 {
     scaled.ascent() - scaled.descent()
 }
 
-/// 盒式降采样：`ss × ss` 平均成一个像素。
-fn downsample_box(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32, ss: u32) -> Vec<u8> {
+/// 面积重采样：把任意尺寸的 8 位蒙版缩放到目标尺寸。
+///
+/// 用于「高分覆盖率 → 1 倍格子」。按目标像素覆盖源像素的面积加权，
+/// 因此比最近邻平滑得多，且**不改变几何**（目标尺寸由调用方给定）。
+fn area_resample(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
     let mut out = vec![0u8; (dw * dh) as usize];
-    let area = (ss * ss) as u32;
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
+        return out;
+    }
+    if sw == dw && sh == dh {
+        return src.to_vec();
+    }
+    // 预先算好每个目标行/列覆盖的源区间与权重
+    let x_weights = axis_weights(sw, dw);
+    let y_weights = axis_weights(sh, dh);
+
+    // 先横向缩到 (dw, sh)，再纵向缩到 (dw, dh)，两趟分离实现
+    let mut mid = vec![0f32; (dw * sh) as usize];
+    for sy in 0..sh {
+        for (dx, spans) in x_weights.iter().enumerate() {
+            let mut sum = 0f32;
+            for &(sx, w) in spans {
+                sum += f32::from(src[(sy * sw + sx) as usize]) * w;
+            }
+            mid[(sy * dw + dx as u32) as usize] = sum;
+        }
+    }
     for dy in 0..dh {
         for dx in 0..dw {
-            let mut sum = 0u32;
-            for oy in 0..ss {
-                let sy = dy * ss + oy;
-                if sy >= sh {
-                    continue;
-                }
-                for ox in 0..ss {
-                    let sx = dx * ss + ox;
-                    if sx >= sw {
-                        continue;
-                    }
-                    sum += u32::from(src[(sy * sw + sx) as usize]);
-                }
+            let mut sum = 0f32;
+            for &(sy, w) in &y_weights[dy as usize] {
+                sum += mid[(sy * dw + dx) as usize] * w;
             }
-            out[(dy * dw + dx) as usize] = ((sum + area / 2) / area) as u8;
+            out[(dy * dw + dx) as usize] = (sum + 0.5).clamp(0.0, 255.0) as u8;
         }
     }
     out
+}
+
+/// 一维面积权重：目标第 `i` 个像素覆盖源 `[i*src/dst, (i+1)*src/dst)` 的哪些源像素、各占多少。
+fn axis_weights(src: u32, dst: u32) -> Vec<Vec<(u32, f32)>> {
+    let ratio = src as f32 / dst as f32;
+    (0..dst)
+        .map(|i| {
+            let start = i as f32 * ratio;
+            let end = ((i + 1) as f32 * ratio).min(src as f32);
+            let mut spans = Vec::new();
+            let first = start.floor() as u32;
+            let last = (end.ceil() as u32).min(src);
+            for s in first..last {
+                let lo = (s as f32).max(start);
+                let hi = ((s + 1) as f32).min(end);
+                if hi > lo {
+                    spans.push((s, hi - lo));
+                }
+            }
+            if spans.is_empty() {
+                spans.push((start.min(src as f32 - 1.0) as u32, 1.0));
+            } else {
+                let total: f32 = spans.iter().map(|(_, w)| *w).sum();
+                if total > 0.0 {
+                    for (_, w) in spans.iter_mut() {
+                        *w /= total;
+                    }
+                }
+            }
+            spans
+        })
+        .collect()
 }
 
 /// 找系统自带的黑体（`docs/10` 记录的 `"黑体"`）。
@@ -466,9 +517,10 @@ mod tests {
             .rasterize_supersampled('永', 4)
             .expect("「永」应能超采样光栅化");
 
-        // 尺寸应当一致（超采样只是改善了蒙版质量）
-        assert_eq!(plain.width, ss4.width, "超采样不应改变宽");
-        assert_eq!(plain.height, ss4.height, "超采样不应改变高");
+        // 几何必须**逐像素一致**：超采样只影响覆盖率，不影响位置与尺寸。
+        // （这是 rasterize_at 里「1 倍定几何、高分给覆盖率」的契约。）
+        assert_eq!((plain.width, plain.height), (ss4.width, ss4.height), "超采样改变了位图尺寸");
+        assert_eq!((plain.left, plain.top), (ss4.left, ss4.top), "超采样改变了字形位置");
         // 覆盖率分布应当更丰富（中间灰阶更多）
         let distinct = |b: &GlyphBitmap| {
             let mut seen = [false; 256];

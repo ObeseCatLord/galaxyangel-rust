@@ -1,142 +1,173 @@
 #!/usr/bin/env python3
-"""逆向知识库：按地址 / 名字 / 关键词查询已确认的逆向结论（只读）。
-
-用途：子代理动手逆向之前先查一次，避免重复劳动。
+"""查询逆向知识库（只读）。**逆向动手前必须先跑这个。**
 
 用法：
-    python tools/rev_query.py 0x41F390          # 按地址查
-    python tools/rev_query.py --name Scenario   # 按名字查（子串）
-    python tools/rev_query.py --grep 跳转        # 全文搜索
-    python tools/rev_query.py --list            # 列出全部
-    python tools/rev_query.py --module GA       # 按模块过滤
-    python tools/rev_query.py --confidence guess # 列出待确认的
+    python tools/rev_query.py 0x41F390           # 按地址
+    python tools/rev_query.py --name Scenario    # 按名字子串
+    python tools/rev_query.py --grep 跳转         # 全文搜索
+    python tools/rev_query.py --list             # 列出全部
+    python tools/rev_query.py --module GA        # 按模块
+    python tools/rev_query.py --confidence guess  # 待确认的
+    python tools/rev_query.py --stale            # 超过 30 天未复验
+    python tools/rev_query.py --callers 0x41F390 # 谁调用了它
+    python tools/rev_query.py --callees 0x41F390 # 它调用了谁
+    python tools/rev_query.py --why 0x41F390     # 完整历史
+    python tools/rev_query.py --json             # 输出 JSON
 
-数据源：reverse/symbols.toml
+数据源：reverse/rev.db（由 rev_sync.py 从 symbols.toml 建）
+若数据库不存在会自动从 TOML 同步。
 """
 from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
 import sys
-import tomllib
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-DB = ROOT / "reverse" / "symbols.toml"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import rev_db  # noqa: E402
 
 
-def load() -> dict:
-    if not DB.exists():
-        print(f"知识库不存在: {DB}", file=sys.stderr)
-        print("先运行 python tools/rev_extract.py 从文档抽取", file=sys.stderr)
-        sys.exit(1)
-    with DB.open("rb") as f:
-        return tomllib.load(f)
+def parse_int(s: str) -> int:
+    return int(s, 16) if s.lower().startswith("0x") else int(s, 16)
 
 
-def entries(db: dict) -> list[dict]:
-    out = []
-    for s in db.get("symbol", []):
-        s.setdefault("kind", "function")
-        out.append(s)
-    for d in db.get("data", []):
-        d.setdefault("kind", "data")
-        out.append(d)
-    return out
+def ensure_db() -> sqlite3.Connection:
+    conn = rev_db.connect()
+    n = conn.execute("SELECT COUNT(*) FROM symbol").fetchone()[0]
+    if n == 0:
+        rev_db.sync_toml_to_db(conn)
+    return conn
 
 
-def fmt_text(e: dict) -> str:
-    lines = []
-    va = e.get("va")
-    if isinstance(va, int):
-        va = f"0x{va:08X}"
-    lines.append(f"地址    : {va}")
-    lines.append(f"名称    : {e.get('name', '?')}")
-    lines.append(f"类型    : {e.get('kind', '?')}")
-    lines.append(f"模块    : {e.get('module', '?')}")
-    lines.append(f"可信度  : {e.get('confidence', '?')}")
-    lines.append(f"验证者  : {e.get('verified_by', '?')}  @ {e.get('verified_at', '?')}")
-    lines.append(f"摘要    : {e.get('summary', '')}")
-    if e.get("count"):
-        lines.append(f"元素数  : {e['count']} × {e.get('element', '?')}")
-    ev = e.get("evidence") or []
-    if ev:
-        lines.append("证据    :")
-        for x in ev:
-            lines.append(f"          - {x}")
-    rel = []
-    for k in ("calls", "called_by", "related"):
-        v = e.get(k) or []
-        if v:
-            rel.append(f"          {k}: " + ", ".join(
-                f"0x{x:08X}" if isinstance(x, int) else str(x) for x in v))
-    if rel:
-        lines.append("关联    :")
-        lines.extend(rel)
-    notes = (e.get("notes") or "").strip()
-    if notes:
-        lines.append("备注    :")
-        for ln in notes.splitlines():
-            lines.append(f"          {ln}")
-    return "\n".join(lines)
+def not_found(va: int | None = None) -> int:
+    if va is not None:
+        print(f"未找到 0x{va:08X} 的记录。")
+    else:
+        print("未找到匹配记录。")
+    print()
+    print("→ 说明还没逆向过，可以做。做完务必写回：")
+    print("  python tools/rev_add.py --va 0x... --module GA_chs_window.exe \\")
+    print("      --name <名字> --kind function --summary \"...\" \\")
+    print("      --confidence confirmed --by <你的名字> --evidence \"docs/xx §n\"")
+    return 1
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="查询逆向知识库")
-    ap.add_argument("va", nargs="?", help="地址，如 0x41F390")
-    ap.add_argument("--name", help="按名字子串查")
-    ap.add_argument("--grep", help="全文搜索（摘要/备注/名称）")
-    ap.add_argument("--module", help="按模块过滤")
-    ap.add_argument("--confidence", help="按可信度过滤 confirmed/probable/guess")
+    ap.add_argument("va", nargs="?", help="地址")
+    ap.add_argument("--name", help="名字子串")
+    ap.add_argument("--grep", help="全文搜索")
+    ap.add_argument("--module", help="模块过滤")
+    ap.add_argument("--confidence", help="可信度过滤")
     ap.add_argument("--list", action="store_true", help="列出全部")
-    ap.add_argument("--json", action="store_true", help="输出 JSON（便于程序消费）")
+    ap.add_argument("--stale", action="store_true", help="30 天内未复验的")
+    ap.add_argument("--callers", help="谁调用了这个地址")
+    ap.add_argument("--callees", help="这个地址调用了谁")
+    ap.add_argument("--why", help="看某地址的完整变更历史")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--all-status", action="store_true", help="含 retired/refuted")
     args = ap.parse_args()
 
-    db = load()
-    all_ = entries(db)
+    conn = ensure_db()
 
-    hits: list[dict] = []
-    if args.va:
-        try:
-            want = int(args.va, 16) if args.va.lower().startswith("0x") else int(args.va, 16)
-        except ValueError:
-            print(f"无效地址: {args.va}", file=sys.stderr)
-            return 2
-        hits = [e for e in all_ if e.get("va") == want]
-    else:
-        hits = all_
-        if args.name:
-            n = args.name.lower()
-            hits = [e for e in hits if n in str(e.get("name", "")).lower()]
-        if args.module:
-            m = args.module.lower()
-            hits = [e for e in hits if m in str(e.get("module", "")).lower()]
-        if args.confidence:
-            c = args.confidence.lower()
-            hits = [e for e in hits if str(e.get("confidence", "")).lower() == c]
-        if args.grep:
-            g = args.grep.lower()
-            def blob(e: dict) -> str:
-                parts = [str(e.get("name", "")), str(e.get("summary", "")),
-                         str(e.get("notes", "")), str(e.get("kind", ""))]
-                parts += [str(x) for x in (e.get("evidence") or [])]
-                return " ".join(parts).lower()
-            hits = [e for e in hits if g in blob(e)]
-
-    if args.json:
-        print(json.dumps(hits, ensure_ascii=False, indent=2, default=str))
+    # —— 历史 ——
+    if args.why:
+        va = parse_int(args.why)
+        rows = conn.execute(
+            """SELECT h.*, s.name, s.va FROM history h
+               JOIN symbol s ON s.id = h.symbol_id
+               WHERE s.va = ? ORDER BY h.id""", (va,)).fetchall()
+        if not rows:
+            conn.close()
+            return not_found(va)
+        print(f"0x{va:08X} 的变更历史（{len(rows)} 条）\n")
+        for r in rows:
+            print(f"[{r['changed_at']}] {r['action']}  by {r['changed_by']}")
+            if r["field"]:
+                print(f"    {r['field']}: {r['old_value']} → {r['new_value']}")
+            if r["reason"]:
+                print(f"    理由: {r['reason']}")
+        conn.close()
         return 0
 
-    if not hits:
-        print("未找到匹配记录。")
-        print("→ 说明还没逆向过，可以做。做完记得写回 reverse/symbols.toml")
-        return 1
+    # —— 调用图 ——
+    if args.callers or args.callees:
+        va = parse_int(args.callers or args.callees)
+        if args.callers:
+            rows = conn.execute(
+                "SELECT * FROM symbol WHERE status='active' AND calls LIKE ?",
+                (f"%{va}%",)).fetchall()
+            label = f"调用了 0x{va:08X} 的函数"
+        else:
+            rows = conn.execute(
+                "SELECT * FROM symbol WHERE va = ?", (va,)).fetchall()
+            label = f"0x{va:08X} 调用了"
+        if not rows:
+            conn.close()
+            return not_found(va)
+        if args.callees:
+            d = rev_db.row_to_dict(rows[0])
+            print(f"0x{va:08X} 调用了 {len(d['calls'])} 个已知符号：")
+            for c in d["calls"]:
+                r = conn.execute("SELECT name,summary FROM symbol WHERE va=?",
+                                 (c,)).fetchone()
+                nm = f"{r['name']} — {r['summary']}" if r else "（未收录）"
+                print(f"  0x{c:08X}  {nm}")
+        else:
+            print(f"{label}（{len(rows)} 个）：")
+            for r in rows:
+                d = rev_db.row_to_dict(r)
+                print(f"  0x{d['va']:08X}  {d['name']} — {d['summary']}")
+        conn.close()
+        return 0
 
-    print(f"找到 {len(hits)} 条记录\n")
-    for i, e in enumerate(hits):
+    # —— 常规查询 ——
+    sql = "SELECT * FROM symbol WHERE 1=1"
+    params: list = []
+    if not args.all_status:
+        sql += " AND status = 'active'"
+    if args.va:
+        sql += " AND va = ?"
+        params.append(parse_int(args.va))
+    if args.name:
+        sql += " AND name LIKE ?"
+        params.append(f"%{args.name}%")
+    if args.module:
+        sql += " AND module LIKE ?"
+        params.append(f"%{args.module}%")
+    if args.confidence:
+        sql += " AND confidence = ?"
+        params.append(args.confidence)
+    if args.stale:
+        sql += " AND verified_at < date('now', '-30 days')"
+    if args.grep:
+        sql += (" AND (name LIKE ? OR summary LIKE ? OR notes LIKE ?"
+                " OR evidence LIKE ?)")
+        params += [f"%{args.grep}%"] * 4
+    sql += " ORDER BY va"
+
+    rows = conn.execute(sql, params).fetchall()
+    conn.close()
+
+    if not rows:
+        return not_found(parse_int(args.va) if args.va else None)
+
+    out = [rev_db.row_to_dict(r) for r in rows]
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False, indent=2, default=str))
+        return 0
+
+    if len(out) == 1:
+        print(rev_db.fmt_text(out[0]))
+        return 0
+
+    print(f"找到 {len(out)} 条记录\n")
+    for i, d in enumerate(out):
         if i:
-            print("-" * 60)
-        print(fmt_text(e))
+            print("-" * 62)
+        print(rev_db.fmt_text(d))
     return 0
 
 
