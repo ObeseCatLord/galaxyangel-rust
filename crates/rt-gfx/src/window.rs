@@ -91,8 +91,8 @@ impl App {
     ///
     /// 返回 `Err` 表示窗口/渲染器建不起来（无 GPU、无桌面会话等）。
     pub fn run(mut self) -> Result<(), RenderError> {
-        let event_loop = EventLoop::new()
-            .map_err(|e| RenderError::Surface(format!("事件循环创建失败: {e}")))?;
+        let event_loop =
+            EventLoop::new().map_err(|e| RenderError::Surface(format!("事件循环创建失败: {e}")))?;
         // 画面是静态的，但保持 Poll：窗口被遮挡恢复后能立刻重绘
         event_loop.set_control_flow(ControlFlow::Poll);
 

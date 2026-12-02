@@ -366,7 +366,9 @@ impl Renderer {
 
     /// 该贴图的像素尺寸；句柄无效返回 `None`。
     pub fn texture_size(&self, id: TextureId) -> Option<(u32, u32)> {
-        self.textures.get(id.0 as usize).map(|t| (t.width, t.height))
+        self.textures
+            .get(id.0 as usize)
+            .map(|t| (t.width, t.height))
     }
 
     /// 已上传的贴图数量。
@@ -478,11 +480,8 @@ impl Renderer {
 
         if !self.vertices.is_empty() {
             self.ensure_vertex_capacity(self.vertices.len());
-            self.queue.write_buffer(
-                &self.vertex_buffer,
-                0,
-                bytemuck::cast_slice(&self.vertices),
-            );
+            self.queue
+                .write_buffer(&self.vertex_buffer, 0, bytemuck::cast_slice(&self.vertices));
         }
 
         {
