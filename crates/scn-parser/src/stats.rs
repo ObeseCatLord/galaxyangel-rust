@@ -250,7 +250,12 @@ pub fn expr_shape(e: &Expr) -> String {
         Expr::Float(_) => "Float".into(),
         Expr::Var(_) => "Var".into(),
         Expr::Binary { op, lhs, rhs } => {
-            format!("Binary({}, {}, {})", op.as_str(), expr_shape(lhs), expr_shape(rhs))
+            format!(
+                "Binary({}, {}, {})",
+                op.as_str(),
+                expr_shape(lhs),
+                expr_shape(rhs)
+            )
         }
         Expr::Compound { op, rhs } => format!("Compound({}, {})", op.as_str(), expr_shape(rhs)),
         Expr::Compare { op, lhs, rhs } => format!(

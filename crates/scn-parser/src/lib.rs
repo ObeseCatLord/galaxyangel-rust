@@ -78,7 +78,7 @@ pub use ast::{
     DialogueBlock, Expr, Scene, Script, Stmt,
 };
 pub use parser::{parse, parse_bytes, ParseError, ParseErrorKind};
-pub use stats::{Stats, raw_shape};
+pub use stats::{raw_shape, Stats};
 pub use text::{bytes_to_text, escape_for_log, has_non_ascii, text_to_bytes};
 
 /// 一次解析 + 统计的便捷结果。

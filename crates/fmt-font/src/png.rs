@@ -103,7 +103,13 @@ fn filtered_rows(data: &[u8], width: usize, height: usize, channels: usize) -> V
     raw
 }
 
-fn write_png(path: &std::path::Path, data: &[u8], width: u32, height: u32, channels: usize) -> std::io::Result<()> {
+fn write_png(
+    path: &std::path::Path,
+    data: &[u8],
+    width: u32,
+    height: u32,
+    channels: usize,
+) -> std::io::Result<()> {
     let color_type: u8 = if channels == 4 { 6 } else { 0 };
     let raw = filtered_rows(data, width as usize, height as usize, channels);
 
@@ -126,7 +132,12 @@ fn write_png(path: &std::path::Path, data: &[u8], width: u32, height: u32, chann
 }
 
 /// 把 RGBA8 写入 PNG（`data.len()` 必须是 `width * height * 4`）。
-pub fn write_rgba(path: &std::path::Path, data: &[u8], width: u32, height: u32) -> std::io::Result<()> {
+pub fn write_rgba(
+    path: &std::path::Path,
+    data: &[u8],
+    width: u32,
+    height: u32,
+) -> std::io::Result<()> {
     assert_eq!(
         data.len(),
         width as usize * height as usize * 4,
@@ -136,7 +147,12 @@ pub fn write_rgba(path: &std::path::Path, data: &[u8], width: u32, height: u32) 
 }
 
 /// 把 8 位灰度（例如 alpha 蒙版）写入 PNG（`data.len()` 必须是 `width * height`）。
-pub fn write_gray(path: &std::path::Path, data: &[u8], width: u32, height: u32) -> std::io::Result<()> {
+pub fn write_gray(
+    path: &std::path::Path,
+    data: &[u8],
+    width: u32,
+    height: u32,
+) -> std::io::Result<()> {
     assert_eq!(
         data.len(),
         width as usize * height as usize,
@@ -195,10 +211,19 @@ mod tests {
         let data = vec![128u8; 4 * 3];
         write_gray(&path, &data, 4, 3).expect("写 PNG 失败");
         let bytes = std::fs::read(&path).expect("读回失败");
-        assert_eq!(&bytes[..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        assert_eq!(
+            &bytes[..8],
+            &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]
+        );
         assert_eq!(&bytes[12..16], b"IHDR");
-        assert_eq!(u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]), 4);
-        assert_eq!(u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]), 3);
+        assert_eq!(
+            u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]),
+            4
+        );
+        assert_eq!(
+            u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]),
+            3
+        );
         assert_eq!(bytes[25], 0); // 灰度 color type
         let _ = std::fs::remove_file(&path);
     }

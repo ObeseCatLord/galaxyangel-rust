@@ -20,7 +20,7 @@
 //! 所以「行首」判断是绝对安全的。这条规则在 [`crate::text`] 的测试里被固化。
 
 use crate::ast::{
-    BinOp, ChoiceBlock, ChoiceItem, CmpOp, Command, DialogueBlock, Expr, Scene, Script, Stmt, Arg,
+    Arg, BinOp, ChoiceBlock, ChoiceItem, CmpOp, Command, DialogueBlock, Expr, Scene, Script, Stmt,
 };
 use crate::text;
 
@@ -464,8 +464,7 @@ fn parse_condition(cur: &mut Cursor<'_>) -> Result<Stmt, ParseError> {
         let t = l.trim();
         // `]{` 是实测形态；`]`、`] {`、`]}` 等变体一并容忍 ——
         // 只要求「以 `]` 开头且后面跟或不跟 `{`」，判不了就让上层落 Raw，不猜。
-        if t.starts_with(']') && t.chars().all(|c| c == ']' || c == '{' || c == ' ')
-        {
+        if t.starts_with(']') && t.chars().all(|c| c == ']' || c == '{' || c == ' ') {
             found_body = true;
             cur.pos += 1;
             break;
@@ -694,7 +693,9 @@ fn classify_arg(s: &str) -> Arg {
         return Arg::Time(s.to_string());
     }
     // 单词：`GAE01002`、`GAE01001`、`w004`、`R00001`
-    if s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+    if s.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
         return Arg::Word(s.to_string());
     }
     if s.starts_with("{{") && s.ends_with("}}") {
@@ -739,7 +740,10 @@ fn is_time_literal(s: &str) -> bool {
 
 fn is_ident(s: &str) -> bool {
     !s.is_empty()
-        && s.bytes().next().map(|b| b.is_ascii_alphabetic() || b == b'_') == Some(true)
+        && s.bytes()
+            .next()
+            .map(|b| b.is_ascii_alphabetic() || b == b'_')
+            == Some(true)
         && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
@@ -1053,7 +1057,10 @@ mod tests {
         );
         // 拆开看也提供工具函数
         if let Stmt::Goto { target, .. } = &script.scenes[0].body[2] {
-            assert_eq!(crate::ast::split_goto_target(target), ("1010", Some("IDS1001")));
+            assert_eq!(
+                crate::ast::split_goto_target(target),
+                ("1010", Some("IDS1001"))
+            );
         }
     }
 
@@ -1144,9 +1151,7 @@ mod tests {
 
     #[test]
     fn nested_condition_blocks() {
-        let src = crlf(
-            "IDS0001:{\n[\nw001 == 1\n]{\n[\nw002 == 2\n]{\nw003 = 3\n}\n}\n}/",
-        );
+        let src = crlf("IDS0001:{\n[\nw001 == 1\n]{\n[\nw002 == 2\n]{\nw003 = 3\n}\n}\n}/");
         let script = parse(&src).unwrap();
         assert_eq!(script.stmt_count(), 3);
     }
@@ -1216,7 +1221,9 @@ mod tests {
         let Stmt::Command { args, .. } = &body[2] else {
             panic!("应当是指令");
         };
-        assert!(matches!(&args[2], Arg::Float { value, .. } if (*value - 1.0).abs() < f64::EPSILON));
+        assert!(
+            matches!(&args[2], Arg::Float { value, .. } if (*value - 1.0).abs() < f64::EPSILON)
+        );
 
         let Stmt::Command { args, .. } = &body[3] else {
             panic!("应当是指令");
@@ -1377,7 +1384,8 @@ mod tests {
         // 构造一段含 0x5B/0x5C/0x5D/0x40/0x7B/0x7D 等「危险尾字节」的 GBK 字节
         let gbk: &[u8] = &[
             0x49, 0x44, 0x53, 0x30, 0x30, 0x30, 0x31, 0x3A, 0x7B, 0x0D, 0x0A, // IDS0001:{\r\n
-            0x81, 0x5C, 0x81, 0x5D, 0x81, 0x40, 0x81, 0x7B, 0x81, 0x7D, 0x0D, 0x0A, // 危险字节行
+            0x81, 0x5C, 0x81, 0x5D, 0x81, 0x40, 0x81, 0x7B, 0x81, 0x7D, 0x0D,
+            0x0A, // 危险字节行
             0x7D, 0x2F, 0x0D, 0x0A, // }/\r\n
         ];
         let script = parse_bytes(gbk).expect("应当解析成功");

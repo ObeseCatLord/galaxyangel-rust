@@ -112,11 +112,19 @@ pub enum IidxError {
     /// `nsec` 为 0 或超出合理上限。
     BadSectionCount(u32),
     /// 某个区段越界（`what` 说明是哪一段）。
-    Truncated { what: &'static str, need: usize, got: usize },
+    Truncated {
+        what: &'static str,
+        need: usize,
+        got: usize,
+    },
     /// 段名偏移指向池外，或那里没有 NUL 结尾的 ASCII 串。
     BadSectionName { index: usize, off: u32 },
     /// 段的 hash 与它自己名字算出来的 hash 不一致。
-    SectionHashMismatch { name: String, stored: u32, computed: u32 },
+    SectionHashMismatch {
+        name: String,
+        stored: u32,
+        computed: u32,
+    },
     /// 记录的名字/值偏移指向池外。
     BadRecordOffset { index: usize, off: u32 },
     /// 记录的值长度会让值切片越界。
@@ -137,9 +145,16 @@ impl fmt::Display for IidxError {
                 write!(f, "{what} 越界: 需要 {need} 字节，数据只有 {got}")
             }
             Self::BadSectionName { index, off } => {
-                write!(f, "第 {index} 段的段名(池偏移 {off})不在池内或没有 NUL 结尾")
+                write!(
+                    f,
+                    "第 {index} 段的段名(池偏移 {off})不在池内或没有 NUL 结尾"
+                )
             }
-            Self::SectionHashMismatch { name, stored, computed } => write!(
+            Self::SectionHashMismatch {
+                name,
+                stored,
+                computed,
+            } => write!(
                 f,
                 "段 {name:?} 的 hash 不符: 表里是 {stored:08X}，按名字算是 {computed:08X}"
             ),
@@ -229,7 +244,10 @@ impl<'a> Iidx<'a> {
     /// 畸形输入一律返回 [`IidxError`]，不会 panic、不会越界读。
     pub fn parse(data: &'a [u8]) -> Result<Self, IidxError> {
         if data.len() < 8 {
-            return Err(IidxError::TooShort { need: 8, got: data.len() });
+            return Err(IidxError::TooShort {
+                need: 8,
+                got: data.len(),
+            });
         }
         let magic: [u8; 4] = [data[0], data[1], data[2], data[3]];
         if &magic != b"IIDX" {
@@ -307,8 +325,10 @@ impl<'a> Iidx<'a> {
             let base = 8 + i * 8;
             let hash = le_u32(data, base).expect("已确认范围内");
             let name_off = le_u32(data, base + 4).expect("已确认范围内");
-            let name = cstr(pool, name_off)
-                .ok_or(IidxError::BadSectionName { index: i, off: name_off })?;
+            let name = cstr(pool, name_off).ok_or(IidxError::BadSectionName {
+                index: i,
+                off: name_off,
+            })?;
             let computed = iidx_hash(name);
             if computed != hash {
                 return Err(IidxError::SectionHashMismatch {
@@ -317,7 +337,11 @@ impl<'a> Iidx<'a> {
                     computed,
                 });
             }
-            sections.push(Section { name, hash, name_off });
+            sections.push(Section {
+                name,
+                hash,
+                name_off,
+            });
         }
 
         // 记录
@@ -336,7 +360,10 @@ impl<'a> Iidx<'a> {
             // 名字偏移：0 合法（表示无名字），其余必须在池内且有 NUL
             if rec.name_off != 0 {
                 if cstr(pool, rec.name_off).is_none() {
-                    return Err(IidxError::BadRecordOffset { index: i, off: rec.name_off });
+                    return Err(IidxError::BadRecordOffset {
+                        index: i,
+                        off: rec.name_off,
+                    });
                 }
             }
             // 值区间必须在池内（val_len 含 NUL，允许 0 长度）
@@ -350,12 +377,20 @@ impl<'a> Iidx<'a> {
             }
             // 段 hash 必须是声明过的段之一
             if !sections.iter().any(|s| s.hash == rec.section) {
-                return Err(IidxError::BadSectionName { index: i, off: rec.section });
+                return Err(IidxError::BadSectionName {
+                    index: i,
+                    off: rec.section,
+                });
             }
             records.push(rec);
         }
 
-        Ok(Self { data, pool, sections, records })
+        Ok(Self {
+            data,
+            pool,
+            sections,
+            records,
+        })
     }
 
     /// 原始字节（含头）。
@@ -381,7 +416,10 @@ impl<'a> Iidx<'a> {
     /// 找段，返回它的 hash。
     pub fn section_hash(&self, name: &str) -> Option<u32> {
         let want = iidx_hash(name);
-        self.sections.iter().find(|s| s.hash == want).map(|s| s.hash)
+        self.sections
+            .iter()
+            .find(|s| s.hash == want)
+            .map(|s| s.hash)
     }
 
     /// 该段是否有这个名字的条目。
@@ -490,7 +528,11 @@ impl<'a> Iidx<'a> {
                 .unwrap_or(""),
             key: r.key,
             id: r.id,
-            name: if r.name_off == 0 { None } else { cstr(self.pool, r.name_off) },
+            name: if r.name_off == 0 {
+                None
+            } else {
+                cstr(self.pool, r.name_off)
+            },
             value: self.value_of(r),
         }
     }
@@ -561,7 +603,15 @@ mod tests {
     #[test]
     fn high_byte_is_char_sum() {
         for name in [
-            "BASE", "TEX32", "MOVIE", "TITLE", "ADV", "SCE_OFFSET", "NUM_HEROINES", "", "001",
+            "BASE",
+            "TEX32",
+            "MOVIE",
+            "TITLE",
+            "ADV",
+            "SCE_OFFSET",
+            "NUM_HEROINES",
+            "",
+            "001",
         ] {
             let sum: u32 = name.chars().map(|c| c as u32).sum();
             assert_eq!(
@@ -763,7 +813,10 @@ mod tests {
         for r in t.records() {
             let raw_val = &t.pool()[r.val_off as usize..(r.val_off + r.val_len) as usize];
             assert_eq!(raw_val.last(), Some(&0), "值必须以 NUL 结尾");
-            assert!(!raw_val[..raw_val.len() - 1].contains(&0), "值里不能有内嵌 NUL");
+            assert!(
+                !raw_val[..raw_val.len() - 1].contains(&0),
+                "值里不能有内嵌 NUL"
+            );
         }
         let e = t.get_entry("ADV", "PATH").unwrap();
         assert_eq!(e.value, b"dat\\gadat032.pak+");
@@ -817,7 +870,10 @@ mod tests {
         let mut raw = b"IIDX".to_vec();
         raw.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
         raw.extend_from_slice(&[0; 32]);
-        assert!(matches!(Iidx::parse(&raw), Err(IidxError::BadSectionCount(_))));
+        assert!(matches!(
+            Iidx::parse(&raw),
+            Err(IidxError::BadSectionCount(_))
+        ));
     }
 
     #[test]

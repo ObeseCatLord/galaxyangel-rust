@@ -39,20 +39,32 @@ fn font_tbl_bytes() -> Option<Vec<u8>> {
 
 #[test]
 fn font_tbl_parses_with_seven_sections() {
-    let Some(bytes) = font_tbl_bytes() else { return };
+    let Some(bytes) = font_tbl_bytes() else {
+        return;
+    };
     let t = Iidx::parse(&bytes).expect("Font.tbl 应能被 fmt-tbl 解析");
     let mut names = t.sections();
     names.sort_unstable();
     assert_eq!(
         names,
-        vec!["CIRCLE", "FONT_COLOR", "FONT_EX", "HEART", "RETURN", "TALK", "TRIANGLE"],
+        vec![
+            "CIRCLE",
+            "FONT_COLOR",
+            "FONT_EX",
+            "HEART",
+            "RETURN",
+            "TALK",
+            "TRIANGLE"
+        ],
         "Font.tbl 的段集合与 docs 记录不符"
     );
 }
 
 #[test]
 fn font_color_section_matches_our_table_exactly() {
-    let Some(bytes) = font_tbl_bytes() else { return };
+    let Some(bytes) = font_tbl_bytes() else {
+        return;
+    };
     let t = Iidx::parse(&bytes).expect("解析");
 
     // 逐下标读出 Font.tbl 的 FONT_COLOR，与 crate 里的常量比对
@@ -72,7 +84,9 @@ fn font_color_section_matches_our_table_exactly() {
 
 #[test]
 fn font_ex_maps_color_index_to_an_icon() {
-    let Some(bytes) = font_tbl_bytes() else { return };
+    let Some(bytes) = font_tbl_bytes() else {
+        return;
+    };
     let t = Iidx::parse(&bytes).expect("解析");
 
     // FONT_EX 用与 FONT_COLOR 相同的下标，但值是图标名。
@@ -94,7 +108,9 @@ fn font_ex_maps_color_index_to_an_icon() {
 
 #[test]
 fn icon_sections_point_at_t32_or_tan_files() {
-    let Some(bytes) = font_tbl_bytes() else { return };
+    let Some(bytes) = font_tbl_bytes() else {
+        return;
+    };
     let t = Iidx::parse(&bytes).expect("解析");
 
     // 这些是图标/数字用的图集，**不是正文**字模（见 docs/17）。
@@ -112,7 +128,9 @@ fn icon_sections_point_at_t32_or_tan_files() {
 
 #[test]
 fn icon_org_offsets_are_recorded() {
-    let Some(bytes) = font_tbl_bytes() else { return };
+    let Some(bytes) = font_tbl_bytes() else {
+        return;
+    };
     let t = Iidx::parse(&bytes).expect("解析");
 
     // RETURN 的 OrgX/OrgY = (1,6)，其余为 (0,3)：图标相对单元格的像素偏移。

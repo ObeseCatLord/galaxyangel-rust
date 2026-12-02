@@ -35,12 +35,59 @@ pub struct SpriteDraw {
     pub x: f32,
     /// 屏幕 Y（左上角，像素）
     pub y: f32,
+    /// 绘制尺寸 `(w, h)`，单位屏幕像素。
+    ///
+    /// `None` = 用贴图自身尺寸（整张原尺寸绘制）。
+    /// 裁剪时这里会是裁剪块的大小。
+    pub size: Option<(f32, f32)>,
+    /// 要画贴图的哪一部分：`(u0, v0, u1, v1)`，归一化 0..1。
+    ///
+    /// 默认整张 `(0,0,1,1)`。用 [`SpriteDraw::clipped`] 可以只画一部分，
+    /// 这让"一张 T32 里有多个部件"的情况可以只显示其中一块
+    /// （见 `docs/22-UI分层细化.md`）。
+    pub uv: [f32; 4],
 }
 
 impl SpriteDraw {
-    /// 按贴图 + 位置构造。
+    /// 按贴图 + 位置构造（画整张，尺寸取贴图自身）。
     pub fn new(texture: TextureId, x: f32, y: f32) -> Self {
-        Self { texture, x, y }
+        Self {
+            texture,
+            x,
+            y,
+            size: None,
+            uv: [0.0, 0.0, 1.0, 1.0],
+        }
+    }
+
+    /// 只画贴图的一部分。
+    ///
+    /// * `dst_size` —— 画在屏幕上的尺寸 `(w, h)`，通常等于 `src` 的宽高（1:1）
+    /// * `src` —— 贴图内要采样的矩形 `(x, y, w, h)`，单位贴图像素
+    /// * `texture_size` —— 整张贴图的尺寸
+    ///
+    /// 三者关系：`stride` 决定采样哪块，`dst_size` 决定画多大。
+    pub fn clipped(
+        texture: TextureId,
+        x: f32,
+        y: f32,
+        dst_size: (u32, u32),
+        src: (u32, u32, u32, u32),
+        texture_size: (u32, u32),
+    ) -> Self {
+        let (tw, th) = (texture_size.0.max(1) as f32, texture_size.1.max(1) as f32);
+        let (sx, sy, sw, sh) = src;
+        let u0 = (sx as f32 / tw).clamp(0.0, 1.0);
+        let v0 = (sy as f32 / th).clamp(0.0, 1.0);
+        let u1 = ((sx + sw) as f32 / tw).clamp(0.0, 1.0);
+        let v1 = ((sy + sh) as f32 / th).clamp(0.0, 1.0);
+        Self {
+            texture,
+            x,
+            y,
+            size: Some((dst_size.0 as f32, dst_size.1 as f32)),
+            uv: [u0, v0, u1, v1],
+        }
     }
 }
 
@@ -184,7 +231,16 @@ impl ApplicationHandler for App {
                     return;
                 }
                 for sprite in &self.sprites {
-                    renderer.draw(sprite.texture, sprite.x, sprite.y);
+                    // 用 `draw_uv` 而不是 `draw`，这样 `SpriteDraw::clipped`
+                    // 设置的 UV 子区域才会生效（全图时 uv 就是 0..1，等价）
+                    let (w, h) = match sprite.size {
+                        Some(sz) => sz,
+                        None => match renderer.texture_size(sprite.texture) {
+                            Some((tw, th)) => (tw as f32, th as f32),
+                            None => continue,
+                        },
+                    };
+                    renderer.draw_uv(sprite.texture, sprite.x, sprite.y, w, h, sprite.uv);
                 }
                 renderer.end_frame();
             }

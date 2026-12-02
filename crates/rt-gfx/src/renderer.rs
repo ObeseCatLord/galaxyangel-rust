@@ -423,37 +423,47 @@ impl Renderer {
 
     /// 画一个 sprite，并显式指定绘制尺寸（像素）。
     pub fn draw_sized(&mut self, id: TextureId, x: f32, y: f32, w: f32, h: f32) {
+        self.draw_uv(id, x, y, w, h, [0.0, 0.0, 1.0, 1.0]);
+    }
+
+    /// 画贴图的一部分：`uv` 是 `(u0, v0, u1, v1)`，归一化 0..1。
+    ///
+    /// 用 [`SpriteDraw::clipped`](crate::SpriteDraw::clipped) 生成 UV。
+    /// 这让"一张 T32 里有多个逻辑部件"时能只显示其中一块
+    /// （见 `docs/22-UI分层细化.md`）。
+    pub fn draw_uv(&mut self, id: TextureId, x: f32, y: f32, w: f32, h: f32, uv: [f32; 4]) {
         if self.frame.is_none() || id.0 as usize >= self.textures.len() {
             return;
         }
 
+        let [u0, v0, u1, v1] = uv;
         let base = self.vertices.len() as u32;
         let (x1, y1) = (x + w, y + h);
         // 两个三角形成一个矩形
         self.vertices.extend_from_slice(&[
             Vertex {
                 pos: [x, y],
-                uv: [0.0, 0.0],
+                uv: [u0, v0],
             },
             Vertex {
                 pos: [x1, y],
-                uv: [1.0, 0.0],
+                uv: [u1, v0],
             },
             Vertex {
                 pos: [x1, y1],
-                uv: [1.0, 1.0],
+                uv: [u1, v1],
             },
             Vertex {
                 pos: [x, y],
-                uv: [0.0, 0.0],
+                uv: [u0, v0],
             },
             Vertex {
                 pos: [x1, y1],
-                uv: [1.0, 1.0],
+                uv: [u1, v1],
             },
             Vertex {
                 pos: [x, y1],
-                uv: [0.0, 1.0],
+                uv: [u0, v1],
             },
         ]);
 

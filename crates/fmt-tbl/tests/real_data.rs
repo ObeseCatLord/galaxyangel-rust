@@ -106,7 +106,11 @@ fn follow_adv_to_adv_tbl_and_list_keys() {
         ("SEL_BAR1", "pasbar.t32"),
         ("SEL_BAR2", "pasel.t32"),
     ] {
-        assert_eq!(t.get_str("ADV", key).as_deref(), Some(want), "Adv.tbl:{key}");
+        assert_eq!(
+            t.get_str("ADV", key).as_deref(),
+            Some(want),
+            "Adv.tbl:{key}"
+        );
     }
     // 键可以是纯数字串
     assert_eq!(t.get_str("ADV", "001").as_deref(), Some("paitm00.t32"));
@@ -200,7 +204,11 @@ fn adv_window_rects_come_from_t32_headers() {
         ("TIME_WIN", "Patwin.t32", (3, 31, 134u32, 52u32)),
         ("SEMICOLON", "Patsc.t32", (84, 63, 3, 11)),
     ] {
-        assert_eq!(mt.get_str("ADV", key).as_deref(), Some(file), "map.tbl:{key}");
+        assert_eq!(
+            mt.get_str("ADV", key).as_deref(),
+            Some(file),
+            "map.tbl:{key}"
+        );
         let raw = load(&arch, &file.to_ascii_lowercase()).expect(file);
         assert_eq!(t32_rect(&raw), Some(rect), "{key} → {file} 的 T32 头矩形");
     }
@@ -210,7 +218,8 @@ fn adv_window_rects_come_from_t32_headers() {
     let t16 = Iidx::parse(&adv16).unwrap();
     let talk16 = t16.get_str("ADV", "TALK_WIN").unwrap(); // cawwin.t32
     assert_eq!(talk16, "cawwin.t32");
-    let (pak16, _) = split_path(&format!("{}Adv16.tbl", t16.get_str("ADV", "PATH").unwrap())).unwrap();
+    let (pak16, _) =
+        split_path(&format!("{}Adv16.tbl", t16.get_str("ADV", "PATH").unwrap())).unwrap();
     let arch16 = HubArchive::open(&dir, pak16).unwrap();
     let raw = load(&arch16, &talk16).expect("cawwin.t32");
     assert_eq!(&raw[..4], b"4444", "16 位版 magic");

@@ -185,7 +185,10 @@ enum Phase {
     /// 存储块进行中，还剩 `remaining` 字节没搬
     Stored { remaining: usize },
     /// Huffman 块进行中，码表常驻
-    Huffman { lit: Box<Huffman>, dist: Box<Huffman> },
+    Huffman {
+        lit: Box<Huffman>,
+        dist: Box<Huffman>,
+    },
     /// 已读完末块
     Done,
 }
@@ -300,7 +303,9 @@ impl Inflater {
                             self.phase = if len == 0 {
                                 self.finish_block_phase()
                             } else {
-                                Phase::Stored { remaining: len as usize }
+                                Phase::Stored {
+                                    remaining: len as usize,
+                                }
                             };
                         }
                         1 => {
@@ -583,7 +588,10 @@ impl Huffman {
 
         if max_bits == 0 {
             // 没有任何码字：任何查询都会落在 code_len = 0 的表项，即报 InvalidCode
-            return Ok(Self { table: vec![0], max_bits: 0 });
+            return Ok(Self {
+                table: vec![0],
+                max_bits: 0,
+            });
         }
 
         let table_size = 1usize << max_bits;
@@ -669,8 +677,14 @@ fn fixed_tables() -> (Huffman, Huffman) {
     let dist_len = [5u8; 32];
 
     // 固定码表由 RFC 保证合法；真出错也只可能是内部错误，退化成必然报错的空表
-    let lit = Huffman::build(&lit_len).unwrap_or(Huffman { table: vec![0], max_bits: 0 });
-    let dist = Huffman::build(&dist_len).unwrap_or(Huffman { table: vec![0], max_bits: 0 });
+    let lit = Huffman::build(&lit_len).unwrap_or(Huffman {
+        table: vec![0],
+        max_bits: 0,
+    });
+    let dist = Huffman::build(&dist_len).unwrap_or(Huffman {
+        table: vec![0],
+        max_bits: 0,
+    });
     (lit, dist)
 }
 
@@ -757,8 +771,8 @@ const LENGTH_EXTRA: [u8; 29] = [
     0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
 ];
 const DIST_BASE: [u16; 30] = [
-    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049,
-    3073, 4097, 6145, 8193, 12289, 16385, 24577,
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
 ];
 const DIST_EXTRA: [u8; 30] = [
     0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
@@ -1022,7 +1036,10 @@ mod tests {
         bw.write_fixed_literal(b'A');
         bw.write_fixed_len(286); // 286 是保留码
         let stream = bw.finish();
-        assert_eq!(inflate(&stream, 16), Err(InflateError::InvalidLengthCode(286)));
+        assert_eq!(
+            inflate(&stream, 16),
+            Err(InflateError::InvalidLengthCode(286))
+        );
     }
 
     /// 非法距离码 30/31 必须报错。
@@ -1035,7 +1052,10 @@ mod tests {
         bw.write_fixed_len(257); // 长度 3
         bw.write_code(30, 5); // 距离码 30 是保留码
         let stream = bw.finish();
-        assert_eq!(inflate(&stream, 16), Err(InflateError::InvalidDistanceCode(30)));
+        assert_eq!(
+            inflate(&stream, 16),
+            Err(InflateError::InvalidDistanceCode(30))
+        );
     }
 
     /// 固定码表自检：0..=287 每个符号编码后都能解回原值。
@@ -1154,7 +1174,11 @@ mod tests {
 
     impl BitWriter {
         fn new() -> Self {
-            Self { out: Vec::new(), acc: 0, n: 0 }
+            Self {
+                out: Vec::new(),
+                acc: 0,
+                n: 0,
+            }
         }
 
         /// 按 LSB 优先写入 `count` 位。

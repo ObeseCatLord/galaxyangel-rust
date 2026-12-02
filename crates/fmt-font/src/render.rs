@@ -95,7 +95,12 @@ impl Canvas {
             for row in 0..bmp.height {
                 for col in 0..bmp.width {
                     let c = bmp.coverage(col, row);
-                    self.blend(x + bmp.left + col as i32, y + bmp.top + row as i32, color, c);
+                    self.blend(
+                        x + bmp.left + col as i32,
+                        y + bmp.top + row as i32,
+                        color,
+                        c,
+                    );
                 }
             }
         } else {
@@ -262,11 +267,7 @@ mod tests {
         let n = draw_lines(&mut canvas, &font, &lines, (0, 0), 24, 1, 1.0);
         assert_eq!(n, 10, "应画出 10 个字符");
         // I 比 M 窄，画 10 个 I 不应占满 10 个全角宽
-        let narrow = canvas
-            .pixels
-            .chunks_exact(4)
-            .filter(|p| p[3] > 0)
-            .count();
+        let narrow = canvas.pixels.chunks_exact(4).filter(|p| p[3] > 0).count();
         let mut canvas2 = Canvas::new(800, 100);
         let lines2 = wrap("MMMMMMMMMM", 0);
         draw_lines(&mut canvas2, &font, &lines2, (0, 0), 24, 1, 1.0);

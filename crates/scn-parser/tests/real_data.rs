@@ -72,7 +72,11 @@ fn all_real_scn_parse_successfully() {
     for sample in &samples {
         match parse_bytes(&sample.bytes) {
             Ok(script) => {
-                assert!(!script.scenes.is_empty(), "{:08X} 解析出 0 个场景", sample.hash);
+                assert!(
+                    !script.scenes.is_empty(),
+                    "{:08X} 解析出 0 个场景",
+                    sample.hash
+                );
                 total_scenes += script.scenes.len();
                 total.add(&script);
             }
@@ -152,7 +156,11 @@ fn stats_match_docs_04() {
     println!("  条件 : 解析 {} / docs 1628", st.conds);
     println!("  对白 : 解析 {} / docs 17977（`@1(`）", st.dialogues);
     println!("  选项 : 解析 {} / docs 257", st.choices);
-    println!("  Raw  : {} 行，占比 {:.4}%", st.raw, st.raw_ratio() * 100.0);
+    println!(
+        "  Raw  : {} 行，占比 {:.4}%",
+        st.raw,
+        st.raw_ratio() * 100.0
+    );
 
     // 条件块：docs 说 1628 个，实测完全吻合
     assert_eq!(st.conds, 1628, "条件块数应为 1628（docs/04 §4.4）");
@@ -191,12 +199,18 @@ fn stats_match_docs_04() {
     assert_eq!(st.choices, 257, "选项块数应为 257（docs/04 §4.5）");
 
     // 对白块：`@1(` 17977 + `@0(` 29 = 18006，与 `@@)` 的 18006 一一对应
-    assert_eq!(st.dialogues, 18006, "对白块数应为 18006（@1 17977 + @0 29）");
+    assert_eq!(
+        st.dialogues, 18006,
+        "对白块数应为 18006（@1 17977 + @0 29）"
+    );
 
     // 跳转：docs 的 `>`1364 / `<`857 与实测的 `>`1364 / `<`859 **几乎**一致。
     // `<` 多的 2 条来自 `>##A#->ID##A####` 这类非常规目标形态，
     // docs 的行级正则可能把它们算进了别处。这里按实测断言。
-    assert_eq!(st.goto_forward, 1364, "`>` 跳转应为 1364 条（docs/04 §4.4）");
+    assert_eq!(
+        st.goto_forward, 1364,
+        "`>` 跳转应为 1364 条（docs/04 §4.4）"
+    );
     assert_eq!(
         st.goto_backward, 859,
         "`<` 跳转实测 859 条（docs/04 记 857，差 2 条见测试注释）"
@@ -218,7 +232,9 @@ fn stats_match_docs_04() {
         st.assigns, 4906,
         "赋值语句（含复合赋值）应为 4906 条；docs 的 5628 是行级正则口径，见测试注释"
     );
-    let compound = st.assign_shapes.iter()
+    let compound = st
+        .assign_shapes
+        .iter()
         .filter(|(k, _)| k.starts_with("Compound"))
         .map(|(_, v)| *v)
         .sum::<usize>();
@@ -292,10 +308,7 @@ fn raw_ratio_is_measured_and_small() {
         .filter(|(k, _)| k.starts_with('\\'))
         .map(|(_, v)| *v)
         .sum();
-    assert_eq!(
-        backslash, 56,
-        "`\\` 后跟非 ASCII 的行应为 56 处（实测）"
-    );
+    assert_eq!(backslash, 56, "`\\` 后跟非 ASCII 的行应为 56 处（实测）");
 
     // 除这两类外不应有别的 Raw 形状
     for (shape, n) in &st.raw_shapes {
@@ -330,38 +343,37 @@ fn parse_is_lossless_on_real_data() {
                 "场景 ID 不可逆：{}",
                 scene.id
             );
-            visit(&scene.body, &mut |stmt| {
-                match stmt {
-                    Stmt::Label(s)
-                    | Stmt::Raw(s)
-                    | Stmt::Assign { var: s, .. } => {
-                        assert!(text::text_to_bytes(s).is_some(), "文本不可逆");
+            visit(&scene.body, &mut |stmt| match stmt {
+                Stmt::Label(s) | Stmt::Raw(s) | Stmt::Assign { var: s, .. } => {
+                    assert!(text::text_to_bytes(s).is_some(), "文本不可逆");
+                }
+                Stmt::Goto { target, .. } => {
+                    assert!(text::text_to_bytes(target).is_some(), "跳转目标不可逆");
+                }
+                Stmt::Dialogue(d) => {
+                    for line in &d.lines {
+                        assert!(text::text_to_bytes(line).is_some(), "对白行不可逆");
+                        checked_lines += 1;
                     }
-                    Stmt::Goto { target, .. } => {
-                        assert!(text::text_to_bytes(target).is_some(), "跳转目标不可逆");
-                    }
-                    Stmt::Dialogue(d) => {
-                        for line in &d.lines {
-                            assert!(text::text_to_bytes(line).is_some(), "对白行不可逆");
+                }
+                Stmt::Choice(c) => {
+                    for item in &c.items {
+                        if let ChoiceItem::Text(t) = item {
+                            assert!(text::text_to_bytes(t).is_some(), "选项文本不可逆");
                             checked_lines += 1;
                         }
                     }
-                    Stmt::Choice(c) => {
-                        for item in &c.items {
-                            if let ChoiceItem::Text(t) = item {
-                                assert!(text::text_to_bytes(t).is_some(), "选项文本不可逆");
-                                checked_lines += 1;
-                            }
-                        }
-                    }
-                    _ => {}
                 }
+                _ => {}
             });
         }
     }
 
     println!("无损校验通过，覆盖 {checked_lines} 行正文/选项文本");
-    assert!(checked_lines > 30000, "正文行数应远超 30000，实际 {checked_lines}");
+    assert!(
+        checked_lines > 30000,
+        "正文行数应远超 30000，实际 {checked_lines}"
+    );
 }
 
 // ----------------------------------------------------------------------
@@ -459,7 +471,10 @@ fn named_decimal_scn_count_is_317() {
     );
 
     // docs/04 §4.1：gadat001 有 317 条 `.scn` 名字 + 11 条未反查到名字
-    assert_eq!(named_scn, 317, "有名字的 `.scn` 应为 317 条（docs/04 §4.1）");
+    assert_eq!(
+        named_scn, 317,
+        "有名字的 `.scn` 应为 317 条（docs/04 §4.1）"
+    );
     assert_eq!(unnamed.len(), 11, "未收录的条目应为 11 条（docs/04 §4.1）");
 
     // 未收录的 11 条中，应当恰好有 1 条是 `.scn`（以 `ID` 开头）+ 2 条 `.tbl`（IIDX）
@@ -577,11 +592,7 @@ fn observed_commands_vs_ida_table() {
     }
 
     // 未出现的都是 ADV 脚本用不到的战斗/菜单类指令，共 11 项（含 \）
-    assert_eq!(
-        unused.len(),
-        11,
-        "未出现的指令应为 11 项，实际 {unused:?}"
-    );
+    assert_eq!(unused.len(), 11, "未出现的指令应为 11 项，实际 {unused:?}");
 }
 
 // ----------------------------------------------------------------------

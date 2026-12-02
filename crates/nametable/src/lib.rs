@@ -123,9 +123,11 @@ impl NameTable {
         }
         let count = u32::from_le_bytes([data[0], data[1], data[2], data[3]]) as usize;
         let table_end = 4usize
-            .checked_add(count.checked_mul(8).ok_or_else(|| {
-                NameTableError::Corrupt("count 溢出".into())
-            })?)
+            .checked_add(
+                count
+                    .checked_mul(8)
+                    .ok_or_else(|| NameTableError::Corrupt("count 溢出".into()))?,
+            )
             .ok_or_else(|| NameTableError::Corrupt("count 溢出".into()))?;
         if table_end > data.len() {
             return Err(NameTableError::Corrupt(format!(
@@ -137,18 +139,10 @@ impl NameTable {
         let mut t = Self::new();
         for i in 0..count {
             let off = 4 + i * 8;
-            let hash = u32::from_le_bytes([
-                data[off],
-                data[off + 1],
-                data[off + 2],
-                data[off + 3],
-            ]);
-            let name_off = u32::from_le_bytes([
-                data[off + 4],
-                data[off + 5],
-                data[off + 6],
-                data[off + 7],
-            ]) as usize;
+            let hash = u32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]);
+            let name_off =
+                u32::from_le_bytes([data[off + 4], data[off + 5], data[off + 6], data[off + 7]])
+                    as usize;
 
             // nameOffset 相对于名字区起点
             let abs = table_end

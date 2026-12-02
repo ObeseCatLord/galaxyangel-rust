@@ -2,9 +2,7 @@
 //!
 //! 真实资源验证在 `tests/real_data.rs`（需要 `D:\ga\Dat`）。
 
-use crate::{
-    DecodeOptions, Header, ImageError, ImageKind, PixelFormat, Surface, Tbm16Layout,
-};
+use crate::{DecodeOptions, Header, ImageError, ImageKind, PixelFormat, Surface, Tbm16Layout};
 
 // ----------------------------------------------------------------------
 // 合成 Data 构造器
@@ -170,10 +168,7 @@ fn pixel_format_table_is_consistent() {
         ((ImageKind::T32, None), PixelFormat::Bgra8888),
         ((ImageKind::T32_4444, None), PixelFormat::Argb4444),
         ((ImageKind::T32_1555, None), PixelFormat::Argb1555),
-        (
-            (ImageKind::Tbm, Some(24)),
-            PixelFormat::Bgr888,
-        ),
+        ((ImageKind::Tbm, Some(24)), PixelFormat::Bgr888),
         (
             (ImageKind::Tbm, Some(16)),
             PixelFormat::Tbm16Rgb555(Tbm16Layout::A1R5G5B5),
@@ -184,8 +179,17 @@ fn pixel_format_table_is_consistent() {
         let got = PixelFormat::from_parts(kind, bits, opts).expect("合法组合");
         assert_eq!(got, expect, "{kind:?} {bits:?}");
         // 字节数必须与 Header 的推断一致
-        let data = single(kind.magic(), 1, 1, bits, &[vec![0u8; got.bytes_per_pixel()]]);
-        assert_eq!(Header::parse(&data).unwrap().bytes_per_pixel, got.bytes_per_pixel());
+        let data = single(
+            kind.magic(),
+            1,
+            1,
+            bits,
+            &[vec![0u8; got.bytes_per_pixel()]],
+        );
+        assert_eq!(
+            Header::parse(&data).unwrap().bytes_per_pixel,
+            got.bytes_per_pixel()
+        );
     }
     assert!(matches!(
         PixelFormat::from_parts(ImageKind::Tbm, Some(20), opts),
@@ -227,7 +231,13 @@ fn argb1555_has_one_bit_alpha() {
     assert!(img.is_opaque());
 
     // bit15=0 → alpha 0，且只有两个 alpha 取值这一性质来自 1 位 alpha
-    let data = single(b"1555", 1, 1, None, &[row_u16(&[(21 << 10) | (10 << 5) | 7])]);
+    let data = single(
+        b"1555",
+        1,
+        1,
+        None,
+        &[row_u16(&[(21 << 10) | (10 << 5) | 7])],
+    );
     let img = Surface::decode(&data).expect("合法 1555");
     assert_eq!(img.pixel(0, 0), Some([173, 82, 57, 0]));
 }
@@ -335,8 +345,8 @@ fn five_bit_expansion_reaches_full_range() {
     let img = Surface::decode(&data).unwrap();
     assert_eq!(img.pixel(0, 0), Some([255, 255, 255, 0]));
     let data = single(b"TBM ", 1, 1, Some(16), &[row_u16(&[0xFFFE])]);
-    let img = Surface::decode_with(&data, DecodeOptions::with_tbm16(Tbm16Layout::A1R5G5B5))
-        .unwrap();
+    let img =
+        Surface::decode_with(&data, DecodeOptions::with_tbm16(Tbm16Layout::A1R5G5B5)).unwrap();
     assert_eq!(img.pixel(0, 0), Some([255, 255, 255, 255]));
 }
 
@@ -468,7 +478,11 @@ fn simple_three_block_image() -> Vec<u8> {
         3,
         3,
         None,
-        &[block(0, 0, 1, 2, b1), block(1, 0, 2, 1, b2), block(2, 0, 1, 3, b3)],
+        &[
+            block(0, 0, 1, 2, b1),
+            block(1, 0, 2, 1, b2),
+            block(2, 0, 1, 3, b3),
+        ],
     )
 }
 
@@ -523,7 +537,14 @@ fn zero_parts_errors() {
 #[test]
 fn bad_dimensions_error() {
     let base = single(b"T32 ", 1, 1, None, &[vec![0u8; 4]]);
-    for (w, h) in [(0u32, 1u32), (1, 0), (0, 0), (u32::MAX, 1), (1, u32::MAX), (9000, 1)] {
+    for (w, h) in [
+        (0u32, 1u32),
+        (1, 0),
+        (0, 0),
+        (u32::MAX, 1),
+        (1, u32::MAX),
+        (9000, 1),
+    ] {
         let mut data = base.clone();
         put_u32(&mut data, 0x14, w);
         put_u32(&mut data, 0x18, h);
@@ -587,12 +608,7 @@ fn block_pixels_out_of_range_errors() {
         4,
         4,
         None,
-        &[
-            vec![0u8; 16],
-            vec![0u8; 16],
-            vec![0u8; 16],
-            vec![0u8; 16],
-        ],
+        &[vec![0u8; 16], vec![0u8; 16], vec![0u8; 16], vec![0u8; 16]],
     );
     // 把块宽改成 100 而数据只有 4×4 → 像素区越界
     put_i32(&mut data, 0x24 + 8, 100);
@@ -613,13 +629,7 @@ fn bad_block_rects_error() {
         (0, 0, 1, -2),
     ];
     for (x, y, w, h) in cases {
-        let data = build(
-            b"T32 ",
-            4,
-            4,
-            None,
-            &[block(x, y, w, h, vec![0u8; 64])],
-        );
+        let data = build(b"T32 ", 4, 4, None, &[block(x, y, w, h, vec![0u8; 64])]);
         match Surface::decode(&data) {
             Err(ImageError::BadBlockRect { .. }) => {}
             other => panic!("({x},{y},{w},{h}) 应当报 BadBlockRect，实际 {other:?}"),
@@ -670,7 +680,10 @@ fn mutated_bytes_never_panic() {
             let _ = Surface::sniff(&data);
             if let Ok(img) = Surface::decode(&data) {
                 // 如果居然解码成功，输出必须是自洽的
-                assert_eq!(img.pixels.len(), img.width as usize * img.height as usize * 4);
+                assert_eq!(
+                    img.pixels.len(),
+                    img.width as usize * img.height as usize * 4
+                );
                 assert!(img.width <= crate::MAX_SIDE && img.height <= crate::MAX_SIDE);
             }
         }
@@ -695,7 +708,10 @@ fn random_sized_garbage_never_panics() {
         }
         let _ = Surface::sniff(&data);
         if let Ok(img) = Surface::decode(&data) {
-            assert_eq!(img.pixels.len(), img.width as usize * img.height as usize * 4);
+            assert_eq!(
+                img.pixels.len(),
+                img.width as usize * img.height as usize * 4
+            );
         }
     }
 }

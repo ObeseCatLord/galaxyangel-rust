@@ -55,7 +55,12 @@ fn main() {
         }
         if let Some(fl) = first {
             found += 1;
-            println!("hash 0x{:08X}  speaker={:?}  {} 行", entry.hash, speaker, fl.len());
+            println!(
+                "hash 0x{:08X}  speaker={:?}  {} 行",
+                entry.hash,
+                speaker,
+                fl.len()
+            );
             for l in fl.iter().take(3) {
                 // Latin-1 字节串原样打印（含 GBK 原始字节）
                 println!("    {}", l);

@@ -43,8 +43,8 @@ fn u32le(data: &[u8], at: usize) -> Option<u32> {
 
 fn load_vectors() -> Vec<Record> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/deflate_vectors.bin");
-    let data = std::fs::read(&path)
-        .unwrap_or_else(|e| panic!("读不到向量文件 {}: {e}", path.display()));
+    let data =
+        std::fs::read(&path).unwrap_or_else(|e| panic!("读不到向量文件 {}: {e}", path.display()));
 
     assert_eq!(&data[0..4], MAGIC, "向量文件魔数不符");
     let version = u32le(&data, 4).expect("读版本失败");
@@ -71,7 +71,11 @@ fn load_vectors() -> Vec<Record> {
             .to_vec();
         p += dlen;
 
-        out.push(Record { decoded, stream, crc });
+        out.push(Record {
+            decoded,
+            stream,
+            crc,
+        });
     }
 
     assert_eq!(p, data.len(), "向量文件尾部有未消费的字节");
@@ -177,7 +181,8 @@ fn corruption_never_yields_silently_wrong_output() {
         rng
     };
 
-    let (mut total, mut errored, mut caught_by_crc, mut equivalent) = (0usize, 0usize, 0usize, 0usize);
+    let (mut total, mut errored, mut caught_by_crc, mut equivalent) =
+        (0usize, 0usize, 0usize, 0usize);
 
     for r in &recs {
         if r.stream.len() < 4 {

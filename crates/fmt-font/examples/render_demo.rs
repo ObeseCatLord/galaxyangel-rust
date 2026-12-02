@@ -19,8 +19,8 @@ use std::path::PathBuf;
 
 use fmt_font::font::{find_heiti, SystemFont, BODY_CELL_HEIGHT};
 use fmt_font::layout::{wrap, BODY_LINE_HEIGHT, BODY_X, BODY_Y, LINE_BYTES};
-use fmt_font::render::{draw_lines, Canvas};
 use fmt_font::png;
+use fmt_font::render::{draw_lines, Canvas};
 
 fn out_dir() -> PathBuf {
     // 用 CARGO_MANIFEST_DIR 上溯两级到 workspace 根下的 target/font_debug
@@ -34,7 +34,13 @@ fn out_dir() -> PathBuf {
 fn save(canvas: &Canvas, name: &str) -> std::io::Result<()> {
     let path = out_dir().join(name);
     png::write_rgba(&path, &canvas.pixels, canvas.width, canvas.height)?;
-    println!("  {:<26} {}x{}  {}", name, canvas.width, canvas.height, path.display());
+    println!(
+        "  {:<26} {}x{}  {}",
+        name,
+        canvas.width,
+        canvas.height,
+        path.display()
+    );
     Ok(())
 }
 
@@ -76,16 +82,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     assert_eq!(offsets.len(), sentence.chars().count());
     // 再加一句，凑够三行，看看换行是否真的落在 46 字节内
-    let long = format!("\\c(4){sentence}\\c(0)这是一句用来检验换行逻辑的中文测试文本，长度应当超过一行。");
+    let long =
+        format!("\\c(4){sentence}\\c(0)这是一句用来检验换行逻辑的中文测试文本，长度应当超过一行。");
     let lines = wrap(&long, LINE_BYTES);
     println!("\n正文切行（每行 <= {LINE_BYTES} 字节）:");
     for (i, l) in lines.iter().enumerate() {
-        println!(
-            "  行{}: {:>2} 字节  {:?}",
-            i + 1,
-            l.used_bytes,
-            l.text()
-        );
+        println!("  行{}: {:>2} 字节  {:?}", i + 1, l.used_bytes, l.text());
     }
 
     let mut canvas = Canvas::filled(640, 480, [16, 16, 24, 255]);
@@ -111,10 +113,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "天地玄黄宇宙洪荒日月盈昃".to_string(),
         "……不过，虽说天使队受人嘱目是理所当然的，".to_string(),
     ];
-    let sheet_lines: Vec<_> = rows
-        .iter()
-        .flat_map(|r| wrap(r, 0))
-        .collect();
+    let sheet_lines: Vec<_> = rows.iter().flat_map(|r| wrap(r, 0)).collect();
     let mut sheet = Canvas::filled(520, 40 + sheet_lines.len() as u32 * 26, [0, 0, 0, 255]);
     draw_lines(&mut sheet, &font, &sheet_lines, (10, 12), 26, 1, 1.0);
     save(&sheet, "charset_sheet.png")?;

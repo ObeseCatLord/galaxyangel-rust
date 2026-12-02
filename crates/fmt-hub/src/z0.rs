@@ -195,9 +195,7 @@ mod tests {
     /// 大尺寸样本：证明 `+0x02` 必须按 4 字节读（docs/02 §4.3）。
     #[test]
     fn parse_over_64k_header() {
-        let hdr = [
-            0x5A, 0x30, 0x00, 0x01, 0x4A, 0x5A, 0xCB, 0x73, 0x9F, 0xFD,
-        ];
+        let hdr = [0x5A, 0x30, 0x00, 0x01, 0x4A, 0x5A, 0xCB, 0x73, 0x9F, 0xFD];
         let h = Z0Header::parse(&hdr).expect("应当解析成功");
         // 若把 +0x02 当 u16 读会得到 0
         assert_eq!(h.original_size, 84570);

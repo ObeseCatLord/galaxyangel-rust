@@ -63,6 +63,18 @@ fn main() -> ExitCode {
         return headless(ui, order);
     }
 
+    // `--dump-window KEY`：把单个窗口导出成 PNG（调试用，不开窗）
+    if let Some(idx) = args.iter().position(|a| a == "--dump-window") {
+        let key = match args.get(idx + 1) {
+            Some(k) => k.clone(),
+            None => {
+                eprintln!("--dump-window 需要一个窗口键，例如 BS_WIN");
+                return ExitCode::FAILURE;
+            }
+        };
+        return dump_window(&key);
+    }
+
     // `--adv`：跑真脚本，显示真台词（M3 整合模式）
     if args.iter().any(|a| a == "--adv") {
         let script = args
@@ -561,7 +573,55 @@ fn windowed_ui(hide: &[String], order: ui_layout::DrawOrder) -> ExitCode {
     }
 }
 
-/// 在容器里按 hash 找一份 `.scn` 并解析。
+/// `--dump-window KEY`：把单个 UI 窗口导出成 PNG，用于离线分析像素分布。
+///
+/// 为什么需要：一张 T32 里可能画着多个逻辑部件（例如 `BS_WIN` 的右上角
+/// 带着 `PREVIOUS MESSAGE` 标题）。要分别控制显示就得先知道各部件的确切矩形，
+/// 而肉眼量截图不可靠。这个模式把原始像素导出来，再用脚本量。
+fn dump_window(key: &str) -> ExitCode {
+    let report = match load_windows(ui_layout::DrawOrder::Layered) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("加载 UI 窗口失败：{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let Some(w) = report.windows.iter().find(|w| w.key == key) else {
+        eprintln!("没有窗口键 {key}。可用的：");
+        for w in &report.windows {
+            eprintln!("  {}", w.key);
+        }
+        return ExitCode::FAILURE;
+    };
+
+    let h = w.texture.header;
+    let out_dir = std::path::Path::new("target/window_dump");
+    if let Err(e) = std::fs::create_dir_all(out_dir) {
+        eprintln!("建目录失败：{e}");
+        return ExitCode::FAILURE;
+    }
+    let path = out_dir.join(format!("{key}.png"));
+    if let Err(e) = fmt_font::png::write_rgba(
+        &path,
+        &w.texture.surface.pixels,
+        w.texture.surface.width,
+        w.texture.surface.height,
+    ) {
+        eprintln!("写 PNG 失败：{e}");
+        return ExitCode::FAILURE;
+    }
+    println!(
+        "已导出 {key}: {} ({}x{}) pos=({},{}) -> {}",
+        w.texture.name,
+        h.width,
+        h.height,
+        h.pos_x,
+        h.pos_y,
+        path.display()
+    );
+    ExitCode::SUCCESS
+}
+
 fn load_script_by_hash(hash: u32) -> Result<scn_parser::Script, String> {
     use std::io::Read;
     let dir = fmt_hub::data_dir();
@@ -693,7 +753,18 @@ fn windowed_adv(script: Option<&str>, mode: adv_text::GameMode) -> ExitCode {
             for key in &hidden {
                 layout.set_visible(key, false);
             }
-            println!("  常驻窗口: {}", mode.ambient_windows().join(" / "));
+            // `BS_WIN` 是特例：底板不该常驻（会糊住画面），但它右上角烧着
+            // `PREVIOUS MESSAGE` 标题 —— 那个是 ADV 界面的一部分。
+            // 所以显示它，但只裁剪出标题那一块（矩形由像素量出来，见 adv_text）。
+            // TODO(lead): 这是"从像素反推"的临时办法。正确做法是在 IDA 里确认
+            // 原版是否有独立的 PREVIOUS MESSAGE 对象。见 docs/22-UI分层细化.md §2。
+            if layout.set_visible("BS_WIN", true) {
+                layout.set_clip("BS_WIN", Some(adv_text::BS_WIN_TITLE_RECT));
+            }
+            println!(
+                "  常驻窗口: {}（+ BS_WIN 的 PREVIOUS MESSAGE 标题条）",
+                mode.ambient_windows().join(" / ")
+            );
             let mut sprites = layout.sprites();
 
             // 文字层：画在所有窗口最上层

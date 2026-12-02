@@ -70,7 +70,7 @@ pub mod layout;
 pub mod png;
 pub mod render;
 
-pub use font::{FontError, GlyphBitmap, SystemFont, BODY_CELL_HEIGHT, BIG_CELL_HEIGHT};
+pub use font::{FontError, GlyphBitmap, SystemFont, BIG_CELL_HEIGHT, BODY_CELL_HEIGHT};
 pub use layout::{
     byte_width, is_kinsoku, is_kinsoku_run, line_width, wrap, wrap_to_strings, Escape, Line,
     TextRun, BODY_LINES, BODY_LINE_COUNT, BODY_LINE_HEIGHT, BODY_X, BODY_Y, FONT_COLORS, KINSOKU,

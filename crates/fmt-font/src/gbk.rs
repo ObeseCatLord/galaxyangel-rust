@@ -258,13 +258,7 @@ mod tests {
     #[test]
     fn ascii_is_one_byte_and_dbcs_is_two() {
         assert_eq!(next(b"A"), Decoded::Char { ch: 'A', len: 1 });
-        assert_eq!(
-            next(&[0xD6, 0xD0]),
-            Decoded::Char {
-                ch: '中',
-                len: 2
-            }
-        );
+        assert_eq!(next(&[0xD6, 0xD0]), Decoded::Char { ch: '中', len: 2 });
     }
 
     #[test]

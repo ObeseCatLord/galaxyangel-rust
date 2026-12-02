@@ -130,11 +130,7 @@ mod tests {
             let meta = archive.meta(entry).expect("读元信息失败");
             let bytes = read_streaming(&archive, entry, 512);
 
-            assert_eq!(
-                bytes.len() as u64,
-                meta.logical_size(),
-                "第 {i} 条长度不符"
-            );
+            assert_eq!(bytes.len() as u64, meta.logical_size(), "第 {i} 条长度不符");
             match meta.storage {
                 Storage::Z0 { .. } => z0_count += 1,
                 Storage::Raw => raw_count += 1,
@@ -499,8 +495,7 @@ mod tests {
     /// 放在 `target/test-tmp/` 下既稳定，也符合「只在工作区内写文件」的约束，
     /// 且 `target/` 已在 `.gitignore` 中。
     fn scratch_dir(tag: &str) -> std::path::PathBuf {
-        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/test-tmp");
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-tmp");
         let dir = base.join(format!("{}_{}", tag, std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("建临时目录");

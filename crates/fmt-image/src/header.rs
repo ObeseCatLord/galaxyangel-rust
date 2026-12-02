@@ -213,9 +213,7 @@ impl Header {
             };
             (bpp, Some(bits), read_u32_le(data, 0x24)?)
         } else {
-            let bpp = kind
-                .fixed_bytes_per_pixel()
-                .expect("T32 家族位深固定");
+            let bpp = kind.fixed_bytes_per_pixel().expect("T32 家族位深固定");
             (bpp, None, 0)
         };
 
@@ -269,12 +267,7 @@ impl Header {
 
     /// 遍历分块（零拷贝）。偏移表的位置与大小已在 [`Header::parse`] 校验过。
     pub fn tiles<'a>(&self, data: &'a [u8]) -> Tiles<'a> {
-        Tiles::new(
-            data,
-            self.table_offset,
-            self.parts,
-            self.bytes_per_pixel,
-        )
+        Tiles::new(data, self.table_offset, self.parts, self.bytes_per_pixel)
     }
 }
 
@@ -293,15 +286,15 @@ pub fn sniff(data: &[u8]) -> Option<ImageKind> {
 
 /// 读小端 `u32`，越界返回 [`ImageError::TooShort`]（**不 panic**）。
 pub(crate) fn read_u32_le(data: &[u8], offset: usize) -> Result<u32, ImageError> {
-    let end = offset.checked_add(4).ok_or(ImageError::ArithmeticOverflow {
-        what: "u32 读取位置",
-    })?;
-    let bytes = data
-        .get(offset..end)
-        .ok_or(ImageError::TooShort {
-            need: end,
-            got: data.len(),
+    let end = offset
+        .checked_add(4)
+        .ok_or(ImageError::ArithmeticOverflow {
+            what: "u32 读取位置",
         })?;
+    let bytes = data.get(offset..end).ok_or(ImageError::TooShort {
+        need: end,
+        got: data.len(),
+    })?;
     let mut b = [0u8; 4];
     b.copy_from_slice(bytes);
     Ok(u32::from_le_bytes(b))

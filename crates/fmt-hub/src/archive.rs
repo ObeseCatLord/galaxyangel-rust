@@ -346,7 +346,10 @@ impl HubArchive {
         let meta = self.meta(entry)?;
         match meta.storage {
             Storage::Raw => Ok(entry.size as u64),
-            Storage::Z0 { original_size, crc32 } => {
+            Storage::Z0 {
+                original_size,
+                crc32,
+            } => {
                 let mut r = self.open_reader(entry)?;
                 let mut crc = crate::crc32::Crc32::new();
                 let mut buf = [0u8; 8192];
@@ -662,8 +665,22 @@ mod tests {
         let bytes = index_bytes(&[(0x0F394F1E, 0, 418), (0x12C2BB3D, 0x1A2, 626)]);
         let e = parse_index(&bytes).expect("应当解析成功");
         assert_eq!(e.len(), 2);
-        assert_eq!(e[0], Entry { hash: 0x0F394F1E, offset: 0, size: 418 });
-        assert_eq!(e[1], Entry { hash: 0x12C2BB3D, offset: 0x1A2, size: 626 });
+        assert_eq!(
+            e[0],
+            Entry {
+                hash: 0x0F394F1E,
+                offset: 0,
+                size: 418
+            }
+        );
+        assert_eq!(
+            e[1],
+            Entry {
+                hash: 0x12C2BB3D,
+                offset: 0x1A2,
+                size: 626
+            }
+        );
     }
 
     #[test]
@@ -698,21 +715,35 @@ mod tests {
 
     #[test]
     fn empty_index_ok() {
-        assert!(parse_index(&index_bytes(&[])).expect("空索引合法").is_empty());
+        assert!(parse_index(&index_bytes(&[]))
+            .expect("空索引合法")
+            .is_empty());
     }
 
     #[test]
     fn volume_and_local_split() {
-        let e = Entry { hash: 0, offset: (9 << 28) | 0x0123_4567, size: 0 };
+        let e = Entry {
+            hash: 0,
+            offset: (9 << 28) | 0x0123_4567,
+            size: 0,
+        };
         assert_eq!(e.volume(), 9);
         assert_eq!(e.local_offset(), 0x0123_4567);
 
-        let e0 = Entry { hash: 0, offset: 0x0123_4567, size: 0 };
+        let e0 = Entry {
+            hash: 0,
+            offset: 0x0123_4567,
+            size: 0,
+        };
         assert_eq!(e0.volume(), 0);
         assert_eq!(e0.local_offset(), 0x0123_4567);
 
         // 卷号 10（将来可能出现的 p10）也必须正确，不能写死 0..=9
-        let e10 = Entry { hash: 0, offset: (10 << 28) | 0x0FFF_FFFF, size: 0 };
+        let e10 = Entry {
+            hash: 0,
+            offset: (10 << 28) | 0x0FFF_FFFF,
+            size: 0,
+        };
         assert_eq!(e10.volume(), 10);
         assert_eq!(e10.local_offset(), 0x0FFF_FFFF);
     }

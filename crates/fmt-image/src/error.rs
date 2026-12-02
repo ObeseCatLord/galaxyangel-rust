@@ -114,7 +114,11 @@ impl fmt::Display for ImageError {
             ),
             Self::NoParts => write!(f, "分块数 parts = 0，PC 版不会出现（最小值 1）"),
             Self::BadDimensions { width, height } => {
-                write!(f, "宽高非法：{width}×{height}（要求 1..={}）", crate::header::MAX_SIDE)
+                write!(
+                    f,
+                    "宽高非法：{width}×{height}（要求 1..={}）",
+                    crate::header::MAX_SIDE
+                )
             }
             Self::TooLarge {
                 width,
@@ -136,11 +140,7 @@ impl fmt::Display for ImageError {
                 f,
                 "分块偏移表越界：表在 0x{table_offset:X}，需要 {need} 字节，数据只有 {len} 字节"
             ),
-            Self::BlockHeaderOutOfRange {
-                index,
-                offset,
-                len,
-            } => write!(
+            Self::BlockHeaderOutOfRange { index, offset, len } => write!(
                 f,
                 "第 {index} 块的 16 字节目录项越界：块偏移 0x{offset:X}，数据只有 {len} 字节"
             ),

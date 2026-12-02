@@ -482,6 +482,12 @@ pub struct UiWindow {
     pub rect: fmt_image::Header,
     /// 是否参与绘制
     pub visible: bool,
+    /// 只显示贴图内的一块 `(src_x, src_y, src_w, src_h)`（贴图像素坐标）。
+    ///
+    /// `None` = 显示整张。用于"一张 T32 里有多个逻辑部件"的情况，
+    /// 例如 `BS_WIN` 的右上角 `PREVIOUS MESSAGE` 标题
+    /// （见 `docs/22-UI分层细化.md` 与 [`crate::adv_text::BS_WIN_TITLE_RECT`]）。
+    pub clip: Option<(u32, u32, u32, u32)>,
 }
 
 impl UiWindow {
@@ -564,6 +570,7 @@ impl UiLayout {
                 texture,
                 rect,
                 visible: true,
+                clip: None,
             });
         }
         Self {
@@ -587,8 +594,39 @@ impl UiLayout {
         self.windows
             .iter()
             .filter(|w| w.visible)
-            .map(|w| rt_gfx::SpriteDraw::new(w.texture, w.rect.pos_x as f32, w.rect.pos_y as f32))
+            .map(|w| {
+                let (dx, dy) = (w.rect.pos_x as f32, w.rect.pos_y as f32);
+                // 有裁剪就只画贴图内的一块，但**绘制区域也相应缩小**，
+                // 位置按裁剪块在原窗口内的偏移平移。
+                // 例如 `BS_WIN` 只显示 `PREVIOUS MESSAGE`：
+                //   clip = (390, 0, 133, 15)  →  画在 (61+390, 7+0)，尺寸 133×15。
+                // 见 `docs/22-UI分层细化.md`。
+                match w.clip {
+                    Some((sx, sy, sw, sh)) => rt_gfx::SpriteDraw::clipped(
+                        w.texture,
+                        dx + sx as f32,
+                        dy + sy as f32,
+                        (sw, sh),
+                        (sx, sy, sw, sh),
+                        (w.rect.width, w.rect.height),
+                    ),
+                    None => rt_gfx::SpriteDraw::new(w.texture, dx, dy),
+                }
+            })
             .collect()
+    }
+
+    /// 把某个窗口裁剪成只显示贴图内的一块（源码游戏像素坐标）。
+    ///
+    /// `None` 恢复整窗显示。键不存在时返回 `false`（不 panic）。
+    pub fn set_clip(&mut self, key: &str, clip: Option<(u32, u32, u32, u32)>) -> bool {
+        match self.windows.iter_mut().find(|w| w.key == key) {
+            Some(w) => {
+                w.clip = clip;
+                true
+            }
+            None => false,
+        }
     }
 
     /// 显示 / 隐藏一个窗口。键不存在时返回 `false`（不 panic）。
@@ -954,6 +992,7 @@ mod tests {
                     texture: TextureId(0),
                     rect: w.texture.header,
                     visible: true,
+                    clip: None,
                 })
                 .collect(),
             missing: report.missing,

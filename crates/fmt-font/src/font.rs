@@ -74,7 +74,10 @@ impl std::fmt::Display for FontError {
                 write!(f, "{} 不是可解析的 TTF/OTF 字体", path.display())
             }
             Self::DegenerateMetrics { height } => {
-                write!(f, "字体度量退化（ascent - descent = {height}），无法校准单元格高度")
+                write!(
+                    f,
+                    "字体度量退化（ascent - descent = {height}），无法校准单元格高度"
+                )
             }
         }
     }
@@ -171,9 +174,8 @@ impl SystemFont {
     }
 
     fn from_vec(data: Vec<u8>, path: PathBuf, cell_height: f32) -> Result<Self, FontError> {
-        let font = FontVec::try_from_vec(data).map_err(|_| FontError::InvalidFont {
-            path: path.clone(),
-        })?;
+        let font = FontVec::try_from_vec(data)
+            .map_err(|_| FontError::InvalidFont { path: path.clone() })?;
 
         // 先在任何 scale 下量出「单元格高 : em」的比值，再反解。
         // 直接用 units_per_em 也行，但 height_unscaled 才是 ab_glyph 真正用于
@@ -518,8 +520,16 @@ mod tests {
 
         // 几何必须**逐像素一致**：超采样只影响覆盖率，不影响位置与尺寸。
         // （这是 rasterize_at 里「1 倍定几何、高分给覆盖率」的契约。）
-        assert_eq!((plain.width, plain.height), (ss4.width, ss4.height), "超采样改变了位图尺寸");
-        assert_eq!((plain.left, plain.top), (ss4.left, ss4.top), "超采样改变了字形位置");
+        assert_eq!(
+            (plain.width, plain.height),
+            (ss4.width, ss4.height),
+            "超采样改变了位图尺寸"
+        );
+        assert_eq!(
+            (plain.left, plain.top),
+            (ss4.left, ss4.top),
+            "超采样改变了字形位置"
+        );
         // 覆盖率分布应当更丰富（中间灰阶更多）
         let distinct = |b: &GlyphBitmap| {
             let mut seen = [false; 256];
@@ -557,8 +567,8 @@ mod tests {
 
     #[test]
     fn garbage_bytes_report_invalid_font() {
-        let err = SystemFont::from_bytes(vec![0u8; 64], BODY_CELL_HEIGHT)
-            .expect_err("垃圾字节应报错");
+        let err =
+            SystemFont::from_bytes(vec![0u8; 64], BODY_CELL_HEIGHT).expect_err("垃圾字节应报错");
         assert!(matches!(err, FontError::InvalidFont { .. }));
     }
 
@@ -569,6 +579,9 @@ mod tests {
         let big = SystemFont::load(&path, BIG_CELL_HEIGHT).expect("加载大号");
         assert!(big.is_calibrated_to(BIG_CELL_HEIGHT));
         let ratio = big.scale().y / small.scale().y;
-        assert!((ratio - 2.0).abs() < 0.05, "40px 应是 20px 的两倍，实为 {ratio}");
+        assert!(
+            (ratio - 2.0).abs() < 0.05,
+            "40px 应是 20px 的两倍，实为 {ratio}"
+        );
     }
 }

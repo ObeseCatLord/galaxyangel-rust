@@ -476,9 +476,16 @@ mod tests {
             0xCA, 0xC7, 0xC0, 0xED, 0xCB, 0xF9, 0xB5, 0xB1, 0xC8, 0xBB, 0xB5, 0xC4, 0xA3, 0xAC,
         ];
         let (text, _) = crate::gbk::decode_script_text(raw);
-        assert_eq!(byte_width(&text), raw.len(), "字节宽度必须等于原始 GBK 长度");
+        assert_eq!(
+            byte_width(&text),
+            raw.len(),
+            "字节宽度必须等于原始 GBK 长度"
+        );
         assert_eq!(std::mem::size_of_val(text.as_str()), text.len());
-        assert!(text.len() > raw.len(), "UTF-8 内存长度确实比 GBK 长（3 vs 2）");
+        assert!(
+            text.len() > raw.len(),
+            "UTF-8 内存长度确实比 GBK 长（3 vs 2）"
+        );
     }
 
     #[test]
@@ -618,7 +625,11 @@ mod tests {
         let text = "ABC中文DEF".repeat(10);
         let lines = wrap(&text, LINE_BYTES);
         for line in &lines {
-            assert!(line.used_bytes <= LINE_BYTES, "行宽 {} 超限", line.used_bytes);
+            assert!(
+                line.used_bytes <= LINE_BYTES,
+                "行宽 {} 超限",
+                line.used_bytes
+            );
         }
         let joined: String = lines.iter().map(|l| l.text()).collect();
         assert_eq!(joined, text);
@@ -767,7 +778,13 @@ mod tests {
         assert_eq!(text, "中A文");
         assert_eq!(offsets, vec![0, 2, 3]);
         // 用偏移取回原始字节
-        assert_eq!(&raw[offsets[0] as usize..offsets[0] as usize + 2], &[0xD6, 0xD0]);
-        assert_eq!(&raw[offsets[2] as usize..offsets[2] as usize + 2], &[0xCE, 0xC4]);
+        assert_eq!(
+            &raw[offsets[0] as usize..offsets[0] as usize + 2],
+            &[0xD6, 0xD0]
+        );
+        assert_eq!(
+            &raw[offsets[2] as usize..offsets[2] as usize + 2],
+            &[0xCE, 0xC4]
+        );
     }
 }

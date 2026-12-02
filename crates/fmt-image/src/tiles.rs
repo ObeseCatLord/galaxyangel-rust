@@ -117,20 +117,21 @@ fn parse_tile(
             (index as usize)
                 .checked_mul(4)
                 .ok_or(ImageError::ArithmeticOverflow {
-                    what: "偏移表下标",
+                    what: "偏移表下标"
                 })?,
         )
         .ok_or(ImageError::ArithmeticOverflow {
-            what: "偏移表位置",
+            what: "偏移表位置"
         })?;
 
     let offset = read_u32_le(data, ptr_at)?;
     let header_at = offset as usize;
-    let header_end = header_at
-        .checked_add(BLOCK_HEADER_LEN)
-        .ok_or(ImageError::ArithmeticOverflow {
-            what: "块目录项终点",
-        })?;
+    let header_end =
+        header_at
+            .checked_add(BLOCK_HEADER_LEN)
+            .ok_or(ImageError::ArithmeticOverflow {
+                what: "块目录项终点",
+            })?;
     if header_end > data.len() {
         return Err(ImageError::BlockHeaderOutOfRange {
             index,
@@ -160,14 +161,18 @@ fn parse_tile(
     // pitch = (w * bpp + 3) & !3 —— 四格式共用（docs/03 §8.3）
     let row_bytes = (width as usize)
         .checked_mul(bpp)
-        .ok_or(ImageError::ArithmeticOverflow { what: "行宽 w*bpp" })?;
+        .ok_or(ImageError::ArithmeticOverflow {
+            what: "行宽 w*bpp"
+        })?;
     let pitch = row_bytes
         .checked_add(3)
         .ok_or(ImageError::ArithmeticOverflow { what: "行距 +3" })?
         & !3usize;
     let need = pitch
         .checked_mul(height as usize)
-        .ok_or(ImageError::ArithmeticOverflow { what: "像素总量 pitch*h" })?;
+        .ok_or(ImageError::ArithmeticOverflow {
+            what: "像素总量 pitch*h",
+        })?;
 
     let start = header_end;
     let end = start

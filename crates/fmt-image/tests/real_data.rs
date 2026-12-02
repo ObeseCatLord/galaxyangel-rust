@@ -40,7 +40,12 @@ fn key_of(kind: ImageKind, color_bits: Option<u32>) -> (ImageKind, u32) {
     (kind, color_bits.unwrap_or(0))
 }
 
-fn same_key(kind: ImageKind, bits: Option<u32>, want_kind: ImageKind, want_bits: Option<u32>) -> bool {
+fn same_key(
+    kind: ImageKind,
+    bits: Option<u32>,
+    want_kind: ImageKind,
+    want_bits: Option<u32>,
+) -> bool {
     kind == want_kind && bits == want_bits
 }
 
@@ -143,7 +148,8 @@ fn assert_layout(header: &Header, data: &[u8], ctx: &str) {
             "{ctx}: 第 {i} 块像素长度与 pitch*h 不符"
         );
         assert_eq!(tile.pitch % 4, 0, "{ctx}: 第 {i} 块行距未 4 字节对齐");
-        let expect_end = u64::from(tile.offset) + BLOCK_HEADER_LEN as u64 + tile.pixels.len() as u64;
+        let expect_end =
+            u64::from(tile.offset) + BLOCK_HEADER_LEN as u64 + tile.pixels.len() as u64;
         assert_eq!(tile.end(), expect_end, "{ctx}: 第 {i} 块终点计算不一致");
         max_end = max_end.max(tile.end());
     }
@@ -186,7 +192,11 @@ fn magic_distribution_matches_spec() {
     }
     println!("  非贴图 : {other}");
 
-    assert_eq!(counts.get(&ImageKind::T32).copied(), Some(1987), "T32  条数");
+    assert_eq!(
+        counts.get(&ImageKind::T32).copied(),
+        Some(1987),
+        "T32  条数"
+    );
     assert_eq!(
         counts.get(&ImageKind::T32_4444).copied(),
         Some(1064),
@@ -249,13 +259,20 @@ fn decodes_at_least_ten_real_textures() {
     for s in samples() {
         let img = Surface::decode(&s.payload)
             .unwrap_or_else(|e| panic!("gadat{:03}/{:08X} 解码失败: {e}", s.pak, s.hash));
-        assert!(img.width > 0 && img.width < 4096, "宽度不合理: {}", img.width);
+        assert!(
+            img.width > 0 && img.width < 4096,
+            "宽度不合理: {}",
+            img.width
+        );
         assert!(
             img.height > 0 && img.height < 4096,
             "高度不合理: {}",
             img.height
         );
-        assert_eq!(img.pixels.len(), img.width as usize * img.height as usize * 4);
+        assert_eq!(
+            img.pixels.len(),
+            img.width as usize * img.height as usize * 4
+        );
         decoded += 1;
         by_kind
             .entry(key_of(s.kind, s.color_bits))
@@ -299,7 +316,9 @@ fn sampled_entries_decode_and_layout_is_exact() {
         let ctx = format!("gadat{:03}/{:08X}", s.pak, s.hash);
         let header = Header::parse(&s.payload).unwrap_or_else(|e| panic!("{ctx} 头部失败: {e}"));
         assert_eq!(
-            header.pixel_format(DecodeOptions::default()).bytes_per_pixel(),
+            header
+                .pixel_format(DecodeOptions::default())
+                .bytes_per_pixel(),
             header.bytes_per_pixel
         );
         assert_layout(&header, &s.payload, &ctx);
@@ -320,7 +339,10 @@ fn sampled_entries_decode_and_layout_is_exact() {
         }
     }
 
-    println!("结构 + 解码校验 {} 条，共 {total_pixels} 像素", samples().len());
+    println!(
+        "结构 + 解码校验 {} 条，共 {total_pixels} 像素",
+        samples().len()
+    );
     for ((kind, bits), (n, desc)) in &per_key {
         println!(
             "  {} cb={} : {n} 条（例：{desc}）",
@@ -579,9 +601,7 @@ fn tbm16_bit_structure_is_three_5bit_channels() {
         println!("  （没有唯一的同尺寸 TBM 24bpp 对照图，跳过通道顺序验证）");
         return;
     };
-    println!(
-        "  3×3「字段 × 通道」吻合率（{pairs} 对唯一同尺寸对照，{sampled} 像素）："
-    );
+    println!("  3×3「字段 × 通道」吻合率（{pairs} 对唯一同尺寸对照，{sampled} 像素）：");
     println!("      字段\\通道        R        G        B");
     for (i, name) in ["高 15-11", "中 10-06", "低 04-00"].iter().enumerate() {
         let row = matrix[i];
@@ -691,7 +711,8 @@ fn field_channel_matrix() -> Option<([[f64; 3]; 3], usize, u64)> {
         for tile in header.tiles(&s16.payload) {
             let Ok(tile) = tile else { continue };
             for row in 0..tile.height as usize {
-                let line = &tile.pixels[row * tile.pitch..row * tile.pitch + tile.width as usize * 2];
+                let line =
+                    &tile.pixels[row * tile.pitch..row * tile.pitch + tile.width as usize * 2];
                 for (i, b) in line.chunks_exact(2).enumerate() {
                     let v = u16::from_le_bytes([b[0], b[1]]);
                     let x = tile.x as u32 + i as u32;
@@ -821,11 +842,8 @@ fn tbm16_a1_alpha_is_binary() {
     let Some(s) = first_of(ImageKind::Tbm, Some(16)) else {
         return;
     };
-    let img = Surface::decode_with(
-        &s.payload,
-        DecodeOptions::with_tbm16(Tbm16Layout::A1R5G5B5),
-    )
-    .unwrap();
+    let img =
+        Surface::decode_with(&s.payload, DecodeOptions::with_tbm16(Tbm16Layout::A1R5G5B5)).unwrap();
     let mut unique: Vec<u8> = img.pixels.chunks_exact(4).map(|p| p[3]).collect();
     unique.sort_unstable();
     unique.dedup();
@@ -839,11 +857,8 @@ fn tbm16_rgb555_is_fully_opaque() {
     let Some(s) = first_of(ImageKind::Tbm, Some(16)) else {
         return;
     };
-    let img = Surface::decode_with(
-        &s.payload,
-        DecodeOptions::with_tbm16(Tbm16Layout::Rgb555),
-    )
-    .unwrap();
+    let img =
+        Surface::decode_with(&s.payload, DecodeOptions::with_tbm16(Tbm16Layout::Rgb555)).unwrap();
     assert!(img.is_opaque(), "Rgb555 没有 alpha 通道，应全不透");
 }
 
@@ -877,7 +892,11 @@ fn find_entry(pak: u32, hash: u32) -> Sample {
 /// 通道最大差值。
 fn max_diff(a: &[u8], b: &[u8]) -> u8 {
     assert_eq!(a.len(), b.len(), "像素个数不一致");
-    a.iter().zip(b).map(|(x, y)| x.abs_diff(*y)).max().unwrap_or(0)
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| x.abs_diff(*y))
+        .max()
+        .unwrap_or(0)
 }
 
 #[test]
@@ -919,14 +938,8 @@ fn matches_reference_png_1555() {
     println!("  与参考的最大通道差 = {diff}（位扩展方式差异 ≤ 7）");
     assert!(diff <= 7, "1555 与参考 PNG 的最大通道差 {diff} > 7");
     assert_eq!(
-        img.pixels
-            .chunks_exact(4)
-            .map(|p| p[3])
-            .collect::<Vec<_>>(),
-        png.pixels
-            .chunks_exact(4)
-            .map(|p| p[3])
-            .collect::<Vec<_>>(),
+        img.pixels.chunks_exact(4).map(|p| p[3]).collect::<Vec<_>>(),
+        png.pixels.chunks_exact(4).map(|p| p[3]).collect::<Vec<_>>(),
         "1555 的 alpha 必须与参考完全一致"
     );
 }
@@ -990,7 +1003,8 @@ fn full_scan_all_textures_decode() {
                 for tile in header.tiles(&data) {
                     let tile = tile.expect("块");
                     for row in 0..tile.height as usize {
-                        let line = &tile.pixels[row * tile.pitch..row * tile.pitch + tile.width as usize * 2];
+                        let line = &tile.pixels
+                            [row * tile.pitch..row * tile.pitch + tile.width as usize * 2];
                         for b in line.chunks_exact(2) {
                             let v = u16::from_le_bytes([b[0], b[1]]);
                             tbm16_words += 1;
