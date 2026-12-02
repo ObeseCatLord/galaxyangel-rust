@@ -70,7 +70,14 @@ fn main() -> ExitCode {
             .position(|a| a == "--script")
             .and_then(|i| args.get(i + 1))
             .cloned();
-        return windowed_adv(script.as_deref());
+        // `--mode story|shipwalk`：游戏有四个模式（docs/21），默认剧情
+        let mode = args
+            .iter()
+            .position(|a| a == "--mode")
+            .and_then(|i| args.get(i + 1))
+            .and_then(|s| adv_text::GameMode::parse(s))
+            .unwrap_or_default();
+        return windowed_adv(script.as_deref(), mode);
     }
 
     if ui {
@@ -94,7 +101,11 @@ fn print_help() {
     println!("                 不开窗，加载全部 10 个窗口并打印实际矩形（含断言核对）");
     println!("  --adv          开窗，跑真脚本并显示真台词（M3 整合模式）");
     println!("  --adv --script HASH");
-    println!("                 指定脚本的容器 hash（十六进制）；默认取第一个能跑的");
+    println!("                 指定脚本的容器 hash（十六进制）；默认取一份已知的");
+    println!("  --adv --mode story|shipwalk|battle|cutscene");
+    println!("                 游戏模式（默认 story）。不同模式显示不同的 UI 窗口集。");
+    println!("                 story   = 对话框 + 立绘框");
+    println!("                 shipwalk = 再加地点/时间 HUD（舰内游走）");
     println!("  -h, --help     显示本帮助");
     println!();
     println!("窗口模式下按 Esc 退出。");
@@ -586,9 +597,14 @@ fn pick_script(want: Option<&str>) -> Result<(u32, scn_parser::Script), String> 
 }
 
 /// `--adv` 模式：真 UI + 真脚本 + 真台词。
-fn windowed_adv(script: Option<&str>) -> ExitCode {
+fn windowed_adv(script: Option<&str>, mode: adv_text::GameMode) -> ExitCode {
     println!("=== GA 桌面壳 · ADV 实景（M3 整合）===");
     println!("资源目录: {}", fmt_hub::data_dir().display());
+    println!(
+        "模式: {}（{} 个常驻窗口）",
+        mode.as_str(),
+        mode.ambient_windows().len()
+    );
 
     // 1) 脚本
     let (hash, parsed) = match pick_script(script) {
@@ -666,17 +682,18 @@ fn windowed_adv(script: Option<&str>) -> ExitCode {
                 return Vec::new();
             };
             let mut layout = ui_layout::UiLayout::from_report(report, renderer);
-            // ADV 普通对话只显示常驻层；模态窗（BS_WIN/TELOP_WIN/ITEM_WIN/SEL_WIN*）
-            // 遮住大半个屏幕，不该在这个场景出现。
+            // 按游戏模式选择常驻窗口（docs/21）。模态窗（BS_WIN/TELOP_WIN/ITEM_WIN/SEL_WIN*）
+            // 遮住大半个屏幕，只在特定操作时弹出，不该常驻。
             let mut hidden = Vec::new();
             for w in &layout.windows {
-                if !adv_text::is_ambient(&w.key) {
+                if !mode.shows(&w.key) {
                     hidden.push(w.key.clone());
                 }
             }
             for key in &hidden {
                 layout.set_visible(key, false);
             }
+            println!("  常驻窗口: {}", mode.ambient_windows().join(" / "));
             let mut sprites = layout.sprites();
 
             // 文字层：画在所有窗口最上层

@@ -34,6 +34,13 @@ notes = '''
 实测（m3-ui）：TIME_WIN / SEMICOLON 只来自 map.tbl 的 ADV 段，
 其余 8 个来自 Adv.tbl。
 
+【重要】窗口显示条件按游戏模式划分（负责人 2026-12-03 说明）：
+游戏有四个模式：剧情 / 舰内游走(自由行动) / 战斗 / 过场动画。
+  story    : TALK_WIN, FACE_WIN
+  shipwalk : 上面 + PLACE_WIN, TIME_WIN, SEMICOLON（左上角那组 HUD）
+  battle / cutscene : 未逆向
+负责人原话：那个图层正常情况下不显示，只有舰内游走模式才显示。
+
 T32 头 priority 实测值（不能直接用于绘制排序）：
   ITEM_WIN/FACE_WIN 4352 | TALK_WIN/PLACE_WIN/SEL_WIN1/2 4368
   TIME_WIN 4384 | SEMICOLON 4385 | BS_WIN/TELOP_WIN 6400（全屏模态）

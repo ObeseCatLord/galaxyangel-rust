@@ -101,22 +101,78 @@ fn speaker_name(n: u32) -> String {
     format!("#{n}")
 }
 
-/// ADV 普通对话场景常驻显示的窗口（其余是模态窗，按需弹出）。
+/// 游戏的四个模式（负责人说明，见 `docs/21-游戏模式与状态机.md`）。
 ///
-/// 依据：
-/// - `TALK_WIN`：正文框，一直在
-/// - `FACE_WIN`：立绘框，有立绘时在
-/// - `PLACE_WIN`：地点条，进场景时显示几秒
-/// - `TIME_WIN` / `SEMICOLON`：时间显示
-///
-/// `BS_WIN` / `TELOP_WIN` 是 6400 优先级的**全屏模态**窗（实测 523×454 / 519×329），
-/// `ITEM_WIN` / `SEL_WIN1` / `SEL_WIN2` 是背包与选项窗，都不该常驻。
-pub const ADV_AMBIENT_WINDOWS: [&str; 5] =
-    ["TALK_WIN", "FACE_WIN", "PLACE_WIN", "TIME_WIN", "SEMICOLON"];
+/// 游戏不是"一条 ADV 线"，而是四种模式互相切换，共用同一套资源，
+/// 但 UI 布局、输入方式、渲染内容完全不同。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GameMode {
+    /// 剧情：ADV 对话推进。**默认模式。**
+    #[default]
+    Story,
+    /// 舰内游走（自由行动）：在舰船内部走动、触发事件。
+    ShipWalk,
+    /// 战斗。
+    Battle,
+    /// 过场动画。
+    Cutscene,
+}
 
-/// 该窗口键是否属于 ADV 常驻层。
+impl GameMode {
+    /// 该模式下常驻显示的 UI 窗口键。
+    ///
+    /// # 依据
+    ///
+    /// * `Story`：对话框 + 立绘框。负责人明确说"那个图层正常情况下不显示"，
+    ///   只有舰内游走模式才显示 —— 所以剧情模式**不含**地点/时间 HUD。
+    /// * `ShipWalk`：加上左上角那组 HUD（`PLACE_WIN` / `TIME_WIN` / `SEMICOLON`，
+    ///   三个位置相邻，都在 0-250 × 0-83 区域，很可能是一组）。
+    /// * `Battle` / `Cutscene`：窗口集**未逆向**，暂时返回空
+    ///   —— 宁可什么都不画，也不让全屏模态窗糊住画面。
+    ///
+    /// `BS_WIN` / `TELOP_WIN`（6400 优先级的全屏窗）和
+    /// `ITEM_WIN` / `SEL_WIN1` / `SEL_WIN2` 都是**按需弹出**的模态窗，
+    /// 不属于任何模式的常驻层。
+    pub fn ambient_windows(self) -> &'static [&'static str] {
+        match self {
+            Self::Story => &["TALK_WIN", "FACE_WIN"],
+            Self::ShipWalk => &["TALK_WIN", "FACE_WIN", "PLACE_WIN", "TIME_WIN", "SEMICOLON"],
+            Self::Battle | Self::Cutscene => &[],
+        }
+    }
+
+    /// 该窗口键是否属于本模式的常驻层。
+    pub fn shows(self, key: &str) -> bool {
+        self.ambient_windows().contains(&key)
+    }
+
+    /// 命令行名字。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Story => "story",
+            Self::ShipWalk => "shipwalk",
+            Self::Battle => "battle",
+            Self::Cutscene => "cutscene",
+        }
+    }
+
+    /// 从命令行名字解析。
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "story" | "adv" => Some(Self::Story),
+            "shipwalk" | "ship" | "walk" => Some(Self::ShipWalk),
+            "battle" => Some(Self::Battle),
+            "cutscene" | "movie" => Some(Self::Cutscene),
+            _ => None,
+        }
+    }
+}
+
+/// 该窗口键是否属于 ADV 常驻层（兼容旧调用）。
+///
+/// ⚠ 新代码请用 [`GameMode::shows`]，因为它区分模式。
 pub fn is_ambient(key: &str) -> bool {
-    ADV_AMBIENT_WINDOWS.contains(&key)
+    GameMode::Story.shows(key)
 }
 
 #[cfg(test)]
