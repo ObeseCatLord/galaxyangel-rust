@@ -62,4 +62,10 @@ Thumbs.db
 __pycache__/
 *.pyc
 .cargo/
+.cargohome/
 node_modules/
+
+# ── 沙箱期临时产物（见 docs/01 §3）──
+.probe
+.il_probe
+*.tmp

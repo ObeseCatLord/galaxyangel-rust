@@ -1,0 +1,9 @@
+[package]
+name = "asset-source"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "只读资源访问抽象层：容器解析在此层之下，上层只看到字节"
+
+[dependencies]
