@@ -141,9 +141,7 @@ impl Program {
                 // 保留**第一个**定义（`entry` 不覆盖）—— 引擎的 IIDX 是
                 // 键值流，后写会覆盖先写；但这里只有一个重复样本，无法判定，
                 // 取第一个并在 `VmStats` 里计数，不静默。
-                self.labels
-                    .entry(name.clone())
-                    .or_insert(self.code.len());
+                self.labels.entry(name.clone()).or_insert(self.code.len());
                 self.code.push(Addr {
                     instr: Instr::Label(name.clone()),
                     line: 0,
@@ -306,12 +304,35 @@ mod tests {
 
     #[test]
     fn gt_is_goto_and_lt_is_call() {
-        let sc = scene("IDS1:{\r\n>L0001\r\n<L0002\r\n:1000->IDS9999\r\n}/\r\n");
+        // `>` = goto（不压栈），`<` = call（压栈）
+        let sc = scene("IDS1:{\r\n>L0001\r\n<L0002\r\n}/\r\n");
         let p = Program::compile(&sc);
         assert!(matches!(p.code[0].instr, Instr::Goto { .. }));
         assert!(matches!(p.code[1].instr, Instr::Call { .. }));
-        // `:1000->IDS9999` 是标签行（以 `:` 开头），不是跳转
-        assert!(matches!(p.code[2].instr, Instr::Label(_)));
+    }
+
+    #[test]
+    fn label_line_is_a_label_not_a_jump() {
+        // 标签行以 `:` 开头：`:L0001`
+        let sc = scene("IDS1:{\r\n>L0001\r\n:L0001\r\nw1 = 1\r\n}/\r\n");
+        let p = Program::compile(&sc);
+        assert!(matches!(p.code[1].instr, Instr::Label(_)));
+        assert_eq!(p.labels.get("L0001"), Some(&1));
+    }
+
+    #[test]
+    fn label_with_non_alnum_chars_falls_back_to_raw() {
+        // 解析器只把 `:` 后**全是字母数字或下划线**的行当标签
+        // （见 `scn-parser` 的 `labels_include_non_l_forms`）。
+        // 真实数据里没有这种行（`Stmt::Raw` 只有裸 `/` 和 `\`+GBK 两类），
+        // 这里记录「不猜」的行为。
+        let sc = scene("IDS1:{\r\n:1000->IDS9999\r\n}/\r\n");
+        let p = Program::compile(&sc);
+        assert!(
+            matches!(p.code[0].instr, Instr::Raw(_)),
+            "含 `-` `>` 的「标签」应原样保留为 Raw，实际 {:?}",
+            p.code[0].instr
+        );
     }
 
     #[test]

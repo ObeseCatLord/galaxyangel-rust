@@ -1,0 +1,902 @@
+//! VM 语义单元测试。
+//!
+//! 每组测试对应任务书里的一条要求：
+//! 1. goto（`>Lxxxx`）
+//! 2. call / return（`<Lxxxx` 与裸 `/`）
+//! 3. 条件为真 / 为假（`[ cond ]{ }`）
+//! 4. 变量赋值（含复合赋值）
+//!
+//! 另外覆盖：跨场景跳转、跨文件跳转、多脚本装载、未知指令、
+//! 防御性上限（不 panic、不死循环）。
+//!
+//! # 脚本语法注意
+//!
+//! 真实 `.scn` 的条件块是**四行式**（`scn-parser` 的 `condition_block` 测试即此形态）：
+//!
+//! ```text
+//! [
+//! flg0791 == 1
+//! ]{
+//! ...
+//! }
+//! ```
+//!
+//! `[` 和 `]{` 都必须**独占一行** —— 写成 `[ cond ]{` 一行的话解析器认不出，
+//! 会落到 `Stmt::Raw`。本文件用 [`cond`] 生成正确形态，避免手写错。
+
+use rt_vm::{Action, Limits, Vm, VmError};
+
+/// 把脚本源码解析好交给 VM。
+fn vm_of(src: &str) -> Vm {
+    let script = scn_parser::parse(src).unwrap_or_else(|e| panic!("解析失败：{e}\n源码：\n{src}"));
+    Vm::new(script)
+}
+
+/// 生成一个**真实语法**的条件块。
+fn cond(expr: &str, body: &str) -> String {
+    format!("[\r\n{expr}\r\n]{{\r\n{body}}}\r\n")
+}
+
+/// 跑到结束，收集所有动作。
+fn run_all(vm: &mut Vm) -> Vec<Action> {
+    let mut out = Vec::new();
+    for _ in 0..10_000 {
+        match vm.step().expect("step 出错") {
+            Action::Exit => {
+                out.push(Action::Exit);
+                break;
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// 只取对白的文本行，便于断言。
+fn dialogues(actions: &[Action]) -> Vec<Vec<String>> {
+    actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Dialogue { lines, .. } => Some(lines.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+// ----------------------------------------------------------------------
+// 1. goto
+// ----------------------------------------------------------------------
+
+#[test]
+fn goto_skips_intervening_statements() {
+    let mut vm = vm_of(
+        "IDS0001:{\r\n\
+         @1(\r\n甲\r\n@@)\r\n\
+         >L0001\r\n\
+         @1(\r\n不该出现\r\n@@)\r\n\
+         :L0001\r\n\
+         @1(\r\n乙\r\n@@)\r\n\
+         \\Exit(0)\r\n\
+         }/\r\n",
+    );
+    vm.start("IDS0001").unwrap();
+
+    let acts = run_all(&mut vm);
+    let lines = dialogues(&acts);
+    assert_eq!(lines.len(), 2, "只应有 2 段对白，实际 {lines:?}");
+    assert_eq!(lines[0], vec!["甲".to_string()]);
+    assert_eq!(lines[1], vec!["乙".to_string()], "goto 应跳过中间那段");
+    assert_eq!(vm.stats().gotos, 1);
+}
+
+#[test]
+fn goto_backwards_forms_a_loop_that_terminates_via_condition() {
+    // 用一个变量计数，循环 3 次后跳出 —— 验证向后 goto 与条件配合正确
+    let src = format!(
+        "IDS0001:{{\r\n\
+         w001 = 0\r\n\
+         :L0001\r\n\
+         w001 += 1\r\n\
+         {}>L0001\r\n\
+         :L0002\r\n\
+         @1(\r\n完成\r\n@@)\r\n\
+         \\Exit(0)\r\n\
+         }}/\r\n",
+        cond("w001 >= 3", ">L0002\r\n")
+    );
+    let mut vm = vm_of(&src);
+    vm.start("IDS0001").unwrap();
+    let acts = run_all(&mut vm);
+    assert_eq!(dialogues(&acts), vec![vec!["完成".to_string()]]);
+    assert_eq!(vm.var("w001"), 3, "循环应执行 3 次");
+}
+
+// ----------------------------------------------------------------------
+// 2. call / return
+// ----------------------------------------------------------------------
+
+#[test]
+fn call_pushes_frame_and_slash_returns() {
+    let mut vm = vm_of(
+        "IDS0001:{\r\n\
+         @1(\r\n调用前\r\n@@)\r\n\
+         <L0001\r\n\
+         @1(\r\n调用后\r\n@@)\r\n\
+         \\Exit(0)\r\n\
+         :L0001\r\n\
+         @1(\r\n子程序里\r\n@@)\r\n\
+         /\r\n\
+         }/\r\n",
+    );
+    vm.start("IDS0001").unwrap();
+
+    // 第一段对白
+    assert!(matches!(vm.step().unwrap(), Action::Dialogue { .. }));
+    assert_eq!(vm.call_depth(), 0);
+
+    // 第二段：来自子程序，此时栈深 1
+    match vm.step().unwrap() {
+        Action::Dialogue { lines, .. } => assert_eq!(lines, vec!["子程序里".to_string()]),
+        other => panic!("应当是对白，实际 {other:?}"),
+    }
+    assert_eq!(vm.call_depth(), 1, "`<L` 应压入一帧");
+
+    // 第三段：裸 `/` 返回后继续
+    match vm.step().unwrap() {
+        Action::Dialogue { lines, .. } => assert_eq!(lines, vec!["调用后".to_string()]),
+        other => panic!("应当回到调用方继续，实际 {other:?}"),
+    }
+    assert_eq!(vm.call_depth(), 0, "裸 `/` 应弹帧");
+    assert_eq!(vm.stats().calls, 1);
+    assert_eq!(vm.stats().returns, 1);
+
+    assert!(matches!(vm.step().unwrap(), Action::Exit));
+}
+
+#[test]
+fn nested_calls_return_in_lifo_order() {
+    let mut vm = vm_of(
+        "IDS0001:{\r\n\
+         <L0001\r\n\
+         @1(\r\n顶层\r\n@@)\r\n\
+         \\Exit(0)\r\n\
+         :L0001\r\n\
+         @1(\r\n一层\r\n@@)\r\n\
+         <L0002\r\n\
+         @1(\r\n一层续\r\n@@)\r\n\
+         /\r\n\
+         :L0002\r\n\
+         @1(\r\n二层\r\n@@)\r\n\
+         /\r\n\
+         }/\r\n",
+    );
+    vm.start("IDS0001").unwrap();
+    let acts = run_all(&mut vm);
+    assert_eq!(
+        dialogues(&acts),
+        vec![
+            vec!["一层".to_string()],
+            vec!["二层".to_string()],
+            vec!["一层续".to_string()],
+            vec!["顶层".to_string()],
+        ],
+        "嵌套调用的返回顺序必须是后进先出"
+    );
+    assert_eq!(vm.call_depth(), 0);
+}
+
+#[test]
+fn slash_with_empty_stack_terminates_the_script() {
+    // 裸 `/` 在栈空时 = 场景结束（docs/08 §3.3 的 seek_to_next_line）
+    let mut vm = vm_of(
+        "IDS0001:{\r\n\
+         @1(\r\n只有这段\r\n@@)\r\n\
+         /\r\n\
+         @1(\r\n不该出现\r\n@@)\r\n\
+         }/\r\n",
+    );
+    vm.start("IDS0001").unwrap();
+    let acts = run_all(&mut vm);
+    assert_eq!(dialogues(&acts), vec![vec!["只有这段".to_string()]]);
+    assert_eq!(vm.stats().returns_empty_stack, 1);
+}
+
+#[test]
+fn call_depth_limit_is_enforced_without_panic() {
+    // 无限递归调用自己必须报 CallDepthExceeded，而不是栈溢出。
+    // 每轮先写一个变量：否则会先被「原地打转」检测抓住
+    // （回到同一 `(场景, pc)` 且无变量变化 ⇒ 可证明的死循环），
+    // 那样就测不到调用栈上限了。
+    let mut vm = vm_of(
+        "IDS0001:{\r\n\
+         w001 = 0\r\n\
+         :L0001\r\n\
+         w001 += 1\r\n\
+         <L0001\r\n\
+         }/\r\n",
+    )
+    .with_limits(Limits {
+        max_instr_per_step: 100_000,
+        max_call_depth: 32,
+        max_actions: 10_000,
+    });
+    vm.start("IDS0001").unwrap();
+
+    let err = loop {
+        match vm.step() {
+            Ok(Action::Exit) => panic!("不该正常结束"),
+            Ok(_) => continue,
+            Err(e) => break e,
+        }
+    };
+    assert!(
+        matches!(err, VmError::CallDepthExceeded { limit: 32, .. }),
+        "应当是调用栈上限错误，实际 {err:?}"
+    );
+}
+
+// ----------------------------------------------------------------------
+// 3. 条件真 / 假
+// ----------------------------------------------------------------------
+
+#[test]
+fn condition_true_runs_body() {
+    let src = format!(
+        "IDS0001:{{\r\nw001 = 5\r\n{}\\Exit(0)\r\n}}/\r\n",
+        cond("w001 == 5", "@1(\r\n真分支\r\n@@)\r\n")
+    );
+    let mut vm = vm_of(&src);
+    vm.start("IDS0001").unwrap();
+    let acts = run_all(&mut vm);
+    assert_eq!(dialogues(&acts), vec![vec!["真分支".to_string()]]);
+    assert_eq!(vm.stats().conds, 1);
+    assert_eq!(vm.stats().conds_false, 0);
+}
+
+#[test]
+fn condition_false_skips_whole_body() {
+    let src = format!(
+        "IDS0001:{{\r\nw001 = 1\r\n{}@1(\r\n条件之后\r\n@@)\r\n\\Exit(0)\r\n}}/\r\n",
+        // 块内藏一个 \Exit(9)：若条件为假却执行了 body，就会提前结束
+        cond("w001 == 5", "@1(\r\n不该出现\r\n@@)\r\n\\Exit(9)\r\n")
+    );
+    let mut vm = vm_of(&src);
+    vm.start("IDS0001").unwrap();
+    let acts = run_all(&mut vm);
+    assert_eq!(dialogues(&acts), vec![vec!["条件之后".to_string()]]);
+    assert_eq!(vm.stats().conds_false, 1);
+}
+
+#[test]
+fn no_else_branch_exists() {
+    // 条件没有 else：为假时既不执行 body，也不执行任何替代分支
+    let src = format!(
+        "IDS0001:{{\r\nw001 = 0\r\n{}{}@1(\r\nC\r\n@@)\r\n\\Exit(0)\r\n}}/\r\n",
+        cond("w001 == 1", "@1(\r\nA\r\n@@)\r\n"),
+        cond("w001 == 2", "@1(\r\nB\r\n@@)\r\n"),
+    );
+    let mut vm = vm_of(&src);
+    vm.start("IDS0001").unwrap();
+    let acts = run_all(&mut vm);
+    assert_eq!(dialogues(&acts), vec![vec!["C".to_string()]]);
+    assert_eq!(vm.stats().conds, 2);
+    assert_eq!(vm.stats().conds_false, 2);
+}
+
+#[test]
+fn multiline_condition_is_implicit_and() {
+    // 多行条件 = 隐式 AND（docs/08 §5.2）
+    let and_body = "@1(\r\n两条都成立\r\n@@)\r\n";
+    let mk = |a: &str, b: &str| {
+        format!(
+            "IDS0001:{{\r\nw001 = 1\r\nw002 = 2\r\n{}\\Exit(0)\r\n}}/\r\n",
+            cond(&format!("w001 == {a}\r\nw002 == {b}"), and_body)
+        )
+    };
+
+    let mut vm = vm_of(&mk("1", "2"));
+    vm.start("IDS0001").unwrap();
+    assert_eq!(
+        dialogues(&run_all(&mut vm)),
+        vec![vec!["两条都成立".to_string()]],
+        "两条都成立应执行 body"
+    );
+
+    let mut vm = vm_of(&mk("1", "3"));
+    vm.start("IDS0001").unwrap();
+    assert!(
+        dialogues(&run_all(&mut vm)).is_empty(),
+        "AND 有一条假就该跳过整块"
+    );
+}
+
+#[test]
+fn all_comparison_operators_evaluate_correctly() {
+    // 逐个验证 6 个比较运算符（docs/08 §5.1 的 sub_41EB20）
+    for (expr, expect_true) in [
+        ("w001 == 3", true),
+        ("w001 == 4", false),
+        ("w001 != 4", true),
+        ("w001 != 3", false),
+        ("w001 >= 3", true),
+        ("w001 >= 4", false),
+        ("w001 <= 3", true),
+        ("w001 <= 2", false),
+        ("w001 > 2", true),
+        ("w001 > 3", false),
+        ("w001 < 4", true),
+        ("w001 < 3", false),
+    ] {
+        let src = format!(
+            "IDS0001:{{\r\nw001 = 3\r\n{}\\Exit(0)\r\n}}/\r\n",
+            cond(expr, "@1(\r\n命中\r\n@@)\r\n")
+        );
+        let mut vm = vm_of(&src);
+        vm.start("IDS0001").unwrap();
+        let acts = run_all(&mut vm);
+        assert_eq!(
+            !dialogues(&acts).is_empty(),
+            expect_true,
+            "条件 `{expr}` 应为 {expect_true}"
+        );
+    }
+}
+
+// ----------------------------------------------------------------------
+// 4. 变量赋值
+// ----------------------------------------------------------------------
+
+#[test]
+fn unset_variables_default_to_zero() {
+    let mut vm = vm_of(
+        "IDS0001:{\r\n\
+         @1(\r\n占位\r\n@@)\r\n\
+         \\Exit(0)\r\n\
+         }/\r\n",
+    );
+    vm.start("IDS0001").unwrap();
+    // 任务书：变量初值 0
+    assert_eq!(vm.var("w001"), 0);
+    assert_eq!(vm.var("flg1300"), 0);
+    assert_eq!(vm.var("从未出现过的名字"), 0);
+}
+
+#[test]
+fn simple_assignment_sets_variable() {
+    let mut vm = vm_of(
+        "IDS0001:{\r\n\
+         w027 = 42\r\n\
+         flg1300 = 7\r\n\
+         @1(\r\n占位\r\n@@)\r\n\
+         \\Exit(0)\r\n\
+         }/\r\n",
+    );
+    vm.start("IDS0001").unwrap();
+    assert!(matches!(vm.step().unwrap(), Action::Dialogue { .. }));
+    assert_eq!(vm.var("w027"), 42);
+    assert_eq!(vm.var("flg1300"), 7);
+    assert_eq!(vm.stats().assigns, 2);
+}
+
+#[test]
+fn assignment_from_variable_and_arithmetic() {
+    let mut vm = vm_of(
+        "IDS0001:{\r\n\
+         w001 = 10\r\n\
+         w002 = w001\r\n\
+         w003 = w001 + 5\r\n\
+         w004 = w001 * 2\r\n\
+         w005 = w001 - 3\r\n\
+         w006 = w001 / 3\r\n\
+         @1(\r\n占位\r\n@@)\r\n\
+         \\Exit(0)\r\n\
+         }/\r\n",
+    );
+    vm.start("IDS0001").unwrap();
+    assert!(matches!(vm.step().unwrap(), Action::Dialogue { .. }));
+    assert_eq!(vm.var("w002"), 10, "变量读变量");
+    assert_eq!(vm.var("w003"), 15);
+    assert_eq!(vm.var("w004"), 20);
+    assert_eq!(vm.var("w005"), 7);
+    assert_eq!(vm.var("w006"), 3);
+}
+
+#[test]
+fn compound_assignment_is_read_modify_write() {
+    // `w001 += 5` 必须作用在**目标变量**上（真实数据 892 条复合赋值）
+    let mut vm = vm_of(
+        "IDS0001:{\r\n\
+         w001 = 10\r\n\
+         w001 += 5\r\n\
+         w001 -= 3\r\n\
+         w002 = 4\r\n\
+         w002 *= 3\r\n\
+         w002 /= 2\r\n\
+         @1(\r\n占位\r\n@@)\r\n\
+         \\Exit(0)\r\n\
+         }/\r\n",
+    );
+    vm.start("IDS0001").unwrap();
+    assert!(matches!(vm.step().unwrap(), Action::Dialogue { .. }));
+    assert_eq!(vm.var("w001"), 12, "10 + 5 - 3 = 12");
+    assert_eq!(vm.var("w002"), 6, "4 * 3 / 2 = 6");
+    assert_eq!(vm.stats().compound_assigns, 4);
+}
+
+#[test]
+fn division_by_zero_does_not_panic() {
+    let mut vm = vm_of(
+        "IDS0001:{\r\n\
+         w001 = 0\r\n\
+         w002 = 10 / w001\r\n\
+         w003 = 10\r\n\
+         w003 /= w001\r\n\
+         @1(\r\n占位\r\n@@)\r\n\
+         \\Exit(0)\r\n\
+         }/\r\n",
+    );
+    vm.start("IDS0001").unwrap();
+    assert!(matches!(vm.step().unwrap(), Action::Dialogue { .. }));
+    assert_eq!(vm.var("w002"), 0, "除以 0 得 0，不 panic");
+    assert_eq!(vm.var("w003"), 0);
+}
+
+// ----------------------------------------------------------------------
+// 跨场景 / 跨文件
+// ----------------------------------------------------------------------
+
+#[test]
+fn goto_to_another_scene_in_same_file() {
+    let mut vm = vm_of(
+        "IDS0001:{\r\n\
+         >L0002\r\n\
+         \\Exit(0)\r\n\
+         }/\r\n\
+         IDS0002:{\r\n\
+         :L0002\r\n\
+         @1(\r\n第二个场景\r\n@@)\r\n\
+         \\Exit(0)\r\n\
+         }/\r\n",
+    );
+    vm.start("IDS0001").unwrap();
+    let acts = run_all(&mut vm);
+    assert_eq!(dialogues(&acts), vec![vec!["第二个场景".to_string()]]);
+    assert_eq!(vm.current_scene(), Some("IDS0002"), "应已切到第二个场景");
+}
+
+#[test]
+fn goto_to_scene_id_by_name() {
+    // 目标直接写场景 ID（真实数据 27 例这个形态）
+    let mut vm = vm_of(
+        "IDS0001:{\r\n\
+         >IDS0002\r\n\
+         \\Exit(0)\r\n\
+         }/\r\n\
+         IDS0002:{\r\n\
+         @1(\r\n按名跳转\r\n@@)\r\n\
+         \\Exit(0)\r\n\
+         }/\r\n",
+    );
+    vm.start("IDS0001").unwrap();
+    let acts = run_all(&mut vm);
+    assert_eq!(dialogues(&acts), vec![vec!["按名跳转".to_string()]]);
+}
+
+#[test]
+fn cross_file_jump_becomes_scene_change_when_target_not_loaded() {
+    // `XXXX->IDSyyyy` 里目标不在已装载场景 ⇒ 交出控制权
+    let mut vm = vm_of(
+        "IDS0001:{\r\n\
+         >0100->IDS9999\r\n\
+         \\Exit(0)\r\n\
+         }/\r\n",
+    );
+    vm.start("IDS0001").unwrap();
+    match vm.step().unwrap() {
+        Action::SceneChange { file, target } => {
+            assert_eq!(file.as_deref(), Some("0100"));
+            assert_eq!(target, "IDS9999");
+        }
+        other => panic!("应当是 SceneChange，实际 {other:?}"),
+    }
+    assert!(vm.is_awaiting_load());
+    // 交出控制权后不得再执行（否则会无限返回同一个 SceneChange）
+    assert_eq!(vm.step().unwrap(), Action::Exit);
+}
+
+#[test]
+fn loading_extra_script_makes_cross_file_jump_resolve() {
+    const A: &str = "IDS0001:{\r\n\
+                     @1(\r\nA 开头\r\n@@)\r\n\
+                     >0100->IDS0100\r\n\
+                     \\Exit(0)\r\n\
+                     }/\r\n";
+    const B: &str = "IDS0100:{\r\n\
+                     @1(\r\nB 目标\r\n@@)\r\n\
+                     \\Exit(0)\r\n\
+                     }/\r\n";
+
+    // 未装载 B 之前 ⇒ SceneChange
+    let mut vm = Vm::new(scn_parser::parse(A).unwrap());
+    vm.start("IDS0001").unwrap();
+    assert!(matches!(vm.step().unwrap(), Action::Dialogue { .. }));
+    assert!(matches!(vm.step().unwrap(), Action::SceneChange { .. }));
+
+    // 装了 B 之后 ⇒ 直接穿过去执行
+    let mut vm = Vm::new(scn_parser::parse(A).unwrap());
+    vm.add_script("0100", scn_parser::parse(B).unwrap());
+    vm.start("IDS0001").unwrap();
+
+    let acts = run_all(&mut vm);
+    assert_eq!(
+        dialogues(&acts),
+        vec![vec!["A 开头".to_string()], vec!["B 目标".to_string()]],
+        "装载目标脚本后应直接跳过去执行"
+    );
+    assert!(
+        !acts.iter().any(|a| matches!(a, Action::SceneChange { .. })),
+        "不该再有 SceneChange"
+    );
+}
+
+#[test]
+fn arrow_target_can_be_a_label_not_only_a_scene_id() {
+    // 回归测试：`>1152->L1152001` 的 `->` 后半段是**标签**，不是场景 ID。
+    // 真实数据里有 26 个这种跳转；漏掉这条规则时，装了全部脚本之后
+    // 仍会误报 20 次 `SceneChange`。
+    const A: &str = "IDS0001:{\r\n\
+                     @1(\r\nA\r\n@@)\r\n\
+                     >1152->L1152001\r\n\
+                     \\Exit(0)\r\n\
+                     }/\r\n";
+    const B: &str = "IDS1152:{\r\n\
+                     @1(\r\n不该从这里开始\r\n@@)\r\n\
+                     :L1152001\r\n\
+                     @1(\r\n跳到了标签\r\n@@)\r\n\
+                     \\Exit(0)\r\n\
+                     }/\r\n";
+
+    let mut vm = Vm::new(scn_parser::parse(A).unwrap());
+    vm.add_script("1152", scn_parser::parse(B).unwrap());
+    vm.start("IDS0001").unwrap();
+
+    let acts = run_all(&mut vm);
+    assert_eq!(
+        dialogues(&acts),
+        vec![vec!["A".to_string()], vec!["跳到了标签".to_string()]],
+        "`->` 后半段是标签时应落到标签处，而不是场景开头"
+    );
+    assert!(
+        !acts.iter().any(|a| matches!(a, Action::SceneChange { .. })),
+        "不该产生 SceneChange"
+    );
+}
+
+#[test]
+fn shared_variables_across_scenes_and_scripts() {
+    // 变量是跨场景、跨文件的状态（引擎对象上，不随换 buffer 重置）
+    let mut vm = vm_of(
+        "IDS0001:{\r\n\
+         w001 = 99\r\n\
+         >IDS0002\r\n\
+         }/\r\n\
+         IDS0002:{\r\n\
+         @1(\r\n占位\r\n@@)\r\n\
+         \\Exit(0)\r\n\
+         }/\r\n",
+    );
+    vm.start("IDS0001").unwrap();
+    assert!(matches!(vm.step().unwrap(), Action::Dialogue { .. }));
+    assert_eq!(vm.var("w001"), 99, "换场景后变量必须保留");
+}
+
+// ----------------------------------------------------------------------
+// 选项
+// ----------------------------------------------------------------------
+
+#[test]
+fn choice_returns_all_options_and_choose_sets_flags() {
+    let src = format!(
+        "IDS0001:{{\r\n\
+         @(ss\r\n\\SelStart(0)\r\n\"选项甲\"\r\n\"选项乙\"\r\n@)ss\r\n\
+         {}{}\\Exit(0)\r\n}}/\r\n",
+        cond("flg0000 == 1", "@1(\r\n选了甲\r\n@@)\r\n"),
+        cond("flg0001 == 1", "@1(\r\n选了乙\r\n@@)\r\n"),
+    );
+    let mut vm = vm_of(&src);
+    vm.start("IDS0001").unwrap();
+
+    let options = match vm.step().unwrap() {
+        Action::Choice { options } => options,
+        other => panic!("应当是 Choice，实际 {other:?}"),
+    };
+    assert_eq!(options.len(), 2, "应解析出 2 个选项");
+    assert!(options[0].contains("选项甲"));
+    assert!(options[1].contains("选项乙"));
+
+    // 选第 1 项（乙）
+    vm.choose(1, 2);
+    assert_eq!(vm.var("flg0000"), 0);
+    assert_eq!(vm.var("flg0001"), 1);
+
+    let acts = run_all(&mut vm);
+    assert_eq!(dialogues(&acts), vec![vec!["选了乙".to_string()]]);
+}
+
+// ----------------------------------------------------------------------
+// 未知指令：必须产生 Unknown，不 panic，且继续执行
+// ----------------------------------------------------------------------
+
+#[test]
+fn unknown_command_produces_action_and_execution_continues() {
+    let mut vm = vm_of(
+        "IDS0001:{\r\n\
+         \\utterlyUnknown(1,2)\r\n\
+         @1(\r\n之后\r\n@@)\r\n\
+         \\Exit(0)\r\n\
+         }/\r\n",
+    );
+    vm.start("IDS0001").unwrap();
+
+    match vm.step().unwrap() {
+        Action::Unknown { name, args } => {
+            assert_eq!(name, "utterlyUnknown");
+            assert_eq!(args, vec!["1".to_string(), "2".to_string()]);
+        }
+        other => panic!("应当是 Unknown，实际 {other:?}"),
+    }
+    assert_eq!(vm.stats().unknowns, 1);
+
+    // 关键：未知指令之后必须能继续跑
+    let acts = run_all(&mut vm);
+    assert_eq!(dialogues(&acts), vec![vec!["之后".to_string()]]);
+}
+
+#[test]
+fn raw_statement_produces_unknown_and_does_not_panic() {
+    // 解析器的 `Stmt::Raw` 有两类：裸 `/`（已是 return）和 `\` + GBK。
+    // 这里造一个不带 ASCII 命令名、也不是 `/` 的原始语句。
+    let mut vm = vm_of(
+        "IDS0001:{\r\n\
+         \\\u{81}\u{a4}\r\n\
+         @1(\r\n之后\r\n@@)\r\n\
+         \\Exit(0)\r\n\
+         }/\r\n",
+    );
+    vm.start("IDS0001").unwrap();
+    match vm.step().unwrap() {
+        Action::Unknown { name, .. } => assert!(name.starts_with('\\')),
+        other => panic!("应当是 Unknown，实际 {other:?}"),
+    }
+    let acts = run_all(&mut vm);
+    assert_eq!(dialogues(&acts), vec![vec!["之后".to_string()]]);
+}
+
+#[test]
+fn known_but_unmapped_command_becomes_other_not_unknown() {
+    // `\SceneChg` 是已知指令但没有专用动作 ⇒ Other（不算 Unknown）
+    let mut vm = vm_of(
+        "IDS0001:{\r\n\
+         \\SceneChg(3,5,0,0,0,0,0)\r\n\
+         @1(\r\n之后\r\n@@)\r\n\
+         \\Exit(0)\r\n\
+         }/\r\n",
+    );
+    vm.start("IDS0001").unwrap();
+    match vm.step().unwrap() {
+        Action::Other { name, args } => {
+            assert_eq!(name, "SCENECHG");
+            assert_eq!(args.len(), 7);
+        }
+        other => panic!("应当是 Other，实际 {other:?}"),
+    }
+    assert_eq!(vm.stats().unknowns, 0, "已知指令不该计入 Unknown");
+}
+
+// ----------------------------------------------------------------------
+// 指令到动作的映射
+// ----------------------------------------------------------------------
+
+#[test]
+fn dialogue_returns_all_lines_of_one_block_together() {
+    // 任务要求：`@1(...@@)` 块的所有行**一起**返回
+    let mut vm = vm_of(
+        "IDS0001:{\r\n\
+         @1(\r\n第一行\r\n第二行\r\n第三行\r\n@@)\r\n\
+         \\Exit(0)\r\n\
+         }/\r\n",
+    );
+    vm.start("IDS0001").unwrap();
+    match vm.step().unwrap() {
+        Action::Dialogue { lines, .. } => {
+            assert_eq!(lines.len(), 3, "一个块 3 行要一次返回完");
+            assert_eq!(lines[0], "第一行");
+            assert_eq!(lines[2], "第三行");
+        }
+        other => panic!("应当是对白，实际 {other:?}"),
+    }
+}
+
+#[test]
+fn speaker_carries_into_dialogue() {
+    let mut vm = vm_of(
+        "IDS0001:{\r\n\
+         \\Speaker(7)\r\n\
+         @1(\r\n谁在说话\r\n@@)\r\n\
+         \\Exit(0)\r\n\
+         }/\r\n",
+    );
+    vm.start("IDS0001").unwrap();
+    match vm.step().unwrap() {
+        Action::Dialogue { speaker, .. } => assert_eq!(speaker, Some(7)),
+        other => panic!("应当是对白，实际 {other:?}"),
+    }
+}
+
+#[test]
+fn wait_converts_seconds_to_milliseconds() {
+    // 真实数据 783/784 是 float 秒
+    for (src, want) in [
+        ("\\Wait(1.0)", 1000u32),
+        ("\\Wait(0.3)", 300),
+        ("\\Wait(0.6)", 600),
+        ("\\Wait(2)", 2000),
+        ("\\Wait(0)", 0),
+    ] {
+        let script_src =
+            format!("IDS0001:{{\r\n{src}\r\n@1(\r\n占位\r\n@@)\r\n\\Exit(0)\r\n}}/\r\n");
+        let mut vm = vm_of(&script_src);
+        vm.start("IDS0001").unwrap();
+        match vm.step().unwrap() {
+            Action::Wait { ms } => assert_eq!(ms, want, "{src} 应换算成 {want}ms"),
+            other => panic!("应当是 Wait，实际 {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn face_bgm_se_voice_map_to_their_real_argument_indices() {
+    // 每个动作取哪个实参都有 docs 依据，改动前必须重新核对 docs/04 §7.3
+    let mut vm = vm_of(
+        "IDS0001:{\r\n\
+         \\Face(223,0,0,0)\r\n\
+         \\Bgm(1,037,3,0,0)\r\n\
+         \\Se(0,0,0,12)\r\n\
+         \\Voice(GAE01002,3)\r\n\
+         @1(\r\n占位\r\n@@)\r\n\
+         \\Exit(0)\r\n\
+         }/\r\n",
+    );
+    vm.start("IDS0001").unwrap();
+
+    assert!(matches!(vm.step().unwrap(), Action::ShowFace { id: 223 }));
+    assert!(
+        matches!(vm.step().unwrap(), Action::PlayBgm { id: 37 }),
+        "BGM 编号取第 2 个实参（020 → BGM_A20.wav）"
+    );
+    assert!(
+        matches!(vm.step().unwrap(), Action::PlaySe { id: 12 }),
+        "SE 编号取第 4 个实参"
+    );
+    match vm.step().unwrap() {
+        Action::PlayVoice { name, arg2 } => {
+            assert_eq!(name, "GAE01002");
+            assert_eq!(arg2, Some(3));
+        }
+        other => panic!("应当是 PlayVoice，实际 {other:?}"),
+    }
+}
+
+// ----------------------------------------------------------------------
+// 防御性：不 panic、不死循环
+// ----------------------------------------------------------------------
+
+#[test]
+fn tight_infinite_loop_is_detected_as_stalled_not_hung() {
+    // `:L1 >L1` —— 纯空转。必须报 StalledLoop，而不是卡死。
+    let mut vm = vm_of(
+        "IDS0001:{\r\n\
+         :L0001\r\n\
+         >L0001\r\n\
+         }/\r\n",
+    );
+    vm.start("IDS0001").unwrap();
+    let err = vm.step().unwrap_err();
+    assert!(
+        matches!(err, VmError::StalledLoop { .. }),
+        "应当被判定为原地打转，实际 {err:?}"
+    );
+}
+
+#[test]
+fn loop_that_changes_variables_is_not_flagged_as_stalled() {
+    // 变量在变 ⇒ 不是死循环，直到配额用尽
+    let mut vm = vm_of(
+        "IDS0001:{\r\n\
+         w001 = 0\r\n\
+         :L0001\r\n\
+         w001 += 1\r\n\
+         >L0001\r\n\
+         }/\r\n",
+    )
+    .with_limits(Limits {
+        max_instr_per_step: 500,
+        max_call_depth: 64,
+        max_actions: 100,
+    });
+    vm.start("IDS0001").unwrap();
+    let err = vm.step().unwrap_err();
+    assert!(
+        matches!(err, VmError::StepLimitExceeded { .. }),
+        "变量在变应触发配额而不是打转判定，实际 {err:?}"
+    );
+}
+
+#[test]
+fn starting_a_missing_scene_reports_available_scenes() {
+    let mut vm = vm_of(
+        "IDS0001:{\r\n\
+         @1(\r\n占位\r\n@@)\r\n\
+         \\Exit(0)\r\n\
+         }/\r\n",
+    );
+    match vm.start("不存在的场景") {
+        Err(VmError::SceneNotFound { id, available }) => {
+            assert_eq!(id, "不存在的场景");
+            assert!(available.contains(&"main#IDS0001".to_string()));
+        }
+        other => panic!("应当报 SceneNotFound，实际 {other:?}"),
+    }
+}
+
+#[test]
+fn start_clears_call_stack_but_keeps_variables() {
+    let mut vm = vm_of(
+        "IDS0001:{\r\n\
+         \\Speaker(3)\r\n\
+         w001 = 55\r\n\
+         <L0001\r\n\
+         :L0001\r\n\
+         @1(\r\n占位\r\n@@)\r\n\
+         \\Exit(0)\r\n\
+         }/\r\n",
+    );
+    vm.start("IDS0001").unwrap();
+    assert!(matches!(vm.step().unwrap(), Action::Dialogue { .. }));
+    assert_eq!(vm.call_depth(), 1);
+    assert_eq!(vm.var("w001"), 55);
+
+    // 重新 start：栈清空、pc 归零，但**变量保留**
+    // （变量是引擎对象上的存档状态，docs/08 §7 的 flg 位图与 w 数组都不随换场景重置）
+    vm.start("IDS0001").unwrap();
+    assert_eq!(vm.call_depth(), 0, "start 应清空调用栈");
+    assert_eq!(vm.pc(), 0, "start 应把 pc 归零");
+    assert_eq!(vm.var("w001"), 55, "start 不应清变量");
+}
+
+#[test]
+fn empty_scene_ends_immediately() {
+    let mut vm = vm_of("IDS0001:{\r\n}/\r\n");
+    vm.start("IDS0001").unwrap();
+    assert_eq!(vm.step().unwrap(), Action::Exit);
+    // 幂等：再调还是 Exit
+    assert_eq!(vm.step().unwrap(), Action::Exit);
+}
+
+#[test]
+fn advancing_to_next_scene_in_same_file() {
+    // 一个场景自然走完 ⇒ 引擎 `sub_41EF20` 推到下一个 `ID` 行
+    let mut vm = vm_of(
+        "IDS0001:{\r\n\
+         w001 = 1\r\n\
+         }/\r\n\
+         IDS0002:{\r\n\
+         @1(\r\n第二个\r\n@@)\r\n\
+         \\Exit(0)\r\n\
+         }/\r\n",
+    );
+    vm.start("IDS0001").unwrap();
+    let acts = run_all(&mut vm);
+    assert_eq!(dialogues(&acts), vec![vec!["第二个".to_string()]]);
+    assert_eq!(vm.stats().scene_advances, 1);
+}

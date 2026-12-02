@@ -58,9 +58,13 @@ fn main() {
         }
     }
 
-    // 也打印名字最像 `IDS3000` 的那个场景（共享子程序块，常是卡死点）
-    for want_id in ["IDS3000", "IDS3001"] {
-        if let Some(sc) = script.scenes.iter().find(|s| s.id == want_id) {
+    // 也打印 `IDS3000` / `IDS3001` 与调用方指定的场景体（共享子程序块，常是卡死点）
+    let mut wanted: Vec<String> = vec!["IDS3000".into(), "IDS3001".into()];
+    if let Some(extra) = std::env::args().nth(3) {
+        wanted.push(extra);
+    }
+    for want_id in &wanted {
+        if let Some(sc) = script.scenes.iter().find(|s| &s.id == want_id) {
             println!("\n=== {} 的全部语句 ===", sc.id);
             for (i, s) in sc.body.iter().enumerate() {
                 let d = trunc(&format!("{s:?}"), 160);
@@ -74,6 +78,15 @@ fn main() {
         max_call_depth: 256,
         max_actions: 100_000,
     });
+    // 允许 `name=value` 形式预置变量，用来验证「状态门控导致停转」的假设
+    for a in std::env::args().skip(1) {
+        if let Some((k, v)) = a.split_once('=') {
+            if let Ok(n) = v.parse::<i64>() {
+                println!("预置变量 {k} = {n}");
+                vm.set_var(k, n);
+            }
+        }
+    }
     vm.start_first().expect("start 失败");
 
     println!("\n=== 执行轨迹（前 {max} 个动作）===");
@@ -83,14 +96,14 @@ fn main() {
         match vm.step() {
             Ok(a) => match &a {
                 Action::Dialogue { speaker, lines } => {
-                    let joined: Vec<String> =
-                        lines.iter().map(|l| l.trim().to_string()).collect();
-                    println!(
-                        "{i:>5} [{scene:?}@{pc}] Dialogue(speaker={speaker:?}) {joined:?}"
-                    );
+                    let joined: Vec<String> = lines.iter().map(|l| l.trim().to_string()).collect();
+                    println!("{i:>5} [{scene:?}@{pc}] Dialogue(speaker={speaker:?}) {joined:?}");
                 }
                 Action::Choice { options } => {
-                    println!("{i:>5} [{scene:?}@{pc}] Choice({}) {options:?}", options.len());
+                    println!(
+                        "{i:>5} [{scene:?}@{pc}] Choice({}) {options:?}",
+                        options.len()
+                    );
                     let n = options.len();
                     vm.choose(0, n);
                 }

@@ -322,11 +322,14 @@ name = "desktop"
 version = "0.1.0"
 dependencies = [
  "asset-source",
+ "fmt-font",
  "fmt-hub",
  "fmt-image",
  "fmt-tbl",
  "nametable",
  "rt-gfx",
+ "rt-vm",
+ "scn-parser",
 ]
 
 [[package]]
@@ -1370,7 +1373,6 @@ name = "rt-vm"
 version = "0.1.0"
 dependencies = [
  "fmt-hub",
- "nametable",
  "scn-parser",
 ]
 

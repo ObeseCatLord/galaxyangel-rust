@@ -61,6 +61,8 @@ pub struct VmStats {
     pub scene_advances: usize,
     /// 跳转目标解析失败次数（会让 `step` 报错）。
     pub unresolved_targets: usize,
+    /// 检测到可证明的原地打转的次数（见 [`crate::VmError::StalledLoop`]）。
+    pub stalled_loops: usize,
     /// `step` 报错次数。
     pub errors: usize,
     /// 最后一个错误信息。
@@ -101,10 +103,18 @@ impl VmStats {
         self.program_end += other.program_end;
         self.scene_advances += other.scene_advances;
         self.unresolved_targets += other.unresolved_targets;
+        self.stalled_loops += other.stalled_loops;
         self.errors += other.errors;
         if other.last_error.is_some() {
             self.last_error = other.last_error.clone();
         }
+    }
+
+    /// 这份统计是否「干净」：没有 Unknown、没有错误、没有解析不到的跳转。
+    ///
+    /// 给上层做自检用：真实数据跑一遍后应当为 `true`（除 Unknown 那 32 处）。
+    pub const fn is_clean(&self) -> bool {
+        self.unknowns == 0 && self.errors == 0 && self.unresolved_targets == 0
     }
 
     /// 人读报告。
@@ -130,7 +140,7 @@ impl VmStats {
             self.unknowns
         ));
         s.push_str(&format!(
-            "  跨文件 {} / 场景推进 {} / 走到末尾 {} / 目标解析失败 {} / 错误 {}\\n",
+            "  跨文件 {} / 场景推进 {} / 走到末尾 {} / 目标解析失败 {} / 错误 {}\n",
             self.scene_changes,
             self.scene_advances,
             self.program_end,

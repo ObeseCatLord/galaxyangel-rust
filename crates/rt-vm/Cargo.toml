@@ -12,5 +12,6 @@ scn-parser.workspace = true
 
 [dev-dependencies]
 # 仅测试/示例用：从真实 IPF 容器里流式取 `.scn` 字节（全程内存，不落盘）。
+# 不依赖 nametable：VM 只处理 `Action::ShowFace { id }` 这种编号，
+# 把编号映射成 MINIFACE 文件名是上层（`fmt-hub`）的事。
 fmt-hub.workspace = true
-nametable.workspace = true

@@ -786,12 +786,13 @@ mod tests {
             "TELOP_WIN 应当是一块大窗"
         );
 
-        // 采用 Layered 时 BS_WIN 在第一（垫底），priority 时在最后（压顶）
+        // 采用 Layered 时 BS_WIN 在第一（垫底）；priority 时它掉到最后两个（压顶）。
+        // 注意两块大窗的 priority 都是 6400，所以谁在最上面由同值兜底顺序决定，
+        // 不能断言「BS_WIN 一定最后」——这里只断言「两者都在最后两个」。
         assert_eq!(layered_keys[0], "BS_WIN", "Layered 顺序里 BS_WIN 应当垫底");
-        assert_eq!(
-            prio_keys[n - 1],
-            "BS_WIN",
-            "Priority 顺序里 BS_WIN 反而压顶 —— 这就是遮挡的根源"
+        assert!(
+            top2.contains(&"BS_WIN"),
+            "Priority 顺序里 BS_WIN 反而压顶 —— 这就是遮挡的根源，实际 {top2:?}"
         );
     }
 

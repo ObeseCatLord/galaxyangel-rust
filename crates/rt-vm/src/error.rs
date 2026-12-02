@@ -2,7 +2,7 @@
 //!
 //! 设计原则：**执行期的「认不出」不是错误**。认不出来的语句变成
 //! [`crate::Action::Unknown`]，脚本继续跑（任务书要求「不要 panic」）。
-//! 这里只表达「VM 无法继续」的三种情况。
+//! 这里只表达「VM 无法继续」的四种情况。
 
 use std::fmt;
 
@@ -35,6 +35,20 @@ pub enum VmError {
         /// 当时的程序计数器。
         pc: usize,
     },
+    /// 可证明的原地打转：回到了同一个 `(场景, pc)`，且期间没有任何变量写入。
+    ///
+    /// **这不是 VM 的 bug**，而是脚本在「变量全 0」的状态下没有出口。
+    /// 典型例子是 `ADS 0740`（hash `4232B2E3`）的宿舍闲聊中枢：
+    /// `flg0791..flg0795` 门控 5 个话题，单独启动时全为 0 ⇒ 无限重扫同名标签。
+    /// 这些标志位本该由更早的场景写入。详见 [`crate::Vm::step`]。
+    StalledLoop {
+        /// 本轮已执行的指令数。
+        executed: u32,
+        /// 打转发生的场景（`脚本#场景`）。
+        scene: String,
+        /// 打转发生的 `pc`。
+        pc: usize,
+    },
     /// 调用栈超过上限（`<L` 递归失控）。
     CallDepthExceeded {
         /// 上限。
@@ -60,6 +74,15 @@ impl fmt::Display for VmError {
             } => write!(
                 f,
                 "单步配额 {executed} 条指令用尽（场景 {scene}，pc {pc}）——疑似空转循环"
+            ),
+            Self::StalledLoop {
+                executed,
+                scene,
+                pc,
+            } => write!(
+                f,
+                "{executed} 条指令后回到场景 {scene} 的 pc {pc} 且期间无变量变化 —— \
+                 脚本在该状态下没有出口（数据层面的死点，非 VM 缺陷）"
             ),
             Self::CallDepthExceeded { limit, scene } => {
                 write!(f, "调用栈超过 {limit} 层（场景 {scene}）")

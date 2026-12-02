@@ -19,6 +19,8 @@
 //!
 //! 这里只做编排与命令行解析。
 
+mod adv_driver;
+mod adv_text;
 mod assets;
 mod ui_layout;
 
@@ -61,6 +63,16 @@ fn main() -> ExitCode {
         return headless(ui, order);
     }
 
+    // `--adv`：跑真脚本，显示真台词（M3 整合模式）
+    if args.iter().any(|a| a == "--adv") {
+        let script = args
+            .iter()
+            .position(|a| a == "--script")
+            .and_then(|i| args.get(i + 1))
+            .cloned();
+        return windowed_adv(script.as_deref());
+    }
+
     if ui {
         windowed_ui(&hide, order)
     } else {
@@ -80,6 +92,9 @@ fn print_help() {
     println!("  --headless     不开窗，加载 {TALK_WIN} 并打印尺寸与像素统计");
     println!("  --headless --ui");
     println!("                 不开窗，加载全部 10 个窗口并打印实际矩形（含断言核对）");
+    println!("  --adv          开窗，跑真脚本并显示真台词（M3 整合模式）");
+    println!("  --adv --script HASH");
+    println!("                 指定脚本的容器 hash（十六进制）；默认取第一个能跑的");
     println!("  -h, --help     显示本帮助");
     println!();
     println!("窗口模式下按 Esc 退出。");
@@ -206,7 +221,7 @@ fn headless_ui(order: ui_layout::DrawOrder) -> ExitCode {
         }
     }
 
-    let report = match ui_layout::decode_windows_ordered(&dir, order) {
+    let report = match load_windows(order) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("加载 UI 窗口失败：{e}");
@@ -405,6 +420,20 @@ fn windowed() -> ExitCode {
 // 模式 2b：窗口 + 全部 10 个 UI 窗口（M3 线 A）
 // ---------------------------------------------------------------------------
 
+/// 按绘制策略取窗口清单。
+///
+/// `Layered` 走 [`ui_layout::decode_windows`]（最常用那条入口），
+/// `Priority` 才走带参数的版本，这样默认路径不会因为多一个参数而绕开公开 API。
+fn load_windows(
+    order: ui_layout::DrawOrder,
+) -> Result<ui_layout::UiLoadReport, ui_layout::UiError> {
+    let dir = fmt_hub::data_dir();
+    match order {
+        ui_layout::DrawOrder::Layered => ui_layout::decode_windows(&dir),
+        ui_layout::DrawOrder::Priority => ui_layout::decode_windows_ordered(&dir, order),
+    }
+}
+
 /// 窗口模式：开 640×480 的窗，按 `docs/11` §6.2 把 10 个 ADV 窗口全画出来。
 ///
 /// 全部可见（便于验证布局），按 `Header.priority` 排序绘制。
@@ -414,7 +443,7 @@ fn windowed_ui(hide: &[String], order: ui_layout::DrawOrder) -> ExitCode {
     println!("资源目录: {}", fmt_hub::data_dir().display());
 
     // CPU 侧先解码：资源问题要在开窗之前报出来，而不是等 GPU 起来再失败
-    let report = match ui_layout::decode_windows_ordered(&fmt_hub::data_dir(), order) {
+    let report = match load_windows(order) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("加载 UI 窗口失败：{e}");
@@ -516,6 +545,166 @@ fn windowed_ui(hide: &[String], order: ui_layout::DrawOrder) -> ExitCode {
             eprintln!("窗口模式失败：{e}");
             eprintln!("  可以先用 headless 验证资源链路：");
             eprintln!("  cargo run --offline -p desktop -- --headless --ui");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// 在容器里按 hash 找一份 `.scn` 并解析。
+fn load_script_by_hash(hash: u32) -> Result<scn_parser::Script, String> {
+    use std::io::Read;
+    let dir = fmt_hub::data_dir();
+    let archive =
+        fmt_hub::HubArchive::open(&dir, 1).map_err(|e| format!("打开 gadat001 失败：{e}"))?;
+    let entry = archive
+        .entries()
+        .iter()
+        .find(|e| e.hash == hash)
+        .ok_or_else(|| format!("容器里没有 hash {hash:08X}"))?;
+    let mut reader = archive
+        .open_reader(entry)
+        .map_err(|e| format!("open_reader 失败：{e}"))?;
+    let mut bytes = Vec::new();
+    reader
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("读取失败：{e}"))?;
+    scn_parser::parse_bytes(&bytes).map_err(|e| format!("解析失败：{e}"))
+}
+
+/// 从容器里挑一份"能跑"的脚本：优先用 `--script`，否则挑第一个有对话的。
+fn pick_script(want: Option<&str>) -> Result<(u32, scn_parser::Script), String> {
+    if let Some(h) = want {
+        let hash = u32::from_str_radix(h.trim_start_matches("0x").trim_start_matches("0X"), 16)
+            .map_err(|_| format!("无效的 hash：{h}"))?;
+        let s = load_script_by_hash(hash)?;
+        return Ok((hash, s));
+    }
+    // 没有指定就从一份已知能跑的脚本开始（`crates/rt-vm/examples/trace.rs` 的默认值）
+    const FALLBACK: u32 = 0x3218_027A;
+    let s = load_script_by_hash(FALLBACK)?;
+    Ok((FALLBACK, s))
+}
+
+/// `--adv` 模式：真 UI + 真脚本 + 真台词。
+fn windowed_adv(script: Option<&str>) -> ExitCode {
+    println!("=== GA 桌面壳 · ADV 实景（M3 整合）===");
+    println!("资源目录: {}", fmt_hub::data_dir().display());
+
+    // 1) 脚本
+    let (hash, parsed) = match pick_script(script) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("加载脚本失败：{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut driver = adv_driver::AdvDriver::new(parsed);
+    if let Err(e) = driver.start_first() {
+        eprintln!("启动脚本失败：{e}");
+        return ExitCode::FAILURE;
+    }
+    println!("脚本 hash: {hash:08X}，场景数 {}", driver.scene_ids().len());
+
+    // 2) 先跑一句，把首屏台词拿到手
+    match driver.advance() {
+        Ok(adv) => println!("首屏：{adv:?}"),
+        Err(e) => {
+            eprintln!("推进失败：{e}");
+            return ExitCode::FAILURE;
+        }
+    }
+    let st = driver.state();
+    println!(
+        "  说话人 {:?}，{} 行台词，立绘 {:?}",
+        st.speaker,
+        st.lines.len(),
+        st.face_id
+    );
+    for (i, line) in st.lines.iter().enumerate() {
+        println!("  [{i}] {line}");
+    }
+
+    // 3) UI 窗口（CPU 侧解码）
+    let report = match load_windows(ui_layout::DrawOrder::Layered) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("加载 UI 窗口失败：{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    println!(
+        "UI 窗口 {} 个，吻合 {} 个",
+        report.windows.len(),
+        report.matched()
+    );
+
+    // 4) 字体（CPU 侧，失败就只画 UI）
+    let font = match fmt_font::font::find_heiti() {
+        Some(path) => match fmt_font::SystemFont::load(&path, fmt_font::BODY_CELL_HEIGHT) {
+            Ok(f) => {
+                println!("字体: {}", path.display());
+                Some(f)
+            }
+            Err(e) => {
+                eprintln!("字体加载失败（将只显示 UI）：{e}");
+                None
+            }
+        },
+        None => {
+            eprintln!("找不到系统黑体（将只显示 UI）");
+            None
+        }
+    };
+
+    println!("开窗 {SCREEN_WIDTH}x{SCREEN_HEIGHT}…（Esc 退出）");
+
+    // 5) 上传：UI 窗口 + 一张文字层
+    let mut pending = Some((report, font));
+    let app = App::new("GA — ADV 实景", (SCREEN_WIDTH, SCREEN_HEIGHT)).on_ready(Box::new(
+        move |renderer: &mut Renderer| {
+            let Some((report, font)) = pending.take() else {
+                return Vec::new();
+            };
+            let mut layout = ui_layout::UiLayout::from_report(report, renderer);
+            // ADV 普通对话只显示常驻层；模态窗（BS_WIN/TELOP_WIN/ITEM_WIN/SEL_WIN*）
+            // 遮住大半个屏幕，不该在这个场景出现。
+            let mut hidden = Vec::new();
+            for w in &layout.windows {
+                if !adv_text::is_ambient(&w.key) {
+                    hidden.push(w.key.clone());
+                }
+            }
+            for key in &hidden {
+                layout.set_visible(key, false);
+            }
+            let mut sprites = layout.sprites();
+
+            // 文字层：画在所有窗口最上层
+            if let Some(font) = font {
+                let state = driver.state().clone();
+                let canvas = adv_text::render_adv_layer(&font, &state);
+                let surf = fmt_image::Surface {
+                    width: canvas.width,
+                    height: canvas.height,
+                    pixels: canvas.pixels,
+                };
+                let tex = renderer.upload(&surf);
+                sprites.push(SpriteDraw::new(tex, 0.0, 0.0));
+                println!("文字层已上传（{} 行台词）", state.lines.len());
+            } else {
+                println!("无字体，跳过文字层");
+            }
+            sprites
+        },
+    ));
+
+    match app.run() {
+        Ok(()) => {
+            println!("窗口已关闭。");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("窗口模式失败：{e}");
             ExitCode::FAILURE
         }
     }

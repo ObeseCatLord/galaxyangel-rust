@@ -20,3 +20,8 @@ fmt-image.workspace = true
 asset-source.workspace = true
 # 窗口与 GPU 渲染。只有窗口模式才用到；`--headless` 不走这条路。
 rt-gfx.workspace = true
+# 脚本解析与执行（M3 线 C）。`--adv` 用它跑真台词。
+scn-parser.workspace = true
+rt-vm.workspace = true
+# 文字渲染（M3 线 B）：系统 TTF → 字形位图 → RGBA8 画布。
+fmt-font.workspace = true

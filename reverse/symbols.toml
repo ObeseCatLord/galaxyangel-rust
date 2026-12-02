@@ -4,7 +4,7 @@
 # 不要手改；改用工具写入：
 #   python tools/rev_add.py    --va 0x... --name ... --summary ...
 #   python tools/rev_update.py --va 0x... --field ... --value ...
-# 共 13 个 symbol + 5 个 data
+# 共 14 个 symbol + 5 个 data
 #   python tools/rev_retire.py --va 0x... --reason ...
 # 查询：python tools/rev_query.py 0x... | --grep 关键词 | --list
 
@@ -24,15 +24,36 @@ evidence = ['docs/10-UI交互逻辑.md §1', 'docs/11-IIDX格式与UI配置.md �
 calls = [0x40F4F7, 0x40F55B]
 notes = '''
 用 GetStrFromKey 从配置表取资源名，再 CGMan::OpenGObj 打开。
-**代码里没有任何 x/y/w/h 常量**，坐标由 T32 纹理头自带。
-完整链路（三层）：
-  ga_base.tbl:TEX32.ADV -> "dat\gadat000.pak+Adv.tbl"
-  Adv.tbl:ADV.TALK_WIN -> "pawwin.t32"
-  pawwin.t32 的 T32 头 -> posX=122 posY=341 W=504 H=134
+代码里没有任何 x/y/w/h 常量，坐标由 T32 纹理头自带。
 
-同时创建字体：
-  MulDiv(15,96,72) = 20，cHeight = -20，charset=0x86(GB2312)
-  CreateFontA @ 0x40EE0D
+三层链路：
+  ga_base.tbl:TEX32.ADV -> dat\<hash>.pak+Adv.tbl
+  Adv.tbl:ADV.TALK_WIN  -> pawwin.t32
+  pawwin.t32 的 T32 头  -> posX=122 posY=341 W=504 H=134
+
+实测（m3-ui）：TIME_WIN / SEMICOLON 只来自 map.tbl 的 ADV 段，
+其余 8 个来自 Adv.tbl。
+
+T32 头 priority 实测值（不能直接用于绘制排序）：
+  ITEM_WIN/FACE_WIN 4352 | TALK_WIN/PLACE_WIN/SEL_WIN1/2 4368
+  TIME_WIN 4384 | SEMICOLON 4385 | BS_WIN/TELOP_WIN 6400（全屏模态）
+升序绘制会让模态窗盖住全部 8 个小窗。
+
+字体：MulDiv(15,96,72)=20，cHeight=-20，charset=0x86，CreateFontA @ 0x40EE0D
+'''
+
+[[symbol]]
+va = 0x40F0C0
+module = 'GA_chs_window.exe'
+name = 'AdvUi_LoadWindows'
+kind = 'function'
+summary = '按 ga_base.tbl 三层链路加载 UI 窗口资源'
+confidence = 'probable'
+verified_by = 'm3-ui'
+verified_at = '2026-12-03T04:35:14+0900'
+evidence = ['docs/11 §6; apps/desktop/src/ui_layout.rs']
+notes = '''
+实测验证：TIME_WIN 和 SEMICOLON 只来自 map.tbl 的 ADV 段，其余 8 个来自 Adv.tbl。窗口 priority 不能直接用于升序排序：BS_WIN/TELOP_WIN 是 6400（全屏模态大窗），升序会把另外 8 个全埋掉。
 '''
 
 [[symbol]]

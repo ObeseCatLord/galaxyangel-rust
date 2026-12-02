@@ -29,20 +29,25 @@
 //!
 //! ⇒ **本 VM 用「场景 ID」作主键，天然支持多文件**：
 //! [`Vm::new`] 装一份，[`Vm::add_script`] 再装更多份，跳转直接穿过去。
-//! 只装一份时，跨文件跳转会以 [`Action::SceneChange`] 交出控制权（见 [`Vm::resolve`]）。
+//! 只装一份时，跨文件跳转会以 [`Action::SceneChange`] 交出控制权（见下表）。
 //!
 //! # 跳转目标解析顺序
 //!
 //! | 顺序 | 命中条件 | 结果 |
 //! |---:|---|---|
-//! | 1 | 目标是某个**已装载场景**里的标签 | 换到那个场景的对应 `pc` |
+//! | 1 | 目标本身是某个**已装载场景**里的标签 | 换到那个场景的对应 `pc` |
 //! | 2 | 目标本身是某个已装载的**场景 ID** | 该场景第 0 条指令 |
-//! | 3 | `->` 的后半段是某个已装载的**场景 ID** | 同上 |
-//! | 4 | 有 `->`，但前后都找不到 | [`Action::SceneChange`]：请上层装载 `XXXX.scn` |
-//! | 5 | 都没有 | [`VmError::TargetNotFound`]（真实数据 0 例） |
+//! | 3 | `->` 的后半段是已装载的**场景 ID** | 同上 |
+//! | 4 | `->` 的后半段是已装载的**标签** | 那个标签的位置 |
+//! | 5 | 有 `->`，但上述都找不到 | [`Action::SceneChange`]：请上层装载 `XXXX.scn` |
+//! | 6 | 都没有 | [`VmError::TargetNotFound`]（真实数据 0 例） |
 //!
 //! 顺序 1 优先于 2：实测标签名（`L0690001`）与场景 ID（`IDS0627`）形状不重叠，
 //! 一例两栖的情况不存在，但按「先查标签」排列与引擎「先查 IIDX 键」一致。
+//!
+//! 顺序 4 不能省：`>1152->L1152001` 的目标是**文件 1152 里的标签**而不是场景 ID，
+//! 真实数据里有 26 个这种跳转（开发期漏掉这一步时，装了全部脚本后仍有
+//! 20 次误报 `SceneChange`）。
 
 use std::collections::HashMap;
 
@@ -81,7 +86,7 @@ impl std::fmt::Display for SceneKey {
 /// 一个调用帧（`<` 压栈，裸 `/` 弹栈）。
 ///
 /// 引擎的帧是 540 字节，语义字段只有 4 个（`docs/08` §8）：文件名、返回偏移、
-/// buffer 基址、buffer 末尾。本 VM 里 buffer 由 [`Vm::scenes`] 统一持有，
+/// buffer 基址、buffer 末尾。本 VM 里 buffer 由 [`Vm`] 自己统一持有，
 /// 所以只需要「回到哪个场景的哪条指令」。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
@@ -243,17 +248,11 @@ impl Vm {
                 // 实测 0 例跨文件重名；同文件内重名 1 例（取第一个定义）。
                 Some((_, _)) => self.stats.duplicate_labels += 1,
                 None => {
-                    self.labels
-                        .insert(name.clone(), (key.clone(), *pc));
+                    self.labels.insert(name.clone(), (key.clone(), *pc));
                 }
             }
         }
-        self.scenes.insert(
-            key.clone(),
-            SceneEntry {
-                program,
-            },
-        );
+        self.scenes.insert(key.clone(), SceneEntry { program });
         self.order.push(key.clone());
     }
 
@@ -417,12 +416,34 @@ impl Vm {
     /// - [`VmError::TargetNotFound`]：跳转目标解析不到（真实数据 0 例）。
     /// - [`VmError::StepLimitExceeded`]：单步指令配额用尽（疑似死循环）。
     /// - [`VmError::CallDepthExceeded`]：`<L` 递归过深。
+    /// - [`VmError::StalledLoop`]：**可证明**的原地打转，见下。
     ///
     /// # 幂等性
     ///
     /// 已经结束（[`Vm::is_finished`]）之后再调用，**一律返回 [`Action::Exit`]**
     /// 且不执行任何指令。这条很重要：`\Exit` 之后不该再跑，跨文件交出控制权
     /// 之后也不该重跑同一个跳转（否则会无限返回同一个 `SceneChange`）。
+    ///
+    /// # 为什么会检测出「原地打转」
+    ///
+    /// 真实数据里存在**状态门控的空转**，最典型的是 `ADS 0740`（hash `4232B2E3`）
+    /// 的「女神宿舍闲聊」中枢：
+    ///
+    /// ```text
+    /// :L7090001
+    /// [ flg0791 == 1 ]{ @(ss ... @)ss }   ← 5 个可选话题，全部由 flg0791..flg0795 门控
+    /// [ flg0792 == 1 ]{ ... }
+    /// ...
+    /// >L7090001                            ← 一个都没解锁 ⇒ 无限重扫
+    /// ```
+    ///
+    /// 引擎里这些 `flg` 由**之前的场景**写下；单独从一个场景启动、变量全 0 时，
+    /// 这段代码在真机上同样会一直转（它假设存档里已经有标志位）。
+    ///
+    /// 因为本 VM 是确定性的、状态只由变量决定，所以「回到同一个
+    /// `(场景, pc)` 且期间没写过任何变量」就**证明**了会永远转下去。
+    /// 这时返回 [`VmError::StalledLoop`]，把「数据层面的死点」和
+    /// 「VM 实现的 bug」区分开——而不是傻等 20 万条指令配额。
     pub fn step(&mut self) -> Result<Action> {
         if self.state != RunState::Running {
             return Ok(Action::Exit);
@@ -434,6 +455,10 @@ impl Vm {
             });
         };
         let mut executed: u32 = 0;
+        // 本轮 step 内到过的 `(场景, pc)`；一旦有变量写入就清空
+        // （写变量之后是新状态，之前到过不代表会重演）。
+        let mut visited: std::collections::HashSet<(SceneKey, usize)> =
+            std::collections::HashSet::new();
 
         loop {
             if executed >= self.limits.max_instr_per_step {
@@ -448,6 +473,21 @@ impl Vm {
             }
             executed += 1;
             self.stats.instr += 1;
+
+            // 确定性 + 无状态变化 ⇒ 再回到这里必然重演
+            if let Some(key) = self.current.clone() {
+                if !visited.insert((key, self.pc)) {
+                    self.stats.stalled_loops += 1;
+                    return Err(VmError::StalledLoop {
+                        executed,
+                        scene: self
+                            .current
+                            .as_ref()
+                            .map_or_else(String::new, |k| k.qualified()),
+                        pc: self.pc,
+                    });
+                }
+            }
 
             let Some(instr) = self.peek_instr().cloned() else {
                 // 走到程序末尾，等价于引擎在最后一条之后把行指针推过 `}/`，
@@ -489,6 +529,8 @@ impl Vm {
                     };
                     self.vars.insert(var, v);
                     self.stats.assigns += 1;
+                    // 状态变了 ⇒ 之前到过的位置不再代表「必然重演」
+                    visited.clear();
                     self.pc += 1;
                 }
 
@@ -652,7 +694,12 @@ impl Vm {
 
     fn peek_instr(&self) -> Option<&Instr> {
         let key = self.current.as_ref()?;
-        self.scenes.get(key)?.program.code.get(self.pc).map(|a| &a.instr)
+        self.scenes
+            .get(key)?
+            .program
+            .code
+            .get(self.pc)
+            .map(|a| &a.instr)
     }
 
     /// 离开当前程序块（`}/` 执行期 / 裸 `/` 且栈空 / 掉出程序末尾）。
@@ -781,13 +828,23 @@ impl Vm {
         if let Some(key) = self.resolve_scene(target) {
             return Resolution::Local { scene: key, pc: 0 };
         }
-        // ③ `XXXX->IDSyyyy`：`->` 后半段是场景 ID
+        // ③ `XXXX->SEC`：先看 SEC 是不是场景 ID，**再**看它是不是标签
         if let Some(sec) = section {
             let sec = sec.trim();
             if let Some(key) = self.resolve_scene(sec) {
                 return Resolution::Local { scene: key, pc: 0 };
             }
-            // ④ 前后都不是本地场景 ⇒ 需要装载 `XXXX.scn`（引擎的 strncpy(4)+".scn"）
+            // ⚠ 这里必须查标签，否则会漏掉 26 个真实跳转。
+            // 例：`>1152->L1152001` 的目标是**文件 1152 里的标签**，
+            // 不是场景 ID。漏了这一步会让 `Vm::add_script` 装了全部脚本
+            // 之后仍然返回 `SceneChange`（开发期实测 20 次误报）。
+            if let Some((key, pc)) = self.labels.get(sec) {
+                return Resolution::Local {
+                    scene: key.clone(),
+                    pc: *pc,
+                };
+            }
+            // ④ 前后都不是已装载的 ⇒ 需要装载 `XXXX.scn`（引擎的 strncpy(4)+".scn"）
             let file = target
                 .chars()
                 .take(4)
@@ -849,9 +906,7 @@ impl Vm {
                 id: arg_int(args, 3).or_else(|| arg_int(args, 0)).unwrap_or(0) as u32,
             },
             // `\Wait(t)`：秒 → 毫秒（docs/08 §1.3 / docs/10 §3.6）
-            "WAIT" => Action::Wait {
-                ms: wait_ms(args),
-            },
+            "WAIT" => Action::Wait { ms: wait_ms(args) },
             // `\Exit(n)`：脚本结束（docs/08 §1.3，状态码 15）
             "EXIT" => {
                 self.state = RunState::Finished;

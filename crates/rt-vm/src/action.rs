@@ -210,6 +210,7 @@ mod tests {
             Action::Wait { ms: 1000 },
             Action::Choice { options: vec![] },
             Action::SceneChange {
+                file: Some("0100".into()),
                 target: "IDS1001".into(),
             },
             Action::Exit,
