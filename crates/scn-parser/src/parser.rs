@@ -117,7 +117,12 @@ pub fn parse(src: &str) -> Result<Script, ParseError> {
                 });
             }
             None => {
-                // 不属于任何场景的散行：不能丢，塞进一个匿名场景里
+                // 不属于任何场景的散行：不能丢，塞进一个 id 为空的匿名场景里。
+                //
+                // 实测只有 1 处：`3E69D85A` 这份脚本在最后一个 `}/` 之后
+                // 还留了一行 `\BGM(1,013,3,0,0)`（其余全是空行）。
+                // 这行在原文件里确实在场景块之外，所以不能强行并进上一个场景 ——
+                // 那样就是编造结构。如实保留成匿名场景，由统计看见。
                 let header_line = cur.pos + 1;
                 let mut body = Vec::new();
                 while cur.pos < cur.lines.len() {

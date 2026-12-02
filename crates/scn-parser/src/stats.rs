@@ -241,7 +241,8 @@ pub fn expr_shape(e: &Expr) -> String {
     }
 }
 
-/// 把 `Raw` 行归一化成形状：数字 → `#`，连续空白 → 单空格。
+/// 把 `Raw` 行归一化成形状：数字 → `#`，连续空白 → 单空格，
+/// 非 ASCII 字节 → `<XX>`（便于人眼看出到底是哪些字节）。
 ///
 /// 目的是让「同一类无法识别的行」聚到一起，看看到底是什么。
 pub fn raw_shape(line: &str) -> String {
@@ -249,6 +250,14 @@ pub fn raw_shape(line: &str) -> String {
     let mut prev_digit = false;
     let mut prev_space = false;
     for ch in line.trim().chars() {
+        let cp = ch as u32;
+        // 非 ASCII：这是 GBK 原始字节的 Latin-1 映射，打成十六进制才看得懂
+        if cp > 0x7F {
+            out.push_str(&format!("<{cp:02X}>"));
+            prev_digit = false;
+            prev_space = false;
+            continue;
+        }
         if ch.is_ascii_digit() {
             if !prev_digit {
                 out.push('#');

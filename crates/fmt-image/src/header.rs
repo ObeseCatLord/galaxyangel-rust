@@ -40,7 +40,7 @@ pub const MAX_SIDE: u32 = 8192;
 pub const MAX_PIXELS: u32 = 16 * 1024 * 1024;
 
 /// 贴图变体 —— **只列本作 PC 版实测出现过的四种**（docs/03 §6.2，4701/4701 命中）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ImageKind {
     /// magic `T32 `：32bpp BGRA8888
     T32,

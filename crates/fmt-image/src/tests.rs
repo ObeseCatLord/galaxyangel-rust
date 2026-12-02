@@ -31,7 +31,7 @@ fn block(x: i32, y: i32, w: i32, h: i32, pixels: Vec<u8>) -> Block {
 }
 
 /// 按规格拼一张合法贴图载荷。
-pub(crate) fn build(
+fn build(
     magic: &[u8; 4],
     width: u32,
     height: u32,
@@ -504,7 +504,18 @@ fn block_offset_out_of_range_errors() {
 
 #[test]
 fn block_pixels_out_of_range_errors() {
-    let mut data = single(b"T32 ", 4, 4, None, &[vec![0u8; 64]]);
+    let mut data = single(
+        b"T32 ",
+        4,
+        4,
+        None,
+        &[
+            vec![0u8; 16],
+            vec![0u8; 16],
+            vec![0u8; 16],
+            vec![0u8; 16],
+        ],
+    );
     // 把块宽改成 100 而数据只有 4×4 → 像素区越界
     put_i32(&mut data, 0x24 + 8, 100);
     match Surface::decode(&data) {
@@ -541,7 +552,7 @@ fn bad_block_rects_error() {
 #[test]
 fn truncated_every_prefix_is_err_and_never_panics() {
     for magic in [*b"T32 ", *b"4444", *b"1555", *b"TBM "] {
-        let data = single(magic, 3, 2, Some(16), &[vec![0u8; 8], vec![0u8; 8]]);
+        let data = single(&magic, 3, 2, Some(16), &[vec![0u8; 8], vec![0u8; 8]]);
         for len in 0..data.len() {
             let got = Surface::decode(&data[..len]);
             assert!(got.is_err(), "{magic:?} 截断到 {len} 字节竟然解码成功");
@@ -563,7 +574,7 @@ fn mutated_bytes_never_panic() {
     };
 
     let seeds = [
-        single(b"T32 ", 3, 2, None, &[vec![0u8; 24], vec![0u8; 24]]),
+        single(b"T32 ", 3, 2, None, &[vec![0u8; 12], vec![0u8; 12]]),
         single(b"4444", 3, 2, None, &[vec![0u8; 8], vec![0u8; 8]]),
         single(b"1555", 3, 2, None, &[vec![0u8; 8], vec![0u8; 8]]),
         single(b"TBM ", 3, 2, Some(16), &[vec![0u8; 8], vec![0u8; 8]]),
