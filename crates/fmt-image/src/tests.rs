@@ -269,9 +269,29 @@ fn tbm16_x1r5g5b5_bit_layout() {
 }
 
 #[test]
+fn tbm16_rgb555_bit_layout() {
+    // 实测支持的布局：R=15..11、G=10..6、B=4..0，bit5 空出，无 alpha
+    let v: u16 = (21 << 11) | (10 << 6) | 7;
+    let data = single(b"TBM ", 1, 1, Some(16), &[row_u16(&[v])]);
+    let img = Surface::decode_with(&data, DecodeOptions::with_tbm16(Tbm16Layout::Rgb555))
+        .expect("合法 TBM 16bpp");
+    assert_eq!(img.pixel(0, 0), Some([173, 82, 57, 255]));
+    assert!(img.is_opaque());
+
+    // bit5 被忽略：把它置 1 不影响任何通道
+    let v5: u16 = v | 0x20;
+    let data5 = single(b"TBM ", 1, 1, Some(16), &[row_u16(&[v5])]);
+    let img5 = Surface::decode_with(&data5, DecodeOptions::with_tbm16(Tbm16Layout::Rgb555))
+        .expect("合法 TBM 16bpp");
+    assert_eq!(img5.pixel(0, 0), img.pixel(0, 0));
+}
+
+#[test]
 fn default_tbm16_layout_follows_feature() {
     let expected = if cfg!(feature = "tbm16-x1r5g5b5") {
         Tbm16Layout::X1R5G5B5
+    } else if cfg!(feature = "tbm16-rgb555") {
+        Tbm16Layout::Rgb555
     } else {
         Tbm16Layout::A1R5G5B5
     };
@@ -279,11 +299,33 @@ fn default_tbm16_layout_follows_feature() {
     assert_eq!(DecodeOptions::default().tbm16, expected);
 
     // `decode` 必须与 `decode_with(default)` 完全一致
-    let v: u16 = 0x8000 | (21 << 11) | (10 << 6) | (7 << 1);
+    let v: u16 = 0x8000 | (21 << 11) | (10 << 6) | 7;
     let data = single(b"TBM ", 1, 1, Some(16), &[row_u16(&[v])]);
     let a = Surface::decode(&data).unwrap();
     let b = Surface::decode_with(&data, DecodeOptions::default()).unwrap();
     assert_eq!(a, b);
+}
+
+#[test]
+fn three_tbm16_layouts_disagree_on_purpose() {
+    // 同一个字在三种解释下必须给出三组不同颜色，证明开关真的生效
+    let v: u16 = 0xE759; // 实测里最常见的一类背景像素
+    let data = single(b"TBM ", 1, 1, Some(16), &[row_u16(&[v])]);
+    let pick = |layout| {
+        Surface::decode_with(&data, DecodeOptions::with_tbm16(layout))
+            .unwrap()
+            .pixel(0, 0)
+            .unwrap()
+    };
+    let a1 = pick(Tbm16Layout::A1R5G5B5);
+    let x1 = pick(Tbm16Layout::X1R5G5B5);
+    let rgb = pick(Tbm16Layout::Rgb555);
+    assert_ne!(a1, x1);
+    assert_ne!(a1, rgb);
+    assert_ne!(x1, rgb);
+    // Rgb555 与 A1 的 R/G 相同、B 不同（A1 的 B 是右移一位的版本）
+    assert_eq!((a1[0], a1[1]), (rgb[0], rgb[1]));
+    assert_ne!(a1[2], rgb[2]);
 }
 
 #[test]

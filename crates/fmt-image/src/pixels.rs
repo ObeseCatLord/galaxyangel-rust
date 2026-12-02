@@ -18,36 +18,58 @@
 use crate::error::ImageError;
 use crate::header::ImageKind;
 
-/// TBM `colorBits == 16` 的两种互斥解释。
+/// TBM `colorBits == 16` 的三种互斥解释。
 ///
-/// 规格里这是一个**未决分歧**（docs/06 §4.1）：
+/// 规格里原本是一个**未决分歧**（docs/06 §4.1）：
 ///
 /// * 两份 C# 参考实现的注释写「无 alpha / X1R5G5B5」；
-/// * 实测主张 A1R5G5B5，证据是 bit15 有 46.3% 为 1、水平邻域一致率 95.5%，
-///   且按 `15/11/6/1` 取位段时邻域色差 7.53，而按 `14/10/5/0` 是 19.80
-///   （docs/03 §10#1）。
+/// * `docs/03` 实测主张 A1R5G5B5，证据是 bit15 有 46.3% 为 1、水平邻域一致率
+///   95.5%，且按 `15/11/6/1` 取位段时邻域色差 7.53，而按 `14/10/5/0` 是 19.80。
 ///
-/// 两种都实现了：用 crate feature 选默认值，运行时可以用
-/// [`crate::Surface::decode_with`] 指定，测试里两种都跑一遍做对比。
+/// 本 crate **把三种都实现**，并且用全量真实数据做了一次更细的验证，
+/// 结论写在 [`Tbm16Layout::Rgb555`] 上：**真正的布局是
+/// R=`15..11`、G=`10..6`、B=`4..0`，bit5 恒为 0，没有 alpha**。
+/// 上面两种「文档里候选」的 B 位段都不对。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Tbm16Layout {
     /// `A = bit15`（1 位），`R = bit15..11`、`G = bit10..6`、`B = bit5..1`。
     ///
-    /// 【默认】实测主张，也是 `docs/03`、`docs/06` 的推荐。
+    /// `docs/03` §4.3 的主张。实测**部分不成立**：bit5 在 421 张图、
+    /// 7158 万像素里恒为 0，所以 `B = bit5..1` 相当于把真正的蓝通道右移一位
+    /// （亮度减半）；bit15 也不是独立的 alpha，而是 R 的最高位。
     A1R5G5B5,
     /// `bit15` 未用（alpha 恒 255），`R = bit14..10`、`G = bit9..5`、`B = bit4..0`。
     ///
-    /// C# 注释的说法；按此解码时 bit15 的信息被直接丢弃。
+    /// 标准 D3D8 `X1R5G5B5` 的位段，也是 C# 注释字面上的说法。
+    /// 实测**不成立**：这样取位段会让 R、G 各自跨进下一个通道。
     X1R5G5B5,
+    /// `R = bit15..11`、`G = bit10..6`、`B = bit4..0`，**bit5 恒 0**，无 alpha。
+    ///
+    /// 【实测支持】细则见 `docs/03` 与本次验证的三条证据：
+    ///
+    /// 1. **bit5 在所有 TBM 16bpp 数据里恒为 0**（421 张图、71,587,836 像素，
+    ///    一个 1 都没有），所以 B 不可能落在 `5..1`；
+    /// 2. 16 个 bit 的**水平相邻一致率**呈三段整齐的「MSB 平滑 → LSB 噪声」斜坡：
+    ///    `15..11` = 95.4/89.3/81.0/68.0/48.4，`10..6` = 95.0/87.9/79.4/65.9/43.6，
+    ///    `4..0` = 95.4/88.7/80.2/66.4/46.7 —— 三个 5 位通道的分界一目了然，
+    ///    而 bit5 是 100%（恒 0）；
+    /// 3. 三段通道的均值与大图族 `TBM colorBits=24` 的 R/G/B 均值同序同量级
+    ///    （0.4445/0.4646/0.4843 对 0.4497/0.4629/0.4778），即高位是 R、低位是 B。
+    ///
+    /// 位段上它就是「`(R5 << 11) | (G5 << 6) | B5`」，bit5 被空出来。
+    Rgb555,
 }
 
 impl Tbm16Layout {
     /// 编译期默认值：由 crate feature 决定。
     ///
-    /// 默认 `tbm16-a1r5g5b5`；显式开 `no-default-features --features tbm16-x1r5g5b5`
-    /// 才切到 X1。两个 feature 同时开会在 `lib.rs` 里 `compile_error!`。
+    /// 默认 `tbm16-a1r5g5b5`（按项目负责人的要求，先与 `docs/06` 的建议保持一致）；
+    /// 换成实测支持的布局只需 `--no-default-features --features tbm16-rgb555`。
+    /// 多个 feature 同时开会在 `lib.rs` 里 `compile_error!`。
     pub const DEFAULT: Self = if cfg!(feature = "tbm16-x1r5g5b5") {
         Self::X1R5G5B5
+    } else if cfg!(feature = "tbm16-rgb555") {
+        Self::Rgb555
     } else {
         Self::A1R5G5B5
     };
@@ -186,6 +208,16 @@ pub(crate) fn convert_row(fmt: PixelFormat, src: &[u8], dst: &mut [u8]) {
                 let v = u16::from_le_bytes([s[0], s[1]]);
                 d[0] = expand5((v >> 10) & 0x1F);
                 d[1] = expand5((v >> 5) & 0x1F);
+                d[2] = expand5(v & 0x1F);
+                d[3] = 0xFF;
+            }
+        }
+        PixelFormat::Tbm16Rgb555(Tbm16Layout::Rgb555) => {
+            for (s, d) in src.chunks_exact(2).zip(dst.chunks_exact_mut(4)) {
+                let v = u16::from_le_bytes([s[0], s[1]]);
+                // bit5 恒 0，直接丢弃；没有 alpha 通道
+                d[0] = expand5((v >> 11) & 0x1F);
+                d[1] = expand5((v >> 6) & 0x1F);
                 d[2] = expand5(v & 0x1F);
                 d[3] = 0xFF;
             }

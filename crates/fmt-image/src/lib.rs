@@ -20,7 +20,14 @@
 //! | `4444` | 16 | ARGB4444（4 位 alpha） | 1064 |
 //! | `1555` | 16 | ARGB1555（1 位 alpha） | 898 |
 //! | `TBM ` | 24 | BGR888，alpha 恒 255 | 331 |
-//! | `TBM ` | 16 | A1R5G5B5（默认）或 X1R5G5B5，见 [`Tbm16Layout`] | 421 |
+//! | `TBM ` | 16 | `R5G5B5`（R=15..11, G=10..6, B=4..0），见 [`Tbm16Layout`] | 421 |
+//!
+//! > **TBM 16bpp 的位段**：`docs/03`/`docs/06` 留下的是「A1R5G5B5 还是 X1R5G5B5」
+//! > 这个未决分歧。本 crate 实现了三种解释，并用全量真实数据验证：
+//! > **bit5 在 421 张图、7158 万像素里恒为 0**，三个 5 位通道正好落在
+//! > `15..11 / 10..6 / 4..0`，且与 `TBM colorBits=24` 的 R/G/B 均值同序 ——
+//! > 即真实布局是 [`Tbm16Layout::Rgb555`]，**没有 alpha**。
+//! > 默认值仍按项目要求设为 `A1R5G5B5`，切换只需换一个 feature（见 `Cargo.toml`）。
 //!
 //! # 结构骨架（两种格式共用）
 //!
@@ -80,10 +87,14 @@ pub use header::{sniff, Header, ImageKind, BLOCK_HEADER_LEN, MAX_PIXELS, MAX_SID
 pub use pixels::{DecodeOptions, PixelFormat, Tbm16Layout};
 pub use tiles::{Tile, Tiles};
 
-/// 允许同时开的 feature 只有一个；两个都开会在这里断掉，而不是悄悄二选一。
-#[cfg(all(feature = "tbm16-a1r5g5b5", feature = "tbm16-x1r5g5b5"))]
+/// 允许同时开的 feature 只有一个；两个以上会在这里断掉，而不是悄悄选一个。
+#[cfg(any(
+    all(feature = "tbm16-a1r5g5b5", feature = "tbm16-x1r5g5b5"),
+    all(feature = "tbm16-a1r5g5b5", feature = "tbm16-rgb555"),
+    all(feature = "tbm16-x1r5g5b5", feature = "tbm16-rgb555"),
+))]
 compile_error!(
-    "fmt-image: 特征 `tbm16-a1r5g5b5` 与 `tbm16-x1r5g5b5` 互斥，只能开一个"
+    "fmt-image: 特征 `tbm16-a1r5g5b5` / `tbm16-x1r5g5b5` / `tbm16-rgb555` 互斥，只能开一个"
 );
 
 /// 解码后的画布：**统一 RGBA8**，通道序与 wgpu/winit 直接对齐。

@@ -368,6 +368,191 @@ fn every_block_is_balanced_on_real_data() {
 }
 
 // ----------------------------------------------------------------------
+// 交叉验证：用 list.txt + nametable 确认那 318 条确实是 `.scn`
+// ----------------------------------------------------------------------
+
+/// 找一份可用的 `list.txt`（真实数据目录旁边 / 逆向工作目录）。
+///
+/// 找不到就跳过 —— CI 上没有这份表时不该红。
+fn find_list_txt() -> Option<std::path::PathBuf> {
+    const CANDIDATES: &[&str] = &[
+        r"E:\GalaxyAngelXbox\bin\Debug\net8.0\list.txt",
+        r"D:\ga\Dat\list.txt",
+        r"D:\ga_remake\list.txt",
+    ];
+    for c in CANDIDATES {
+        let p = std::path::Path::new(c);
+        if p.is_file() {
+            return Some(p.to_path_buf());
+        }
+    }
+    None
+}
+
+#[test]
+fn named_decimal_scn_count_is_317() {
+    let Some(dir) = dat_dir_or_skip() else {
+        return;
+    };
+
+    // 用 nametable::filehash 对 list.txt 建 hash → 名字表
+    let Some(list) = find_list_txt() else {
+        eprintln!("跳过：找不到 list.txt");
+        return;
+    };
+    let text = std::fs::read_to_string(&list).expect("读 list.txt 失败");
+    let mut table: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
+    for line in text.lines() {
+        let name = line.trim();
+        if name.is_empty() || name.starts_with('#') {
+            continue;
+        }
+        table.insert(nametable::filehash(name), name.to_string());
+    }
+
+    let archive = HubArchive::open(&dir, 1).expect("打开 gadat001 失败");
+    let mut named_scn = 0usize;
+    let mut unnamed = Vec::new();
+    for entry in archive.entries() {
+        match table.get(&entry.hash) {
+            Some(name) if name.to_ascii_lowercase().ends_with(".scn") => named_scn += 1,
+            Some(_) => {}
+            None => unnamed.push(entry.hash),
+        }
+    }
+
+    println!(
+        "gadat001: {} 条里 {} 条反查到 `.scn` 名字，{} 条未收录进 list.txt",
+        archive.entries().len(),
+        named_scn,
+        unnamed.len()
+    );
+
+    // docs/04 §4.1：gadat001 有 317 条 `.scn` 名字 + 11 条未反查到名字
+    assert_eq!(named_scn, 317, "有名字的 `.scn` 应为 317 条（docs/04 §4.1）");
+    assert_eq!(unnamed.len(), 11, "未收录的条目应为 11 条（docs/04 §4.1）");
+
+    // 未收录的 11 条中，应当恰好有 1 条是 `.scn`（以 `ID` 开头）+ 2 条 `.tbl`（IIDX）
+    // + 其余非脚本。这里只核对「ID 开头的有名字 scn = 317，总数 318」。
+    let mut id_entries = 0usize;
+    for entry in archive.entries() {
+        let mut r = archive.open_reader(entry).expect("open_reader 失败");
+        let mut head = [0u8; 2];
+        if r.read_exact(&mut head).is_ok() && &head == b"ID" {
+            id_entries += 1;
+        }
+    }
+    assert_eq!(
+        id_entries,
+        named_scn + 1,
+        "`ID` 开头的条目应当是有名 scn（317）+ 未收录的那一条"
+    );
+}
+
+// ----------------------------------------------------------------------
+// 与 IDA 指令表交叉验证
+// ----------------------------------------------------------------------
+
+/// docs/07 §1.2 从 `0x4E26F4`~`0x4E277C` 提取的指令指针表（36 项，转大写）。
+///
+/// 注意表里索引 7 是**单独一个 `\`**（裸反斜杠），这里不参与名字比对。
+const IDA_TABLE: &[&str] = &[
+    "SCENECHG",
+    "GFLASH",
+    "GSHAKESTART",
+    "GSHAKEOFF",
+    "GFADE",
+    "BMOVE",
+    "GCUT",
+    "WAIT",
+    "CALCFORM",
+    "SELNUM",
+    "SELSTART",
+    "FONTCOLOR",
+    "FONTSIZE",
+    "BGM",
+    "VOICE",
+    "SE",
+    "MOVIE",
+    "SAVELABEL",
+    "GETRAND",
+    "RANDJUMP",
+    "SPEAKER",
+    "EXIT",
+    "ITEMWIN",
+    "FACE",
+    "TIMESET",
+    "TIMEADD",
+    "ICATCH",
+    "PARAMWIN",
+    "TIMECHECK",
+    "RATSHOW",
+    "RATWAIT",
+    "RATCLEAR",
+    "CHAPTER",
+    "FONTCLEAR",
+];
+
+#[test]
+fn observed_commands_vs_ida_table() {
+    let Some(samples) = load_scn_samples() else {
+        return;
+    };
+
+    let mut st = Stats::default();
+    for sample in &samples {
+        let script = parse_bytes(&sample.bytes).expect("应当解析成功");
+        st.add(&script);
+    }
+
+    let mut not_in_table: Vec<(&String, usize)> = Vec::new();
+    for (name, n) in &st.command_names {
+        if !IDA_TABLE.contains(&name.as_str()) {
+            not_in_table.push((name, *n));
+        }
+    }
+
+    println!("\n实测出现 {} 种指令名，其中不在 IDA 36 项表里的：", st.command_names.len());
+    for (name, n) in &not_in_table {
+        println!("  {name:<14} {n}");
+    }
+
+    // 实测里 `\SeStateChg` 出现 1467 次，但 docs/07 §1.2 的指针表里**没有**它。
+    // docs/07 §1.1 末尾自己也注明：「`\SeStateChg(` 和 `\SaveEnable(` 未出现在此表中
+    // —— 未验证它们如何被调用」。这里把这个缺口固化成断言，避免以后被当成已知。
+    assert_eq!(
+        not_in_table.len(),
+        1,
+        "应当只有 1 种指令名不在 IDA 表里（即 `SeStateChg`），实际：{not_in_table:?}"
+    );
+    assert_eq!(not_in_table[0].0, "SESTATECHG");
+    assert_eq!(
+        not_in_table[0].1, 1467,
+        "`\\SeStateChg` 应为 1467 次（docs/04 §4.5 同值）"
+    );
+
+    // 反过来：IDA 表里被真实数据用到的有多少种？
+    let used: Vec<&&str> = IDA_TABLE
+        .iter()
+        .filter(|n| st.command_names.contains_key(**n))
+        .collect();
+    println!("IDA 表里在真实数据中出现过的：{} / {} 种", used.len(), IDA_TABLE.len());
+    let unused: Vec<&&str> = IDA_TABLE
+        .iter()
+        .filter(|n| !st.command_names.contains_key(**n))
+        .collect();
+    println!("IDA 表里有、但真实数据没出现的：");
+    for n in &unused {
+        println!("  {n}");
+    }
+    assert_eq!(
+        used.len() + unused.len(),
+        IDA_TABLE.len(),
+        "自检：分类必须覆盖整张表"
+    );
+}
+
+// ----------------------------------------------------------------------
 // 压力：全部真实数据跑一遍不许 panic、不许丢字节
 // ----------------------------------------------------------------------
 

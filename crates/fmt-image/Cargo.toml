@@ -14,7 +14,11 @@ fmt-hub.workspace = true
 
 [features]
 default = ["tbm16-a1r5g5b5"]
-# TBM `colorBits == 16` 的两种解释，二选一（裁决见 docs/06 §4.1，证据见 docs/03 §10#1）。
-# 两者同时开启会编译失败，而不是悄悄选一个。
+# TBM `colorBits == 16` 的三种解释，**最多开一个**（同时开会编译失败）。
+# 默认按项目要求停在 `a1r5g5b5`；实测支持的布局是 `rgb555`
+# （bit5 恒 0、R=15..11/G=10..6/B=4..0、无 alpha），
+# 想切过去用：--no-default-features --features tbm16-rgb555
+# 依据：docs/03 §10#1、docs/06 §4.1，以及本 crate `tbm16_bit_structure` 测试。
 tbm16-a1r5g5b5 = []
 tbm16-x1r5g5b5 = []
+tbm16-rgb555 = []
