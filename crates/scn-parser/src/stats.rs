@@ -251,8 +251,10 @@ pub fn raw_shape(line: &str) -> String {
     let mut prev_space = false;
     for ch in line.trim().chars() {
         let cp = ch as u32;
-        // 非 ASCII：这是 GBK 原始字节的 Latin-1 映射，打成十六进制才看得懂
-        if cp > 0x7F {
+        // `U+0080..=U+00FF` 正是 [`crate::text`] 的 Latin-1 映射区间，
+        // 也就是 GBK 原始字节。打成十六进制才看得懂。
+        // 更高的码位说明调用方传的是真 UTF-8 文本，原样显示即可。
+        if (0x80..=0xFF).contains(&cp) {
             out.push_str(&format!("<{cp:02X}>"));
             prev_digit = false;
             prev_space = false;

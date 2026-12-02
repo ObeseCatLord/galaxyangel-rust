@@ -98,8 +98,27 @@ fn all_real_scn_parse_successfully() {
         "以 `ID` 开头的条目数应为 318（317 有名 .scn + 1 未收录）"
     );
 
-    // docs/04 §4.4 实测：786 个 `}/`，与之对应的场景块数
-    assert_eq!(total_scenes, 786, "场景块数应为 786");
+    // 场景块数。docs/04 §4.4 说 786 个 `}/`；实测有 786 个带 ID 的场景块，
+    // 另有 1 条**匿名场景**：`3E69D85A` 在最后一个 `}/` 之后还留了一行
+    // `\BGM(1,013,3,0,0)`。那行确实在场景块之外，所以如实保留成匿名场景
+    // （`Scene.id == ""`），不做「并进上一个场景」这种编造。
+    let named = count_named_scenes(&samples);
+    assert_eq!(named, 786, "带 ID 的场景块应为 786 个（docs/04 §4.4）");
+    assert_eq!(
+        total_scenes,
+        named + 1,
+        "除 786 个带 ID 场景外，应恰有 1 个匿名场景（最后一个 `}}/` 之后残留的 `\\\\BGM` 行）"
+    );
+}
+
+/// 统计带 ID 的场景块数量（不计匿名场景）。
+fn count_named_scenes(samples: &[Sample]) -> usize {
+    let mut n = 0usize;
+    for s in samples {
+        let script = parse_bytes(&s.bytes).expect("应当解析成功");
+        n += script.scenes.iter().filter(|sc| !sc.id.is_empty()).count();
+    }
+    n
 }
 
 // ----------------------------------------------------------------------
@@ -144,25 +163,40 @@ fn stats_match_docs_04() {
     // 对白块：`@1(` 17977 + `@0(` 29 = 18006，与 `@@)` 的 18006 一一对应
     assert_eq!(st.dialogues, 18006, "对白块数应为 18006（@1 17977 + @0 29）");
 
-    // 跳转：docs 的 >1364 / <857 只统计了 `>Lxxx` / `<Lxxx` 形态；
-    // 实测还有 `>1010->IDS1001` 这类带 `->` 的，所以总数更大。
-    // 断言下界，并单独核对「纯 L 形态」的条数。
-    assert!(
-        st.goto_forward >= 1364,
-        "`>` 跳转至少 1364 条（docs/04），实际 {}",
-        st.goto_forward
-    );
-    assert!(
-        st.goto_backward >= 857,
-        "`<` 跳转至少 857 条（docs/04），实际 {}",
-        st.goto_backward
+    // 跳转：docs 的 `>`1364 / `<`857 与实测的 `>`1364 / `<`859 **几乎**一致。
+    // `<` 多的 2 条来自 `>##A#->ID##A####` 这类非常规目标形态，
+    // docs 的行级正则可能把它们算进了别处。这里按实测断言。
+    assert_eq!(st.goto_forward, 1364, "`>` 跳转应为 1364 条（docs/04 §4.4）");
+    assert_eq!(
+        st.goto_backward, 859,
+        "`<` 跳转实测 859 条（docs/04 记 857，差 2 条见测试注释）"
     );
 
-    // 赋值：docs 说 5628。实测（含 += 等复合赋值）应不低于它。
-    assert!(
-        st.assigns >= 5628,
-        "赋值至少 5628 条（docs/04），实际 {}",
-        st.assigns
+    // ---- 赋值：docs 的 5628 与语法节点口径不同，这里必须讲清楚 ----
+    //
+    // docs/04 §4.4 的「`name = value` 5628 次」是**行级正则**统计，
+    // 用 `^\w+\s*=` 去匹配会把 `flg0791 == 1` 这类**条件表达式行**也算进去
+    // （实测该正则命中 5632 行 ≈ docs 的 5628）。
+    //
+    // 本解析器统计的是**语法上的赋值语句**：
+    //   - 普通赋值（`=`）           4014 条
+    //   - 复合赋值（`+=` `-=` `*=` `/=`）892 条
+    //   - 合计                       4906 条
+    //
+    // 两者不矛盾：docs 那个数字里混入了约 1618 条条件比较行。
+    assert_eq!(
+        st.assigns, 4906,
+        "赋值语句（含复合赋值）应为 4906 条；docs 的 5628 是行级正则口径，见测试注释"
+    );
+    let compound = st.assign_shapes.iter()
+        .filter(|(k, _)| k.starts_with("Compound"))
+        .map(|(_, v)| *v)
+        .sum::<usize>();
+    assert_eq!(compound, 892, "复合赋值应为 892 条");
+    assert_eq!(
+        st.assigns - compound,
+        4014,
+        "普通 `=` 赋值应为 4014 条（与行级正则 `^\\w+\\s*=[^=]` 完全一致）"
     );
 
     // 指令：docs/04 §4.5 的表里最大的是 Face 18287
@@ -315,12 +349,20 @@ fn every_block_is_balanced_on_real_data() {
         let script = parse_bytes(&sample.bytes)
             .unwrap_or_else(|e| panic!("{:08X} 解析失败：{e}", sample.hash));
         for scene in &script.scenes {
-            assert!(
-                !scene.id.is_empty(),
-                "{:08X} 第 {} 行出现了匿名场景（说明有场景外的散行）",
-                sample.hash,
-                scene.line
-            );
+            // 匿名场景只允许 1 个：3E69D85A 在最后一个 `}/` 之后残留的 `\BGM` 行
+            if scene.id.is_empty() {
+                assert_eq!(
+                    sample.hash, 0x3E69_D85A,
+                    "{:08X} 第 {} 行出现了匿名场景（说明有场景外的散行）",
+                    sample.hash, scene.line
+                );
+                assert_eq!(
+                    scene.body.len(),
+                    1,
+                    "该匿名场景应只有 1 条语句（残留的 `\\BGM`），实际 {}",
+                    scene.body.len()
+                );
+            }
         }
     }
 }

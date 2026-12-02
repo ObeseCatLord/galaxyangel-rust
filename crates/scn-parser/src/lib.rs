@@ -64,9 +64,9 @@
 //! | 复合赋值 `+=` 的含义 | 单独变体，不展开成 `x = x + y` | 无证据 |
 
 #![forbid(unsafe_code)]
-// 公开项都写了文档；结构体字段级别的文档只在本 crate 认为有必要时写，
-// 因此这里用 warn 而不是 deny（避免为了消警告堆无信息量的 `/// 字段`）。
-#![warn(missing_docs)]
+// 公开 API 与**全部字段**都写了文档 —— 字段文档说明「这里装的是什么」，
+// 不是为消警告写的占位。
+#![deny(missing_docs)]
 
 pub mod ast;
 pub mod parser;
@@ -84,7 +84,9 @@ pub use text::{bytes_to_text, escape_for_log, has_non_ascii, text_to_bytes};
 /// 一次解析 + 统计的便捷结果。
 #[derive(Debug, Clone)]
 pub struct ParsedFile {
+    /// 解析出的语法树。
     pub script: Script,
+    /// 该文件的语法统计。
     pub stats: Stats,
 }
 

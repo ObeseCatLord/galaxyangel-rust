@@ -4,7 +4,9 @@ members = [
     "crates/asset-source",
     "crates/nametable",
     "crates/fmt-hub",
+    "crates/fmt-tbl",
     "crates/fmt-image",
+    "crates/fmt-tbl",
     "crates/scn-parser",
     "crates/rt-gfx",
 ]
@@ -23,5 +25,6 @@ license = "MIT OR Apache-2.0"
 asset-source = { path = "crates/asset-source" }
 nametable = { path = "crates/nametable" }
 fmt-hub = { path = "crates/fmt-hub" }
+fmt-tbl = { path = "crates/fmt-tbl" }
 fmt-image = { path = "crates/fmt-image" }
 scn-parser = { path = "crates/scn-parser" }

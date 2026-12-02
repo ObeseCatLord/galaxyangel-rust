@@ -1,7 +1,79 @@
 # 13 IIDX 格式探查记录（lead 初步）
 
-> `impl-tbl` 子代理失败后，lead 做的可行性探查。**结论未完成**，
-> 已移交给 `rev-iidx` 继续。本文件只记录**已验证的事实**，供接手者省时间。
+> ⚠ **本文件的推测部分已被 `docs/11-IIDX格式与UI配置.md` 完全取代，且有多处被推翻。**
+> 保留本文件只为记录踩过的坑。**以 `docs/11` 为准。**
+>
+> 我的三个错误：
+> 1. ❌ 以为魔数后那个 u32 是 version/flags → 实际是 **section 数**（没有 version 字段）
+> 2. ❌ 以为 `0x08` 起是记录表 → 实际是 **section 表**（`nsec×8` 字节），
+>    记录表在 section 表之后。这就是"offset 0x1D4 与记录区 0x34 矛盾"的根源
+> 3. ❌ 以为 IIDX 用一个未知 hash 算法 → 实际就是 `filehash` **不加小写化**的版本
+
+---
+
+## 已解决（`rev-iidx` 的结论，我已独立验证）
+
+### hash 算法
+
+```python
+def iidx_hash(s):            # 注意：不转小写
+    MASK=0xFFFFFFFF; MOD=0xFFF9D7
+    v2=v3=0
+    for ch in s:
+        c=ord(ch); v3=(v3+c)&MASK; v2=(c+(v2<<8))&MASK
+        if v2 & 0xFF800000: v2%=MOD
+    return (v2|(v3<<24))&MASK
+```
+
+**我的独立验证**：
+
+| 输入 | 结果 | 小端字节 |
+|---|---|---|
+| `ADV` | `0xDB414456` | `56 44 41 DB` = `"VDA"` + `0xDB` ✓ |
+| `BASE` | `0x1B42E9D7` | `D7 E9 42 1B` ✓ |
+
+> `BASE` 这条是**独立旁证**：我在本文件 §已验证 里记录的
+> `ga_base.tbl` 头部第一个值就是 `D7 E9 42 1B`，与 `hash("BASE")` 精确吻合。
+
+**记录键再 `| 0x80000000`**（区分"按名字索引"与"按下标索引"）。
+
+### `VDA` 之谜
+
+`ADV` 的 hash = `0xDB414456`，小端写出 = `56 44 41 DB`。
+前三个字节 `56 44 41` 就是 `"VDA"`，第四字节 `0xDB` 是字符和 `0x41+0x44+0x56`。
+
+**因为 `v2 = c + (v2<<8)` 对 ≤4 字符的串恰好等价于"ASCII 大端打包"**，
+所以短名字的 hash 小端写出来就是名字的字节反序。这不是巧合，是算法性质。
+
+### IIDX 完整结构（`docs/11` §1）
+
+```
++0x00  "IIDX"
++0x04  u32 section_count
++0x08  section[nsec × 8]  { u32 hash, u32 name_off }      按 hash 升序
+...    u32 record_count
+...    record[nrec × 24]  { section, key, id, name_off, val_off, val_len }
+...    u32 pool_len
+...    byte[n]            pool：NUL 分隔串池，名字\0值\0 平铺
+```
+
+**没有 version 字段、没有 flags 字段。**
+
+### 值是字符串，坐标在下一层
+
+`ADV` 段的值是**资源名**（`pawwin.t32` 等），**不是坐标**。
+真正的像素矩形在**那个 T32 纹理自己的头部** `posX/posY/W/H` 里。
+
+所以 UI 布局要**两层拼起来**：
+```
+IIDX 层：键 → 纹理名
+T32 头：纹理 → 屏幕矩形 (posX, posY, W, H)
+```
+
+---
+
+## 以下为 lead 最初探查的原始记录（**已被取代，仅存档**）
+
 
 ---
 

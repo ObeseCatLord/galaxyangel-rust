@@ -31,6 +31,7 @@ use crate::text;
 /// 的情况（块没闭合）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseError {
+    /// 失败类别。
     pub kind: ParseErrorKind,
     /// 出错行号（1 起）。
     pub line: usize,
@@ -38,6 +39,7 @@ pub struct ParseError {
     pub message: String,
 }
 
+/// [`ParseError`] 的类别。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParseErrorKind {
     /// 场景块没被 `}/` 闭合就到文件尾了。
@@ -416,7 +418,7 @@ fn parse_choice(cur: &mut Cursor<'_>) -> Result<Stmt, ParseError> {
         } else if parse_scene_header(t).is_some()
             || t == "}/"
             || t == "["
-            || t == "]{"
+            || t.starts_with(']')
             || is_dialogue_open(t)
         {
             // 块内出现结构符号 = 选项块没闭合。不猜，报错。
@@ -460,10 +462,9 @@ fn parse_condition(cur: &mut Cursor<'_>) -> Result<Stmt, ParseError> {
     while cur.pos < cur.lines.len() {
         let l = cur.peek().unwrap_or_default();
         let t = l.trim();
-        if t == "]{"
-            || t == "]"
-            || t == "]{"
-            || (t.starts_with(']') && t.ends_with('{'))
+        // `]{` 是实测形态；`]`、`] {`、`]}` 等变体一并容忍 ——
+        // 只要求「以 `]` 开头且后面跟或不跟 `{`」，判不了就让上层落 Raw，不猜。
+        if t.starts_with(']') && t.chars().all(|c| c == ']' || c == '{' || c == ' ')
         {
             found_body = true;
             cur.pos += 1;

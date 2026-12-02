@@ -253,9 +253,18 @@ impl Header {
 
     /// 按 magic + `colorBits` + 解码选项选像素格式。
     pub fn pixel_format(&self, opts: DecodeOptions) -> PixelFormat {
-        // Header::parse 已经保证了 colorBits ∈ {16,24,32}，这里不可能失败
-        PixelFormat::from_parts(self.kind, self.color_bits, opts)
-            .unwrap_or(PixelFormat::Bgra8888)
+        // Header::parse 已经保证 kind 与 bytes_per_pixel 自洽，这里按字节数分支即可
+        match self.kind {
+            ImageKind::T32 => PixelFormat::Bgra8888,
+            ImageKind::T32_4444 => PixelFormat::Argb4444,
+            ImageKind::T32_1555 => PixelFormat::Argb1555,
+            ImageKind::Tbm => match self.bytes_per_pixel {
+                2 => PixelFormat::Tbm16Rgb555(opts.tbm16),
+                3 => PixelFormat::Bgr888,
+                // PC 实测没有 32bpp TBM（docs/03 §8.2⑦），保留兼容分支
+                _ => PixelFormat::Bgra8888,
+            },
+        }
     }
 
     /// 遍历分块（零拷贝）。偏移表的位置与大小已在 [`Header::parse`] 校验过。

@@ -1,0 +1,15 @@
+[package]
+name = "fmt-tbl"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "IIDX 索引表格式：段 + 键值（含 hash 算法，只读、零依赖）"
+
+[dependencies]
+# 零外部依赖：只读解析 &[u8]，不碰容器层（那是 fmt-hub 的事）。
+# 规格见 docs/11-IIDX格式与UI配置.md
+
+[dev-dependencies]
+# 仅测试用：从真实容器里取 IIDX 字节做回归（tests/real_data.rs）。
+fmt-hub.workspace = true

@@ -20,6 +20,7 @@
 /// 最多的一份有 168 个）。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Script {
+    /// 场景块，按文件里的出现顺序。
     pub scenes: Vec<Scene>,
 }
 
@@ -31,7 +32,10 @@ pub struct Scene {
     /// ⚠ 实测存在 5 个**不遵循 `IDS####` 格式**的 ID（见 docs/04 §4.4 只写了
     /// `IDS<n>:{`，与真实数据不符）。这里按原文保存，不做规范化。
     pub id: String,
+
+    /// 场景体内的语句；条件块内部的语句嵌套在 [`Stmt::Cond`] 的 `body` 里。
     pub body: Vec<Stmt>,
+
     /// 该场景在原文件里的起始行号（1 起）。
     pub line: usize,
 }
@@ -62,13 +66,23 @@ pub enum Stmt {
     /// ⚠ `>` 与 `<` 的**语义未验证**（docs/04 §12.2 第 13 条）。
     /// 这里只用 `forward`（写成 `>` 还是 `<`）区分，不代表「向前/向后跳」的结论。
     /// 需要拆分 `->` 请用 [`split_goto_target`]。
-    Goto { forward: bool, target: String },
+    Goto {
+        /// 原文件里写的是 `>`（`true`）还是 `<`（`false`）。**只反映字符，不含语义。**
+        forward: bool,
+        /// 箭头之后的全部原文，可能是 `L7090002`、`1010->IDS1001`、`IDS3001` 等。
+        target: String,
+    },
 
     /// 赋值：`w027 = 0`、`flg1300 = 0`、`w029 = w030`。
     ///
     /// 复合赋值（`w033 += w012`、`w041 /= 2` 等）也归到这里，
     /// 区别体现在 [`Expr::Compound`] 上 —— 不会把 `+=` 悄悄改写成 `= x + y`。
-    Assign { var: String, value: Expr },
+    Assign {
+        /// 目标变量名，原样保留（`w027`、`flg1300`）。
+        var: String,
+        /// 右值。复合赋值时是 [`Expr::Compound`]。
+        value: Expr,
+    },
 
     /// 条件块：
     ///
@@ -82,14 +96,24 @@ pub enum Stmt {
     ///
     /// ⚠ **实测没有 `else`**（1628 个条件块无一例外），条件全不成立时去哪
     /// **未验证**（docs/04 §12.2 第 14 条）。
-    Cond { expr: Expr, body: Vec<Stmt> },
+    Cond {
+        /// 条件表达式，通常是 [`Expr::Compare`]。
+        expr: Expr,
+        /// 条件成立时执行的语句。
+        body: Vec<Stmt>,
+    },
 
     /// 引擎指令：`\Voice(GAE01002,3)`，或无形参的 `\ParamWin`。
     ///
     /// `name` 保留**原始大小写**（实测 `\BGM` 与 `\bgm` 并存，1424 / 66 次）。
     /// 引擎侧用 `_strnicmp` 前缀匹配，大小写不敏感
     /// （docs/07 §2，`0x41F390`），所以比较请走 [`Command::is`]。
-    Command { name: String, args: Vec<Arg> },
+    Command {
+        /// 指令名，**保留原始大小写**；比较请用 [`Command::is`]。
+        name: String,
+        /// 实参，按出现顺序；无形参时为空 `Vec`。
+        args: Vec<Arg>,
+    },
 
     /// 对白块：`@1(` … `@@)`。
     Dialogue(DialogueBlock),
@@ -148,6 +172,7 @@ pub enum ChoiceItem {
 pub struct Command {
     /// 指令名，**保留原始大小写**。
     pub name: String,
+    /// 实参，按出现顺序；无形参时为空 `Vec`。
     pub args: Vec<Arg>,
 }
 
@@ -170,10 +195,20 @@ impl Command {
 /// （`\BGM(1,020,3,0,0)` 的 `020` 若当成 `20` 就丢掉信息了）。
 #[derive(Debug, Clone, PartialEq)]
 pub enum Arg {
-    /// 十进制整数。`text` 是原文，含前导零（`020`、`006`）。
-    Int { value: i64, text: String },
+    /// 十进制整数。`value` 是数值，`text` 是原文（含前导零）。
+    Int {
+        /// 解析出的数值（`020` → 20）。
+        value: i64,
+        /// 原文字面量（`020`、`006`），保留前导零。
+        text: String,
+    },
     /// 浮点（`1.0`、`0.3`、`2.0`）。
-    Float { value: f64, text: String },
+    Float {
+        /// 解析出的数值。
+        value: f64,
+        /// 原文字面量（`1.0`），保留小数点后的写法。
+        text: String,
+    },
     /// `hh:mm` 形式的时间（`00:00`、`12:19`）。
     ///
     /// ⚠ 它到底是时间还是别的编号，未验证；只是形状上是 `数字:数字`。
@@ -198,19 +233,30 @@ pub enum Expr {
     Var(String),
     /// 二元运算：`w010 = w020 + w030`、`w010 = w020 / 3`。
     Binary {
+        /// 运算符。
         op: BinOp,
+        /// 左操作数。
         lhs: Box<Expr>,
+        /// 右操作数。
         rhs: Box<Expr>,
     },
     /// **复合赋值**的右值：`x += y` / `x -= y` / `x *= y` / `x /= y`。
     ///
     /// 单独开一个变体而不是展开成 `x = x + y`，因为「复合赋值」与「读改写」
     /// 在字节码层面未必等价，实测也拿不出等价性证据。
-    Compound { op: BinOp, rhs: Box<Expr> },
+    Compound {
+        /// 运算符（`+=` 对应 [`BinOp::Add`]）。
+        op: BinOp,
+        /// 右操作数（左操作数隐含就是 [`Stmt::Assign`] 的 `var`）。
+        rhs: Box<Expr>,
+    },
     /// 比较：用做 [`Stmt::Cond`] 的条件（`w004 >= w006`、`flg0791 == 1`）。
     Compare {
+        /// 比较运算符。
         op: CmpOp,
+        /// 左操作数。
         lhs: Box<Expr>,
+        /// 右操作数。
         rhs: Box<Expr>,
     },
     /// 认不出来的表达式原文。
@@ -220,9 +266,13 @@ pub enum Expr {
 /// 算术运算符。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinOp {
+    /// 加 `+`
     Add,
+    /// 减 `-`
     Sub,
+    /// 乘 `*`
     Mul,
+    /// 除 `/`
     Div,
 }
 
@@ -232,15 +282,22 @@ pub enum BinOp {
 /// 但真实数据里**一次都没出现**（docs/04 §4.4 已注明「可能未覆盖全」）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CmpOp {
+    /// 等于 `==`（实测 1552 次）
     Eq,
+    /// 不等于 `!=`（实测 0 次）
     Ne,
+    /// 大于等于 `>=`（实测 34 次）
     Ge,
+    /// 小于等于 `<=`（实测 27 次）
     Le,
+    /// 大于 `>`（实测 0 次）
     Gt,
+    /// 小于 `<`（实测 15 次）
     Lt,
 }
 
 impl CmpOp {
+    /// 该运算符的源码写法。
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Eq => "==",
@@ -254,6 +311,7 @@ impl CmpOp {
 }
 
 impl BinOp {
+    /// 该运算符的源码写法。
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Add => "+",

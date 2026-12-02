@@ -391,6 +391,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "fmt-tbl"
+version = "0.1.0"
+dependencies = [
+ "fmt-hub",
+]
+
+[[package]]
 name = "foldhash"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"

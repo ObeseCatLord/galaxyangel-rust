@@ -2,7 +2,9 @@
 //!
 //! 真实资源验证在 `tests/real_data.rs`（需要 `D:\ga\Dat`）。
 
-use crate::{DecodeOptions, Header, ImageError, ImageKind, Surface, Tbm16Layout};
+use crate::{
+    DecodeOptions, Header, ImageError, ImageKind, PixelFormat, Surface, Tbm16Layout,
+};
 
 // ----------------------------------------------------------------------
 // 合成 Data 构造器
@@ -160,6 +162,40 @@ fn kind_metadata_is_consistent() {
 // ----------------------------------------------------------------------
 // 逐格式的像素核对
 // ----------------------------------------------------------------------
+
+#[test]
+fn pixel_format_table_is_consistent() {
+    let opts = DecodeOptions::with_tbm16(Tbm16Layout::A1R5G5B5);
+    let cases = [
+        ((ImageKind::T32, None), PixelFormat::Bgra8888),
+        ((ImageKind::T32_4444, None), PixelFormat::Argb4444),
+        ((ImageKind::T32_1555, None), PixelFormat::Argb1555),
+        (
+            (ImageKind::Tbm, Some(24)),
+            PixelFormat::Bgr888,
+        ),
+        (
+            (ImageKind::Tbm, Some(16)),
+            PixelFormat::Tbm16Rgb555(Tbm16Layout::A1R5G5B5),
+        ),
+        ((ImageKind::Tbm, Some(32)), PixelFormat::Bgra8888),
+    ];
+    for ((kind, bits), expect) in cases {
+        let got = PixelFormat::from_parts(kind, bits, opts).expect("合法组合");
+        assert_eq!(got, expect, "{kind:?} {bits:?}");
+        // 字节数必须与 Header 的推断一致
+        let data = single(kind.magic(), 1, 1, bits, &[vec![0u8; got.bytes_per_pixel()]]);
+        assert_eq!(Header::parse(&data).unwrap().bytes_per_pixel, got.bytes_per_pixel());
+    }
+    assert!(matches!(
+        PixelFormat::from_parts(ImageKind::Tbm, Some(20), opts),
+        Err(ImageError::BadColorBits(20))
+    ));
+    assert!(matches!(
+        PixelFormat::from_parts(ImageKind::Tbm, None, opts),
+        Err(ImageError::BadColorBits(_))
+    ));
+}
 
 #[test]
 fn t32_is_bgra() {
