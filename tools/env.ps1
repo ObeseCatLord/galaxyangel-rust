@@ -26,6 +26,14 @@ if (-not (Test-Path $env:CARGO_HOME)) {
 # 编译产物也留在工作区
 $env:CARGO_TARGET_DIR = Join-Path $repoRoot 'target'
 
+# cargo 子命令（cargo-ndk 等）装在这里：cargo install 不能写 vendor 配置的
+# .cargohome，所以单独用 .cargohome-install 作为安装用 HOME。
+# 两者都要进 PATH，否则 `cargo ndk` 会报 "no such command"。
+$installBin = Join-Path $repoRoot '.cargohome-install\bin'
+if (Test-Path $installBin) {
+    $env:PATH = "$installBin;$env:PATH"
+}
+
 # git 必须用 OpenSSL 后端：沙箱下 Schannel 拿不到凭据（见 docs 同节）
 $env:GIT_SSL_BACKEND = 'openssl'
 
@@ -35,4 +43,12 @@ Write-Host "  CARGO_TARGET_DIR  = $env:CARGO_TARGET_DIR"
 Write-Host "  GIT_SSL_BACKEND   = $env:GIT_SSL_BACKEND"
 if (Get-Command cargo -ErrorAction SilentlyContinue) {
     Write-Host "  cargo             = $(cargo --version)" -ForegroundColor Cyan
+}
+if (Test-Path (Join-Path $installBin 'cargo-ndk.exe')) {
+    Write-Host "  cargo-ndk         = 已安装" -ForegroundColor Cyan
+}
+if ($env:ANDROID_NDK_HOME) {
+    Write-Host "  ANDROID_NDK_HOME  = $env:ANDROID_NDK_HOME" -ForegroundColor Cyan
+} else {
+    Write-Host "  ANDROID_NDK_HOME  = 未设置（Android 构建需要，见 docs/15）" -ForegroundColor DarkYellow
 }

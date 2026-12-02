@@ -63,6 +63,7 @@ __pycache__/
 *.pyc
 .cargo/
 .cargohome/
+.cargohome-*/
 node_modules/
 
 # ── vendor 依赖（体积大，由人执行 tools/vendor-deps.ps1 重建）──
