@@ -163,10 +163,13 @@ def write_toml(conn: sqlite3.Connection) -> int:
                 f"0x{v:X}" if isinstance(v, int) else repr(v) for v in vals)
             lines.append(f"{jf} = [{rendered}]")
         if r["notes"]:
-            lines.append('notes = """')
+            # 用 TOML 的**字面量**多行字符串 ''' ... '''：
+            # 内容原样保留，反斜杠和引号都不需要转义。
+            # 用 """ 的话，notes 里的 \SceneChg( 这种反斜杠会被当成转义符，解析失败。
+            lines.append("notes = '''")
             for ln in str(r["notes"]).rstrip().splitlines():
                 lines.append(ln)
-            lines.append('"""')
+            lines.append("'''")
         lines.append("")
 
     lines.insert(6, f"# 共 {sym_count} 个 symbol + {data_count} 个 data")

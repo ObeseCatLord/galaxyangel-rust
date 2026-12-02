@@ -127,7 +127,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         fmt_font::is_kinsoku_char(kinsoku_char.chars().next().unwrap()),
         fmt_font::is_kinsoku_char('，')
     );
-    save(&kinsoku, "kinsoku_compare_placeholder.png")?;
     save(&kinsoku, "kinsoku_demo.png")?;
 
     // ---------------------------------------------------------- 4. 超采样对比

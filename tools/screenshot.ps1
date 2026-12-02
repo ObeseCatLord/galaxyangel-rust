@@ -30,6 +30,13 @@ public class WinCap {
     [DllImport("user32.dll")]
     public static extern bool GetWindowRect(IntPtr h, out RECT r);
 
+    // 客户区（去掉标题栏与边框）—— 截图必须按这个裁，否则坐标全偏
+    [DllImport("user32.dll")]
+    public static extern bool GetClientRect(IntPtr h, out RECT r);
+
+    [DllImport("user32.dll")]
+    public static extern bool ClientToScreen(IntPtr h, ref POINT p);
+
     [DllImport("user32.dll")]
     public static extern bool SetForegroundWindow(IntPtr h);
 
@@ -44,6 +51,9 @@ public class WinCap {
 
     [StructLayout(LayoutKind.Sequential)]
     public struct RECT { public int Left, Top, Right, Bottom; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct POINT { public int X, Y; }
 }
 '@
 
@@ -145,7 +155,30 @@ if ($blank1) {
 $dir = Split-Path -Parent $Out
 if ($dir -and -not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
 $bmp.Save($Out, [System.Drawing.Imaging.ImageFormat]::Png)
-$bmp.Dispose()
-$gfx.Dispose()
+
+# --- 另存一份「纯客户区」版本 ---
+# 上面那张含标题栏，坐标会整体偏移，做像素核对时容易误判。
+# 这里用 GetClientRect + ClientToScreen 精确算出客户区，裁出来。
+$crect = New-Object WinCap+RECT
+[void][WinCap]::GetClientRect($handle, [ref]$crect)
+$origin = New-Object WinCap+POINT
+[void][WinCap]::ClientToScreen($handle, [ref]$origin)
+
+$cw = $crect.Right - $crect.Left
+$ch = $crect.Bottom - $crect.Top
+$clientOut = [System.IO.Path]::ChangeExtension($Out, '.client.png')
+$client = New-Object System.Drawing.Bitmap $cw, $ch
+$cg = [System.Drawing.Graphics]::FromImage($client)
+$cg.DrawImage($bmp, (New-Object System.Drawing.Rectangle 0, 0, $cw, $ch),
+    (New-Object System.Drawing.Rectangle ($origin.X - $rect.Left), ($origin.Y - $rect.Top), $cw, $ch),
+    [System.Drawing.GraphicsUnit]::Pixel)
+$cg.Dispose()
+$client.Save($clientOut, [System.Drawing.Imaging.ImageFormat]::Png)
+$client.Dispose()
 
 Write-Host "已保存: $Out"
+Write-Host "已保存（纯客户区）: $clientOut  ($cw x $ch)"
+Write-Host "客户区在含框截图里的偏移: ($($origin.X - $rect.Left), $($origin.Y - $rect.Top))"
+
+$bmp.Dispose()
+$gfx.Dispose()
