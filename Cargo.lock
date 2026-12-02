@@ -325,6 +325,7 @@ dependencies = [
  "fmt-hub",
  "fmt-image",
  "nametable",
+ "rt-gfx",
 ]
 
 [[package]]
@@ -1348,6 +1349,7 @@ name = "rt-gfx"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "fmt-image",
  "pollster",
  "wgpu",
  "winit",

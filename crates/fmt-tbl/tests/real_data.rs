@@ -270,7 +270,12 @@ fn every_named_key_and_section_name_hashes_correctly() {
 }
 
 /// 逐条核对 named 条目的键（单独一个测试，失败信息更清楚）。
+///
+/// **默认忽略**：要解压全库 22930 个条目，约 180 秒。
+/// 需要时手动跑：`cargo test --offline -p fmt-tbl --test real_data -- --ignored`
+/// 日常 CI 跑其余的 5 个快速用例即可。
 #[test]
+#[ignore = "全库扫描约 180 秒，用 --ignored 手动运行"]
 fn named_keys_match_hash_of_their_names() {
     let Some(dir) = dat_dir() else { return };
     let mut checked = 0usize;

@@ -461,7 +461,7 @@ fn tile_end_matches_payload_length() {
 /// 3 块、每块不等大的合成图（用来验证逐块解析）。
 fn simple_three_block_image() -> Vec<u8> {
     let b1 = vec![1u8; 4 * 2]; // 1×2, T32
-    let b2 = vec![2u8; 8 * 1]; // 2×1
+    let b2 = vec![2u8; 8]; // 2×1
     let b3 = vec![3u8; 4 * 3]; // 1×3
     build(
         b"T32 ",

@@ -590,16 +590,15 @@ fn tbm16_bit_structure_is_three_5bit_channels() {
             row[0], row[1], row[2]
         );
     }
-    for i in 0..3 {
+    for (i, row) in matrix.iter().enumerate() {
         // 自己的通道必须几乎完全吻合
         assert!(
-            matrix[i][i] > 90.0,
+            row[i] > 90.0,
             "第 {i} 段字段与对应通道只有 {:.1}% 吻合",
-            matrix[i][i]
+            row[i]
         );
-        // 且必须是本行最大；对相邻通道仍须有可见优势
-        // （G/B 在一些偏灰的 CG 上本就接近，所以底部只要求「严格大于」）
-        let (best_j, best) = matrix[i]
+        // 且必须是本行最大（G/B 在一些偏灰的 CG 上本就接近，所以只要求「严格最大」）
+        let (best_j, best) = row
             .iter()
             .enumerate()
             .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
@@ -607,11 +606,7 @@ fn tbm16_bit_structure_is_three_5bit_channels() {
         assert_eq!(
             best_j, i,
             "第 {i} 段字段在通道 {best_j} 上更吻合（{best:.1}% vs {:.1}%）",
-            matrix[i][i]
-        );
-        assert!(
-            matrix[i][i] > best - 1.0 || best_j == i,
-            "第 {i} 段字段的优势不明确"
+            row[i]
         );
     }
     // 高位字段（R）应当与 G/B 有明显区分，这是通道顺序的关键证据
@@ -657,9 +652,7 @@ fn field_channel_matrix() -> Option<([[f64; 3]; 3], usize, u64)> {
     let mut candidates: Vec<(u32, u32, u32, u32)> = Vec::new(); // (pak, hash, w, h)
 
     for pak in TEXTURE_PAKS {
-        let Some(archive) = common::open(pak) else {
-            return None;
-        };
+        let archive = common::open(pak)?;
         for entry in archive.entries() {
             let Some((w, h, bits)) = size_of(&archive, entry) else {
                 continue;
@@ -822,17 +815,36 @@ fn tbm24_is_fully_opaque() {
 ///
 /// 注意：这只说明 `A1R5G5B5` 这个解释**内部自洽**，并不能证明 bit15 就是 alpha
 /// —— 见 [`tbm16_bit_structure_is_three_5bit_channels`] 的反证。
+/// 显式指定 A1 布局，不依赖编译期默认值（默认值由 feature 决定）。
 #[test]
 fn tbm16_a1_alpha_is_binary() {
     let Some(s) = first_of(ImageKind::Tbm, Some(16)) else {
         return;
     };
-    let img = Surface::decode(&s.payload).unwrap();
+    let img = Surface::decode_with(
+        &s.payload,
+        DecodeOptions::with_tbm16(Tbm16Layout::A1R5G5B5),
+    )
+    .unwrap();
     let mut unique: Vec<u8> = img.pixels.chunks_exact(4).map(|p| p[3]).collect();
     unique.sort_unstable();
     unique.dedup();
     println!("{:08X} 的 TBM16(A1) alpha 取值：{unique:?}", s.hash);
     assert_eq!(unique, vec![0u8, 255u8]);
+}
+
+/// 实测支持的 `Rgb555` 解释下，TBM 16bpp 恒为完全不透明。
+#[test]
+fn tbm16_rgb555_is_fully_opaque() {
+    let Some(s) = first_of(ImageKind::Tbm, Some(16)) else {
+        return;
+    };
+    let img = Surface::decode_with(
+        &s.payload,
+        DecodeOptions::with_tbm16(Tbm16Layout::Rgb555),
+    )
+    .unwrap();
+    assert!(img.is_opaque(), "Rgb555 没有 alpha 通道，应全不透");
 }
 
 // ----------------------------------------------------------------------

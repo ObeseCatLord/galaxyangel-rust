@@ -8,6 +8,9 @@ description = "图形与窗口层：wgpu 渲染、winit 事件循环"
 
 [dependencies]
 wgpu = "24.0.5"
-winit = "0.30.9"
+# 版本由 vendor 目录里的实际内容决定（Cargo.lock 已锁 0.30.13）
+winit = "0.30"
 pollster = "0.4.0"
-bytemuck = { version = "1.21.0", features = ["derive"] }
+bytemuck = { version = "1.21", features = ["derive"] }
+# 只读 `Surface` 的宽高与 RGBA8 字节，不解析任何格式
+fmt-image.workspace = true

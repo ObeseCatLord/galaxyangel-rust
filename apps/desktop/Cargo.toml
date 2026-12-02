@@ -17,3 +17,5 @@ fmt-hub.workspace = true
 nametable.workspace = true
 fmt-image.workspace = true
 asset-source.workspace = true
+# 窗口与 GPU 渲染。只有窗口模式才用到；`--headless` 不走这条路。
+rt-gfx.workspace = true

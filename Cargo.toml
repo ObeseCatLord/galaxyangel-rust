@@ -29,3 +29,4 @@ fmt-hub = { path = "crates/fmt-hub" }
 fmt-tbl = { path = "crates/fmt-tbl" }
 fmt-image = { path = "crates/fmt-image" }
 scn-parser = { path = "crates/scn-parser" }
+rt-gfx = { path = "crates/rt-gfx" }
