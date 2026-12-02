@@ -679,6 +679,54 @@ mod tests {
         Some(decode_windows_ordered(&dir, order).expect("三层链路应当走得通"))
     }
 
+    /// `set_clip` 改变的是「画贴图哪一块」和「画多大」，**不是**窗口位置。
+    ///
+    /// 这是修 `PREVIOUS MESSAGE` 时的真实 bug：第一版把绘制位置也移到了裁剪处，
+    /// 结果在屏幕右边画出一大块青色噪声。这个测试钉住正确语义。
+    #[test]
+    fn clip_moves_within_window_not_across_screen() {
+        let Some(r) = report() else { return };
+        let mut layout = layout_without_gpu(r);
+        let Some(w) = layout.windows.iter().find(|w| w.key == "BS_WIN") else {
+            return;
+        };
+        let (wx, wy) = (w.rect.pos_x as f32, w.rect.pos_y as f32);
+
+        // 无裁剪：画在窗口原点，尺寸默认 None（用贴图自身）
+        let s = layout.sprites();
+        let bs = s.iter().find(|s| s.uv == [0.0, 0.0, 1.0, 1.0]);
+        assert!(bs.is_some(), "应有整张绘制的 sprite");
+        assert_eq!(bs.unwrap().size, None, "无裁剪时不应指定尺寸");
+
+        // 有裁剪：位置 = 窗口原点 + 裁剪原点，尺寸 = 裁剪宽高
+        assert!(layout.set_clip("BS_WIN", Some((390, 0, 133, 15))));
+        let s = layout.sprites();
+        let bs = s
+            .iter()
+            .find(|s| s.size == Some((133.0, 15.0)))
+            .expect("应有裁剪后的 sprite");
+        assert_eq!(bs.x, wx + 390.0, "x 应相对窗口原点偏移");
+        assert_eq!(bs.y, wy, "y 偏移为 0");
+        // UV 必须是右侧那块
+        assert!(bs.uv[0] > 0.7, "u0 应该在贴图右侧，实际 {}", bs.uv[0]);
+        assert!((bs.uv[2] - 1.0).abs() < 1e-6, "u1 应到右边缘");
+    }
+
+    /// 裁剪回 None 后恢复整张。
+    #[test]
+    fn clip_can_be_cleared() {
+        let Some(r) = report() else { return };
+        let mut layout = layout_without_gpu(r);
+        assert!(layout.set_clip("BS_WIN", Some((390, 0, 133, 15))));
+        assert!(layout.set_clip("BS_WIN", None));
+        let s = layout.sprites();
+        assert!(
+            s.iter()
+                .any(|s| s.uv == [0.0, 0.0, 1.0, 1.0] && s.size.is_none()),
+            "清空裁剪后应恢复整张绘制"
+        );
+    }
+
     /// 验收：10 个窗口全部解出，且矩形与 `docs/11` §6.2 的实测值一致。
     #[test]
     fn all_ten_windows_match_documented_rects() {
