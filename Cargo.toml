@@ -5,6 +5,7 @@ members = [
     "crates/nametable",
     "crates/fmt-hub",
     "crates/fmt-image",
+    "crates/scn-parser",
     "crates/rt-gfx",
 ]
 # 注意：crates/rt-gfx 在 vendor 依赖之前**不加入 members**。

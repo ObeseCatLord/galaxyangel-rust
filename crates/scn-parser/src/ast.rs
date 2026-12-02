@@ -144,7 +144,7 @@ pub enum ChoiceItem {
 }
 
 /// 指令调用。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Command {
     /// 指令名，**保留原始大小写**。
     pub name: String,

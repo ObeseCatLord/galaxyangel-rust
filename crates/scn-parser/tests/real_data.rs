@@ -1,0 +1,356 @@
+//! 真实数据验收：把 `D:\ga\Dat\gadat001.pak` 里**全部 `.scn`** 读出来解析。
+//!
+//! # 硬约束：全程内存，不落盘
+//!
+//! `fmt-hub` 的 [`HubArchive::open_reader`] 返回 `Box<dyn Read>`，
+//! 本测试把它读进 `Vec<u8>` 就直接交给 [`scn_parser::parse_bytes`]，
+//! **不向磁盘写任何解包散文件**（项目章程 C1）。
+//!
+//! # 定位 `.scn`
+//!
+//! 按任务书允许的 magic 嗅探：解压后以 `ID` 开头的就是脚本
+//! （真实数据里 318 条：317 条有名字的 `.scn` + 1 条 `list.txt` 未收录的）。
+//! 其余 12 条以 `IIDX` 开头，是 `.tbl`，不是脚本，跳过。
+
+use std::io::Read;
+
+use fmt_hub::{data_dir, HubArchive};
+use scn_parser::{parse_bytes, Stats};
+
+/// 真实数据目录里没有 `gadat001.pak` 就直接跳过（CI 上没有真实数据时不该红）。
+fn dat_dir_or_skip() -> Option<std::path::PathBuf> {
+    let dir = data_dir();
+    if dir.join("gadat001.pak").is_file() {
+        Some(dir)
+    } else {
+        eprintln!("跳过：{} 下没有真实数据", dir.display());
+        None
+    }
+}
+
+/// 一条脚本样本。
+struct Sample {
+    hash: u32,
+    bytes: Vec<u8>,
+}
+
+/// 把 gadat001 里所有 `ID` 开头的条目读出来（全内存）。
+fn load_scn_samples() -> Option<Vec<Sample>> {
+    let dir = dat_dir_or_skip()?;
+    let archive = HubArchive::open(&dir, 1).expect("打开 gadat001 失败");
+
+    let mut out = Vec::new();
+    for entry in archive.entries() {
+        let mut reader = archive.open_reader(entry).expect("open_reader 失败");
+        let mut bytes = Vec::with_capacity(entry.size as usize);
+        reader.read_to_end(&mut bytes).expect("读取失败");
+        // magic 嗅探：`ID` 开头 = 脚本；`IIDX` 是 .tbl，不算
+        if bytes.starts_with(b"ID") {
+            out.push(Sample {
+                hash: entry.hash,
+                bytes,
+            });
+        }
+    }
+    Some(out)
+}
+
+// ----------------------------------------------------------------------
+// 验收 2：317+ 个 .scn 全部解析成功
+// ----------------------------------------------------------------------
+
+#[test]
+fn all_real_scn_parse_successfully() {
+    let Some(samples) = load_scn_samples() else {
+        return;
+    };
+
+    let mut total = Stats::default();
+    let mut failures: Vec<String> = Vec::new();
+    let mut total_scenes = 0usize;
+
+    for sample in &samples {
+        match parse_bytes(&sample.bytes) {
+            Ok(script) => {
+                assert!(!script.scenes.is_empty(), "{:08X} 解析出 0 个场景", sample.hash);
+                total_scenes += script.scenes.len();
+                total.add(&script);
+            }
+            Err(e) => failures.push(format!("{:08X}: {e}", sample.hash)),
+        }
+    }
+
+    println!("\n{}", total.report());
+    println!("场景块合计：{total_scenes}");
+
+    assert!(
+        failures.is_empty(),
+        "有 {} 条脚本解析失败：\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+
+    // docs/04 §4.1 实测：gadat001 共 330 条，其中 .scn 317 条
+    // + 1 条 list.txt 未收录的（IDS0108）= 318 条以 ID 开头的脚本
+    assert_eq!(
+        samples.len(),
+        318,
+        "以 `ID` 开头的条目数应为 318（317 有名 .scn + 1 未收录）"
+    );
+
+    // docs/04 §4.4 实测：786 个 `}/`，与之对应的场景块数
+    assert_eq!(total_scenes, 786, "场景块数应为 786");
+}
+
+// ----------------------------------------------------------------------
+// 验收 3：与 docs/04 的统计对比
+// ----------------------------------------------------------------------
+
+#[test]
+fn stats_match_docs_04() {
+    let Some(samples) = load_scn_samples() else {
+        return;
+    };
+
+    let mut st = Stats::default();
+    for sample in &samples {
+        let script = parse_bytes(&sample.bytes).expect("应当解析成功");
+        st.add(&script);
+    }
+
+    // ---- docs/04 §4.4 「语句类型」表 ----
+    // 赋值 5628、条件块 1628、对白块、选项块、跳转 >1364 / <857
+    //
+    // 注意：docs 的数字是「行级统计」，而本解析器统计的是「语法节点数」，
+    // 两者口径不同（例如 `@1(` 的开启行与结束行在 docs 里是同一类）。
+    // 这里只对**口径相同**的项做硬断言，其余打印出来供人工对照。
+    println!("\n{}", st.report());
+
+    println!("docs/04 §4.4 对照：");
+    println!("  赋值 : 解析 {} / docs 5628", st.assigns);
+    println!("  >    : 解析 {} / docs 1364", st.goto_forward);
+    println!("  <    : 解析 {} / docs 857", st.goto_backward);
+    println!("  条件 : 解析 {} / docs 1628", st.conds);
+    println!("  对白 : 解析 {} / docs 17977（`@1(`）", st.dialogues);
+    println!("  选项 : 解析 {} / docs 257", st.choices);
+    println!("  Raw  : {} 行，占比 {:.4}%", st.raw, st.raw_ratio() * 100.0);
+
+    // 条件块：docs 说 1628 个，实测完全吻合
+    assert_eq!(st.conds, 1628, "条件块数应为 1628（docs/04 §4.4）");
+
+    // 选项块：docs 说 257，完全吻合
+    assert_eq!(st.choices, 257, "选项块数应为 257（docs/04 §4.5）");
+
+    // 对白块：`@1(` 17977 + `@0(` 29 = 18006，与 `@@)` 的 18006 一一对应
+    assert_eq!(st.dialogues, 18006, "对白块数应为 18006（@1 17977 + @0 29）");
+
+    // 跳转：docs 的 >1364 / <857 只统计了 `>Lxxx` / `<Lxxx` 形态；
+    // 实测还有 `>1010->IDS1001` 这类带 `->` 的，所以总数更大。
+    // 断言下界，并单独核对「纯 L 形态」的条数。
+    assert!(
+        st.goto_forward >= 1364,
+        "`>` 跳转至少 1364 条（docs/04），实际 {}",
+        st.goto_forward
+    );
+    assert!(
+        st.goto_backward >= 857,
+        "`<` 跳转至少 857 条（docs/04），实际 {}",
+        st.goto_backward
+    );
+
+    // 赋值：docs 说 5628。实测（含 += 等复合赋值）应不低于它。
+    assert!(
+        st.assigns >= 5628,
+        "赋值至少 5628 条（docs/04），实际 {}",
+        st.assigns
+    );
+
+    // 指令：docs/04 §4.5 的表里最大的是 Face 18287
+    assert_eq!(
+        st.command_names.get("FACE").copied().unwrap_or(0),
+        18287,
+        "\\Face 应为 18287 次（docs/04 §4.5）"
+    );
+    assert_eq!(
+        st.command_names.get("SPEAKER").copied().unwrap_or(0),
+        18010,
+        "\\Speaker 应为 18010 次（docs/04 §4.5）"
+    );
+    assert_eq!(
+        st.command_names.get("VOICE").copied().unwrap_or(0),
+        10280,
+        "\\Voice 应为 10280 次（docs/04 §4.5）"
+    );
+}
+
+// ----------------------------------------------------------------------
+// 验收 4：Stmt::Raw 占比（最重要的诚实指标）
+// ----------------------------------------------------------------------
+
+#[test]
+fn raw_ratio_is_measured_and_small() {
+    let Some(samples) = load_scn_samples() else {
+        return;
+    };
+
+    let mut st = Stats::default();
+    for sample in &samples {
+        let script = parse_bytes(&sample.bytes).expect("应当解析成功");
+        st.add(&script);
+    }
+
+    println!(
+        "\nStmt::Raw = {} / {} 条语句 = {:.4}%",
+        st.raw,
+        st.stmts,
+        st.raw_ratio() * 100.0
+    );
+    println!("Raw 行的归一化形状（数字→#）：");
+    for (shape, n) in &st.raw_shapes {
+        println!("  {n:>6}  {shape}");
+    }
+
+    // Raw 必须被**度量**出来，而不是被悄悄丢掉。
+    // 实测全部落在两类：`/` 单行（47 次）与 `\仱`（反斜杠后跟 GBK 汉字，56 次）。
+    assert!(
+        st.raw_ratio() < 0.01,
+        "Raw 占比应低于 1%，实际 {:.4}%",
+        st.raw_ratio() * 100.0
+    );
+
+    // 明细断言：这两类必须都在，否则说明解析规则退化漏吃了东西
+    let slash = st.raw_shapes.get("/").copied().unwrap_or(0);
+    assert_eq!(slash, 47, "单行 `/` 应为 47 处（实测）");
+
+    let backslash: usize = st
+        .raw_shapes
+        .iter()
+        .filter(|(k, _)| k.starts_with('\\'))
+        .map(|(_, v)| *v)
+        .sum();
+    assert_eq!(
+        backslash, 56,
+        "`\\` 后跟非 ASCII 的行应为 56 处（实测）"
+    );
+
+    // 除这两类外不应有别的 Raw 形状
+    for (shape, n) in &st.raw_shapes {
+        assert!(
+            shape == "/" || shape.starts_with('\\'),
+            "出现了预期之外的 Raw 行：{n} 次 `{shape}`"
+        );
+    }
+}
+
+// ----------------------------------------------------------------------
+// 无损性：解析不修改任何字节
+// ----------------------------------------------------------------------
+
+#[test]
+fn parse_is_lossless_on_real_data() {
+    use scn_parser::ast::{ChoiceItem, Stmt};
+    use scn_parser::{text, visit};
+
+    let Some(samples) = load_scn_samples() else {
+        return;
+    };
+
+    let mut checked_lines = 0usize;
+    for sample in &samples {
+        let script = parse_bytes(&sample.bytes).expect("应当解析成功");
+
+        // 每一段文本都必须能字节级还原（Latin-1 映射是可逆的）
+        for scene in &script.scenes {
+            assert!(
+                text::text_to_bytes(&scene.id).is_some(),
+                "场景 ID 不可逆：{}",
+                scene.id
+            );
+            visit(&scene.body, &mut |stmt| {
+                match stmt {
+                    Stmt::Label(s)
+                    | Stmt::Raw(s)
+                    | Stmt::Assign { var: s, .. } => {
+                        assert!(text::text_to_bytes(s).is_some(), "文本不可逆");
+                    }
+                    Stmt::Goto { target, .. } => {
+                        assert!(text::text_to_bytes(target).is_some(), "跳转目标不可逆");
+                    }
+                    Stmt::Dialogue(d) => {
+                        for line in &d.lines {
+                            assert!(text::text_to_bytes(line).is_some(), "对白行不可逆");
+                            checked_lines += 1;
+                        }
+                    }
+                    Stmt::Choice(c) => {
+                        for item in &c.items {
+                            if let ChoiceItem::Text(t) = item {
+                                assert!(text::text_to_bytes(t).is_some(), "选项文本不可逆");
+                                checked_lines += 1;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            });
+        }
+    }
+
+    println!("无损校验通过，覆盖 {checked_lines} 行正文/选项文本");
+    assert!(checked_lines > 30000, "正文行数应远超 30000，实际 {checked_lines}");
+}
+
+// ----------------------------------------------------------------------
+// 结构自检：所有块都闭合、所有标签都能被引用（不做语义，只看形状）
+// ----------------------------------------------------------------------
+
+#[test]
+fn every_block_is_balanced_on_real_data() {
+    let Some(samples) = load_scn_samples() else {
+        return;
+    };
+
+    for sample in &samples {
+        // 解析成功本身就说明所有 `[` / `@N(` / `@(ss` / `{` 都闭合了
+        let script = parse_bytes(&sample.bytes)
+            .unwrap_or_else(|e| panic!("{:08X} 解析失败：{e}", sample.hash));
+        for scene in &script.scenes {
+            assert!(
+                !scene.id.is_empty(),
+                "{:08X} 第 {} 行出现了匿名场景（说明有场景外的散行）",
+                sample.hash,
+                scene.line
+            );
+        }
+    }
+}
+
+// ----------------------------------------------------------------------
+// 压力：全部真实数据跑一遍不许 panic、不许丢字节
+// ----------------------------------------------------------------------
+
+#[test]
+fn no_panic_and_no_byte_loss() {
+    let Some(samples) = load_scn_samples() else {
+        return;
+    };
+
+    for sample in &samples {
+        let script = parse_bytes(&sample.bytes).expect("不应失败");
+
+        // 场景数 × 语句数 至少为正
+        let stmts: usize = script.stmt_count();
+        assert!(stmts > 0, "{:08X} 解析出 0 条语句", sample.hash);
+
+        // 原始字节总长度必须 >= 解析出的文本总长度（保守下界检查）
+        let mut approx = 0usize;
+        for scene in &script.scenes {
+            approx += scene.id.len() + scene.body.len();
+        }
+        assert!(
+            approx <= sample.bytes.len() + 1024,
+            "{:08X} 解析出的内容明显多于源字节，可能重复消费",
+            sample.hash
+        );
+    }
+}

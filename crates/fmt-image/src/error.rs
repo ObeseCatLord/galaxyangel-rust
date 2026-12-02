@@ -27,10 +27,17 @@ pub enum ImageError {
     /// `parts == 0`。PC 版不会出现（实测最小值 1），这是 Xbox 的裸像素变体（docs/03 §8.2④）。
     NoParts,
     /// 宽或高为 0 / 超过 [`crate::header::MAX_SIDE`]。
-    BadDimensions { width: u32, height: u32 },
+    BadDimensions {
+        /// 头部 0x14 读出的宽
+        width: u32,
+        /// 头部 0x18 读出的高
+        height: u32,
+    },
     /// 宽高各自合法，但像素总量超过上限（防御畸形头导致的超大分配）。
     TooLarge {
+        /// 头部 0x14 读出的宽
         width: u32,
+        /// 头部 0x18 读出的高
         height: u32,
         /// 上限，单位：像素
         limit: u32,
@@ -39,21 +46,31 @@ pub enum ImageError {
     BadColorBits(u32),
     /// 分块偏移表越出数据范围。
     BlockTableOutOfRange {
+        /// 表起点（T32 0x20 / TBM 0x28）
         table_offset: u64,
+        /// 表需要的字节数（`4 * parts`）
         need: u64,
+        /// 实际数据长度
         len: usize,
     },
     /// 第 `index` 块的 16 字节目录项越界。
     BlockHeaderOutOfRange {
+        /// 块下标
         index: u32,
+        /// 块偏移表里给出的绝对偏移
         offset: u64,
+        /// 实际数据长度
         len: usize,
     },
     /// 第 `index` 块的像素区越界（数据被截断或偏移被改坏）。
     BlockPixelsOutOfRange {
+        /// 块下标
         index: u32,
+        /// 块偏移表里给出的绝对偏移
         offset: u64,
+        /// 像素区需要的字节数（`pitch * h`）
         need: u64,
+        /// 实际数据长度
         len: usize,
     },
     /// 第 `index` 块的矩形非法：负坐标或非正尺寸。
@@ -61,14 +78,22 @@ pub enum ImageError {
     /// PC 实测负坐标 0 例、非正尺寸 0 例（docs/03 §8.2⑤），所以这里报错，
     /// 不做「裁剪复原」那种隐形修复。
     BadBlockRect {
+        /// 块下标
         index: u32,
+        /// 块左边界
         x: i32,
+        /// 块上边界
         y: i32,
+        /// 块宽
         width: i32,
+        /// 块高
         height: i32,
     },
     /// 偏移 / 长度计算溢出（畸形数据）。
-    ArithmeticOverflow { what: &'static str },
+    ArithmeticOverflow {
+        /// 溢出发生的位置描述，如 `"pitch*h"`
+        what: &'static str,
+    },
 }
 
 impl fmt::Display for ImageError {
