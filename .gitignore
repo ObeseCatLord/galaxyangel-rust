@@ -1,0 +1,65 @@
+# ── 绝不入库：游戏原始资源 / 任何解包产物 ──
+# 资源永久留在 D:\ga\，本仓库只存代码与文档。
+# 运行期通过 GA_ASSET_ROOT 或 config/asset_root.txt 指向资源目录。
+assets/
+assets_local/
+*.pak
+*.p00
+*.p01
+*.p02
+*.p03
+*.p04
+*.p05
+*.p06
+*.p07
+*.p08
+*.p09
+*.t32
+*.tbm
+*.a2a
+*.xdi
+*.rat
+*.scn
+*.tbl
+*.axo
+*.msh
+*.vac
+*.bnk
+*.mpg
+*.avi
+*.exe
+*.dll
+GA_chs*
+
+# ── 构建产物 ──
+target/
+build/
+dist/
+.gradle/
+.cxx/
+obj/
+bin/
+*.pdb
+*.lib
+*.a
+*.so
+*.dylib
+*.apk
+*.aab
+*.ipa
+*.jar
+
+# ── 本机/编辑器 ──
+.vs/
+.vscode/
+.idea/
+*.user
+*.swp
+.DS_Store
+Thumbs.db
+
+# ── 工具链缓存 ──
+__pycache__/
+*.pyc
+.cargo/
+node_modules/
