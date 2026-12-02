@@ -58,6 +58,8 @@ pub struct Stats {
     pub choice_items: usize,
     /// 未能解析成结构化表达式的 [`Expr::Raw`] 数量。
     pub raw_exprs: usize,
+    /// **多行条件块**（隐式 AND）的数量。实测 50 个。
+    pub multi_cond_blocks: usize,
     /// 总行数（已去空行）。
     pub non_empty_lines: usize,
 }
@@ -95,6 +97,14 @@ impl Stats {
                     self.conds += 1;
                     if let Expr::Compare { op, .. } = expr {
                         *self.cmp_ops.entry(op.as_str()).or_default() += 1;
+                    }
+                    if let Expr::And(items) = expr {
+                        self.multi_cond_blocks += 1;
+                        for e in items {
+                            if let Expr::Compare { op, .. } = e {
+                                *self.cmp_ops.entry(op.as_str()).or_default() += 1;
+                            }
+                        }
                     }
                     self.count_raw_expr(expr);
                     self.add_body(body);
@@ -141,6 +151,11 @@ impl Stats {
                 self.count_raw_expr(rhs);
             }
             Expr::Compound { rhs, .. } => self.count_raw_expr(rhs),
+            Expr::And(items) => {
+                for e in items {
+                    self.count_raw_expr(e);
+                }
+            }
             _ => {}
         }
     }
@@ -171,6 +186,13 @@ impl Stats {
         );
         let _ = writeln!(s, "Assign            : {}", self.assigns);
         let _ = writeln!(s, "Cond              : {}", self.conds);
+        if self.multi_cond_blocks > 0 {
+            let _ = writeln!(
+                s,
+                "  └ 多行条件(隐式 AND): {}（docs/08 §0：不支持 && / ||）",
+                self.multi_cond_blocks
+            );
+        }
         let _ = writeln!(s, "Command           : {}", self.commands);
         let _ = writeln!(
             s,
@@ -236,6 +258,10 @@ pub fn expr_shape(e: &Expr) -> String {
             op.as_str(),
             expr_shape(lhs),
             expr_shape(rhs)
+        ),
+        Expr::And(items) => format!(
+            "And[{}]",
+            items.iter().map(expr_shape).collect::<Vec<_>>().join(", ")
         ),
         Expr::Raw(_) => "Raw".into(),
     }

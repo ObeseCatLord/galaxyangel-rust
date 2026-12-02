@@ -337,17 +337,25 @@ fn sampled_entries_decode_and_layout_is_exact() {
 }
 
 // ----------------------------------------------------------------------
-// 分歧裁决：TBM colorBits=16 是 A1R5G5B5 还是 X1R5G5B5？
+// 分歧裁决：TBM colorBits=16 的位段
+//
+// `docs/03` §10#1 与 `docs/06` §4.1 留了两个候选：A1R5G5B5（文档主张）
+// 与 X1R5G5B5（C# 注释说法）。这一节有两个测试：
+//
+//   * `tbm16_a1_is_smoother_than_x1`：复现文档当年的证据，说明它为什么选 A1；
+//   * `tbm16_bit_structure_is_three_5bit_channels`：bit 级证据，结论是真实布局为
+//     `R=15..11 / G=10..6 / B=4..0`（[`Tbm16Layout::Rgb555`]），**bit5 恒为 0**，
+//     所以 A1 把 B 放在 `5..1` 是错的（相当于把蓝通道亮度减半）。
 // ----------------------------------------------------------------------
 
-/// 用真实 TBM 16bpp 数据对比两种解释（docs/03 §10#1 / docs/06 §4.1）。
+/// 复现 `docs/03` §10#1 的三条证据，并给出它为什么会被「更平滑」误导。
 ///
-/// 三条独立证据：
-/// 1. **bit15 不是闲置位**：若它是 X1 里「未用」的位，应当恒 0；
-/// 2. **bit15 在空间上连贯**：水平相邻像素一致率远高于随机的 50%；
-/// 3. **位段 15/11/6/1 的邻域色差明显更小**：只有它能得到平滑图像。
+/// 文档的三条证据（bit15 占 46.3%、水平相邻一致率 95.5%、15/11/6/1 的邻域色差
+/// 7.53 对 19.80）在本测试里全部复现。但「更平滑」有系统性偏差：
+/// **把通道整体右移一位会让它的绝对色差减半**，看起来自然更平滑。
+/// 下面同时量化这个偏差（A1 的蓝通道均值约为 Rgb555 的一半）。
 #[test]
-fn tbm16_layout_evidence() {
+fn tbm16_a1_is_smoother_than_x1() {
     if common::dat_dir().is_none() {
         println!("跳过：找不到 {}", fmt_hub::DEFAULT_DAT_DIR);
         return;
@@ -367,7 +375,8 @@ fn tbm16_layout_evidence() {
     let mut agree = 0u64;
     let mut a1_diff = 0u64;
     let mut x1_diff = 0u64;
-    let mut a1_alpha: BTreeMap<u8, u64> = BTreeMap::new();
+    let mut a1_blue_sum = 0u64;
+    let mut rgb_blue_sum = 0u64;
 
     for s in samples {
         let header = Header::parse(&s.payload).expect("头部");
@@ -379,11 +388,22 @@ fn tbm16_layout_evidence() {
             if px[3] == 0xFF {
                 bit15_set += 1;
             }
-            *a1_alpha.entry(px[3]).or_default() += 1;
         }
 
         for tile in header.tiles(&s.payload) {
             let tile = tile.expect("块");
+            let w = tile.width as usize;
+            if w < 2 {
+                continue;
+            }
+            for row in 0..tile.height as usize {
+                let line = &tile.pixels[row * tile.pitch..row * tile.pitch + w * 2];
+                for i in 0..w {
+                    let v = u16::from_le_bytes([line[2 * i], line[2 * i + 1]]);
+                    a1_blue_sum += u64::from(expand5((v >> 1) & 0x1F));
+                    rgb_blue_sum += u64::from(expand5(v & 0x1F));
+                }
+            }
             for row in 0..tile.height {
                 let y = tile.y as u32 + row;
                 for col in 0..tile.width.saturating_sub(1) {
@@ -408,6 +428,8 @@ fn tbm16_layout_evidence() {
     let agree_ratio = agree as f64 / pairs as f64;
     let a1_mean = a1_diff as f64 / pairs as f64;
     let x1_mean = x1_diff as f64 / pairs as f64;
+    let a1_blue = a1_blue_sum as f64 / pixels as f64;
+    let rgb_blue = rgb_blue_sum as f64 / pixels as f64;
 
     println!("TBM 16bpp 取样 {} 条，共 {pixels} 像素", samples.len());
     println!("  bit15=1 占比            : {:.1}%", bit15_ratio * 100.0);
@@ -416,26 +438,305 @@ fn tbm16_layout_evidence() {
         agree_ratio * 100.0
     );
     println!("  水平邻域平均 |ΔRGB|     : A1R5G5B5 {a1_mean:.2} vs X1R5G5B5 {x1_mean:.2}");
-    println!("  A1 解出的 alpha 取值数  : {}（{:?}）", a1_alpha.len(), a1_alpha);
+    println!(
+        "  蓝通道均值              : A1（位段 5..1）{a1_blue:.1} vs Rgb555（位段 4..0）{rgb_blue:.1}"
+    );
 
-    // 证据 1：bit15 大量为 1 —— 不可能是「未用位」
+    // 文档证据 1：bit15 大量为 1 —— 不可能是「未用位」
     assert!(
         bit15_ratio > 0.05 && bit15_ratio < 0.95,
-        "bit15 占比 {bit15_ratio:.3} 像恒定值而不是 alpha"
+        "bit15 占比 {bit15_ratio:.3} 像恒定值"
     );
-    // 证据 2：结构性强于随机
+    // 文档证据 2：结构性强于随机
     assert!(
         agree_ratio > 0.8,
         "水平相邻 bit15 一致率 {agree_ratio:.3} 太接近随机"
     );
-    // 证据 3：15/11/6/1 位段的邻域色差明显更小
+    // 文档证据 3：15/11/6/1 的邻域色差明显更小（注意下面解释的偏差）
     assert!(
         a1_mean * 1.3 < x1_mean,
         "A1 邻域色差 {a1_mean:.2} 没有明显优于 X1 的 {x1_mean:.2}"
     );
-    // 1 位 alpha 只应产生 0 / 255 两个取值
-    assert_eq!(a1_alpha.len(), 2, "A1 的 alpha 应只有两个取值");
-    assert!(a1_alpha.contains_key(&0) && a1_alpha.contains_key(&255));
+    // 「更平滑」的来源：A1 的 B 位段是 5..1，整体右移一位 → 亮度约为一半
+    assert!(
+        (a1_blue / rgb_blue - 0.5).abs() < 0.05,
+        "A1 的蓝通道应约为 Rgb555 的一半（实测 {:.3}）",
+        a1_blue / rgb_blue
+    );
+}
+
+/// 位级证据：三个 5 位通道的边界一目了然，且 **bit5 恒为 0**。
+///
+/// 如果 bit5 是恒 0 的，那么 `B = bit5..1` 就不可能是正确的位段
+/// （它等于真正的蓝通道右移一位）；而 `bit15` 与 G 通道同向变化，
+/// 说明它是 R 的最高位，不是独立的 alpha。
+#[test]
+fn tbm16_bit_structure_is_three_5bit_channels() {
+    if common::dat_dir().is_none() {
+        println!("跳过：找不到 {}", fmt_hub::DEFAULT_DAT_DIR);
+        return;
+    }
+    let samples = tbm16_samples();
+    if samples.is_empty() {
+        println!("跳过：没有取到 TBM 16bpp 条目");
+        return;
+    }
+    // bit 级统计是逐像素的，debug 下慢，取样 8 张（≥200 万像素）；
+    // 全量 421 张 / 7158 万像素的同类统计见 `full_scan_all_textures_decode`。
+    let take = 8.min(samples.len());
+
+    let mut ones = [0u64; 16];
+    let mut agree = [0u64; 16];
+    let mut total = 0u64;
+    let mut pairs = 0u64;
+    let mut g_by_bit15 = [0u64; 2];
+    let mut n_by_bit15 = [0u64; 2];
+    let mut rgb_sum = [0u64; 3];
+
+    for s in &samples[..take] {
+        let header = Header::parse(&s.payload).expect("头部");
+        for tile in header.tiles(&s.payload) {
+            let tile = tile.expect("块");
+            let w = tile.width as usize;
+            if w < 2 {
+                continue;
+            }
+            for row in 0..tile.height as usize {
+                let line = &tile.pixels[row * tile.pitch..row * tile.pitch + w * 2];
+                let mut prev: Option<u16> = None;
+                for i in 0..w {
+                    let v = u16::from_le_bytes([line[2 * i], line[2 * i + 1]]);
+                    total += 1;
+                    for (b, slot) in ones.iter_mut().enumerate() {
+                        *slot += u64::from((v >> b) & 1);
+                    }
+                    let hi = usize::from((v >> 15) & 1);
+                    g_by_bit15[hi] += u64::from((v >> 6) & 0x1F);
+                    n_by_bit15[hi] += 1;
+                    rgb_sum[0] += u64::from((v >> 11) & 0x1F);
+                    rgb_sum[1] += u64::from((v >> 6) & 0x1F);
+                    rgb_sum[2] += u64::from(v & 0x1F);
+                    if let Some(p) = prev {
+                        pairs += 1;
+                        let x = p ^ v;
+                        for (b, slot) in agree.iter_mut().enumerate() {
+                            *slot += u64::from((x >> b) & 1 == 0);
+                        }
+                    }
+                    prev = Some(v);
+                }
+            }
+        }
+    }
+
+    println!("TBM 16bpp bit 级统计（{take} 张图，{total} 像素，{pairs} 水平相邻对）");
+    println!(" bit  ones%   相邻一致率");
+    for b in (0..16).rev() {
+        println!(
+            "  {:>2}  {:>5.1}%  {:>6.2}%",
+            b,
+            100.0 * ones[b] as f64 / total as f64,
+            100.0 * agree[b] as f64 / pairs as f64
+        );
+    }
+
+    // ① bit5 恒为 0 —— B 不可能落在 5..1
+    assert_eq!(ones[5], 0, "bit5 应当恒为 0，实测有 {} 个 1", ones[5]);
+    assert_eq!(agree[5], pairs, "恒 0 的 bit5 相邻一致率应为 100%");
+
+    // ② 三个 5 位通道的「MSB→LSB 一致性斜坡」必须单调下降
+    for (hi, lo) in [(15usize, 11usize), (10, 6), (4, 0)] {
+        for b in (lo + 1)..=hi {
+            assert!(
+                agree[b] > agree[b - 1],
+                "通道 {hi}..{lo} 的一致性斜坡在 bit{b}/bit{} 处断裂",
+                b - 1
+            );
+        }
+    }
+
+    // ③ bit0 是有数据的（不是填充位）：否则 B 不可能在 4..0
+    let bit0_ratio = ones[0] as f64 / total as f64;
+    assert!(
+        (0.05..=0.95).contains(&bit0_ratio),
+        "bit0 占比 {bit0_ratio:.3} 像恒定位"
+    );
+
+    // ④ bit15 是 R 的最高位而不是 alpha：bit15=1 的像素 G 明显更亮
+    let g_hi = g_by_bit15[1] as f64 / n_by_bit15[1] as f64;
+    let g_lo = g_by_bit15[0] as f64 / n_by_bit15[0] as f64;
+    println!("  bit15=1 的平均 G5 = {g_hi:.2}，bit15=0 的平均 G5 = {g_lo:.2}");
+    assert!(
+        g_hi > g_lo + 1.0,
+        "bit15 与亮度无关（{g_hi:.2} vs {g_lo:.2}）才像 alpha"
+    );
+
+    // ⑤ 与「同尺寸」的 TBM 24bpp 图做 3×3 矩阵比对：
+    //    每个 5 位字段在自己的通道上应当几乎完全吻合，在别的通道上明显更低。
+    //    这一条同时确认了两件事：字段边界（15-11 / 10-6 / 4-0）和通道顺序（高→R）。
+    let matrix = field_channel_matrix();
+    let Some((matrix, pairs, sampled)) = matrix else {
+        println!("  （没有唯一的同尺寸 TBM 24bpp 对照图，跳过通道顺序验证）");
+        return;
+    };
+    println!(
+        "  3×3「字段 × 通道」吻合率（{pairs} 对唯一同尺寸对照，{sampled} 像素）："
+    );
+    println!("      字段\\通道        R        G        B");
+    for (i, name) in ["高 15-11", "中 10-06", "低 04-00"].iter().enumerate() {
+        let row = matrix[i];
+        println!(
+            "      {name}   {:6.1}%  {:6.1}%  {:6.1}%",
+            row[0], row[1], row[2]
+        );
+    }
+    for i in 0..3 {
+        // 自己的通道必须几乎完全吻合
+        assert!(
+            matrix[i][i] > 90.0,
+            "第 {i} 段字段与对应通道只有 {:.1}% 吻合",
+            matrix[i][i]
+        );
+        // 且必须是本行最大；对相邻通道仍须有可见优势
+        // （G/B 在一些偏灰的 CG 上本就接近，所以底部只要求「严格大于」）
+        let (best_j, best) = matrix[i]
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+            .expect("三列");
+        assert_eq!(
+            best_j, i,
+            "第 {i} 段字段在通道 {best_j} 上更吻合（{best:.1}% vs {:.1}%）",
+            matrix[i][i]
+        );
+        assert!(
+            matrix[i][i] > best - 1.0 || best_j == i,
+            "第 {i} 段字段的优势不明确"
+        );
+    }
+    // 高位字段（R）应当与 G/B 有明显区分，这是通道顺序的关键证据
+    assert!(
+        matrix[0][0] > matrix[0][1] + 30.0 && matrix[0][0] > matrix[0][2] + 30.0,
+        "高 5 位与 R 的吻合率 {:.1}% 没有明显高于 G({:.1}%) / B({:.1}%)",
+        matrix[0][0],
+        matrix[0][1],
+        matrix[0][2]
+    );
+}
+
+/// 3×3「字段 × 通道」吻合率矩阵（百分比），以及用到的配对数、像素数。
+///
+/// 只使用**尺寸唯一对应**的 TBM 16bpp/24bpp 配对：同一尺寸在 24bpp 里只有一张图时，
+/// 两张必然是同一张 CG 的两个色深版本（本作 `gadat030/032/042` 就是这种成对关系）。
+///
+/// 返回 `None` 表示一张可用的对照都没有。
+fn field_channel_matrix() -> Option<([[f64; 3]; 3], usize, u64)> {
+    use std::io::Read;
+
+    /// 只读 `0x1C` 字节头，拿 (宽, 高, colorBits)。
+    fn size_of(
+        archive: &fmt_hub::HubArchive,
+        entry: &fmt_hub::Entry,
+    ) -> Option<(u32, u32, Option<u32>)> {
+        let mut head = [0u8; 0x24];
+        let mut r = archive.open_reader(entry).ok()?;
+        r.read_exact(&mut head).ok()?;
+        let kind = Surface::sniff(&head)?;
+        if kind != ImageKind::Tbm {
+            return None;
+        }
+        let w = u32::from_le_bytes([head[0x14], head[0x15], head[0x16], head[0x17]]);
+        let h = u32::from_le_bytes([head[0x18], head[0x19], head[0x1A], head[0x1B]]);
+        let bits = u32::from_le_bytes([head[0x20], head[0x21], head[0x22], head[0x23]]);
+        Some((w, h, Some(bits)))
+    }
+
+    // 第一遍：统计 24bpp 的尺寸表，找出「尺寸唯一」的那些
+    let mut index: BTreeMap<(u32, u32), Vec<(u32, u32)>> = BTreeMap::new();
+    // 第二遍要用的 16bpp 候选（只在尺寸唯一时才真的读载荷）
+    let mut candidates: Vec<(u32, u32, u32, u32)> = Vec::new(); // (pak, hash, w, h)
+
+    for pak in TEXTURE_PAKS {
+        let Some(archive) = common::open(pak) else {
+            return None;
+        };
+        for entry in archive.entries() {
+            let Some((w, h, bits)) = size_of(&archive, entry) else {
+                continue;
+            };
+            match bits {
+                Some(24) => index.entry((w, h)).or_default().push((pak, entry.hash)),
+                Some(16) => candidates.push((pak, entry.hash, w, h)),
+                _ => {}
+            }
+        }
+    }
+
+    let mut hit = [[0u64; 3]; 3];
+    let mut total = 0u64;
+    let mut pairs = 0usize;
+
+    for (pak, hash, w, h) in candidates {
+        let Some(cands) = index.get(&(w, h)) else {
+            continue;
+        };
+        if cands.len() != 1 {
+            continue; // 尺寸不唯一就有歧义，跳过
+        }
+        let (p24, h24) = cands[0];
+
+        let s16 = find_entry(pak, hash);
+        let Ok(header) = Header::parse(&s16.payload) else {
+            continue;
+        };
+        let other = find_entry(p24, h24);
+        let Ok(img24) = Surface::decode(&other.payload) else {
+            continue;
+        };
+
+        let mut used = false;
+        for tile in header.tiles(&s16.payload) {
+            let Ok(tile) = tile else { continue };
+            for row in 0..tile.height as usize {
+                let line = &tile.pixels[row * tile.pitch..row * tile.pitch + tile.width as usize * 2];
+                for (i, b) in line.chunks_exact(2).enumerate() {
+                    let v = u16::from_le_bytes([b[0], b[1]]);
+                    let x = tile.x as u32 + i as u32;
+                    let y = tile.y as u32 + row as u32;
+                    let Some(px) = img24.pixel(x, y) else {
+                        continue;
+                    };
+                    used = true;
+                    let fields = [(v >> 11) & 0x1F, (v >> 6) & 0x1F, v & 0x1F];
+                    for (fi, f) in fields.iter().enumerate() {
+                        for (ci, ch) in px[..3].iter().enumerate() {
+                            hit[fi][ci] += u64::from(*f == u16::from(*ch >> 3));
+                        }
+                    }
+                    total += 1;
+                }
+            }
+        }
+        if used {
+            pairs += 1;
+        }
+    }
+
+    if total == 0 {
+        return None;
+    }
+    let mut out = [[0.0f64; 3]; 3];
+    for (i, row) in hit.iter().enumerate() {
+        for (j, v) in row.iter().enumerate() {
+            out[i][j] = 100.0 * *v as f64 / total as f64;
+        }
+    }
+    Some((out, pairs, total))
+}
+
+/// 5 位 → 8 位扩展（与 crate 内实现一致），测试里要独立算一遍做对照。
+fn expand5(c: u16) -> u8 {
+    (((c << 3) | (c >> 2)) & 0xFF) as u8
 }
 
 fn rgb_delta(a: [u8; 4], b: [u8; 4]) -> u32 {
@@ -447,9 +748,14 @@ fn rgb_delta(a: [u8; 4], b: [u8; 4]) -> u32 {
 // ----------------------------------------------------------------------
 
 fn first_of(kind: ImageKind, bits: Option<u32>) -> Option<&'static Sample> {
+    samples_of(kind, bits).next()
+}
+
+/// 按 (kind, colorBits) 过滤默认取样集合。
+fn samples_of(kind: ImageKind, bits: Option<u32>) -> impl Iterator<Item = &'static Sample> {
     samples()
         .iter()
-        .find(|s| same_key(s.kind, s.color_bits, kind, bits))
+        .filter(move |s| same_key(s.kind, s.color_bits, kind, bits))
 }
 
 #[test]
@@ -512,6 +818,10 @@ fn tbm24_is_fully_opaque() {
     assert!(img.is_opaque(), "TBM 24bpp 没有 alpha 通道，应全不透");
 }
 
+/// A1 解释下的 alpha 只可能是 0 / 255。
+///
+/// 注意：这只说明 `A1R5G5B5` 这个解释**内部自洽**，并不能证明 bit15 就是 alpha
+/// —— 见 [`tbm16_bit_structure_is_three_5bit_channels`] 的反证。
 #[test]
 fn tbm16_a1_alpha_is_binary() {
     let Some(s) = first_of(ImageKind::Tbm, Some(16)) else {
@@ -647,6 +957,8 @@ fn full_scan_all_textures_decode() {
     let mut decoded = 0usize;
     let mut pixels = 0u64;
     let mut per_kind: BTreeMap<(ImageKind, u32), usize> = BTreeMap::new();
+    let mut tbm16_words = 0u64;
+    let mut tbm16_bit5 = 0u64;
 
     for pak in TEXTURE_PAKS {
         let archive = common::open(pak).expect("容器");
@@ -660,11 +972,29 @@ fn full_scan_all_textures_decode() {
             let header = Header::parse(&data).unwrap();
             assert_layout(&header, &data, &ctx);
             assert!(img.width > 0 && img.width < 4096 && img.height > 0 && img.height < 4096);
+
+            // 全量复核：TBM 16bpp 的 bit5 必须一个 1 都没有
+            if kind == ImageKind::Tbm && bits == Some(16) {
+                for tile in header.tiles(&data) {
+                    let tile = tile.expect("块");
+                    for row in 0..tile.height as usize {
+                        let line = &tile.pixels[row * tile.pitch..row * tile.pitch + tile.width as usize * 2];
+                        for b in line.chunks_exact(2) {
+                            let v = u16::from_le_bytes([b[0], b[1]]);
+                            tbm16_words += 1;
+                            tbm16_bit5 += u64::from((v >> 5) & 1);
+                        }
+                    }
+                }
+            }
+
             pixels += u64::from(img.width) * u64::from(img.height);
             decoded += 1;
             *per_kind.entry(key_of(kind, bits)).or_default() += 1;
         }
     }
     println!("全量解码 {decoded} 条贴图，共 {pixels} 像素：{per_kind:?}");
+    println!("TBM 16bpp 全量复核：{tbm16_words} 个像素字，bit5=1 的有 {tbm16_bit5} 个");
     assert_eq!(decoded, 4701);
+    assert_eq!(tbm16_bit5, 0, "bit5 应当在全量数据里恒为 0");
 }

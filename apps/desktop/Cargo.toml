@@ -1,0 +1,19 @@
+[package]
+name = "desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "桌面壳：headless 资源验证 + winit/wgpu 窗口显示"
+
+# 二进制名保持 desktop，与 `cargo run -p desktop` 一致
+[[bin]]
+name = "desktop"
+path = "src/main.rs"
+
+[dependencies]
+# 资源链路：容器 → 名字哈希 → 贴图解码。三层都是现成的，这里只做编排。
+fmt-hub.workspace = true
+nametable.workspace = true
+fmt-image.workspace = true
+asset-source.workspace = true

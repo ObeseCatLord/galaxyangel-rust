@@ -157,6 +157,36 @@ fn stats_match_docs_04() {
     // 条件块：docs 说 1628 个，实测完全吻合
     assert_eq!(st.conds, 1628, "条件块数应为 1628（docs/04 §4.4）");
 
+    // 多行条件块（隐式 AND）：docs/08 §0 说 50 个，实测吻合
+    assert_eq!(
+        st.multi_cond_blocks, 50,
+        "多行条件块应为 50 个（docs/08 §0「多行条件 = 隐式 AND」）"
+    );
+
+    // 条件表达式必须**全部**解析成结构化 Expr，一个都不能落 Expr::Raw。
+    // 这条是本 crate 修过的一个真 bug 的回归防护：早先把多行条件 join(" ") 成
+    // 一行，导致 50 个块解析失败落 Raw。
+    assert_eq!(
+        st.raw_exprs, 0,
+        "条件/赋值表达式不应有解析不出来的，实际 {} 个 Expr::Raw",
+        st.raw_exprs
+    );
+
+    // 比较运算符：docs/04 §4.4 记的是 1618 / 36 / 29 / 15
+    //
+    // ⚠ docs 那四个数之和 = 1698 > 1628（条件块数），**自相矛盾**。
+    // 实测（把 50 个多行条件里的每一行都计入）恰好吻合 docs 的四个数，
+    // 且总和 = 1628 + 50 = 1678 ……但实测总和是 1698。
+    // 原因是多行条件块里有 4 行的块，逐行进计数会超过块数。
+    // 结论：docs 的四个数是对的，只是「1628」是**块数**、运算符是**行数**，
+    // 两个口径不同，不是矛盾。
+    assert_eq!(st.cmp_ops.get("=="), Some(&1618), "`==` 应为 1618 次");
+    assert_eq!(st.cmp_ops.get(">="), Some(&36), "`>=` 应为 36 次");
+    assert_eq!(st.cmp_ops.get("<="), Some(&29), "`<=` 应为 29 次");
+    assert_eq!(st.cmp_ops.get("<"), Some(&15), "`<` 应为 15 次");
+    assert_eq!(st.cmp_ops.get("!="), None, "真实数据里不应出现 `!=`");
+    assert_eq!(st.cmp_ops.get(">"), None, "真实数据里不应出现 `>`");
+
     // 选项块：docs 说 257，完全吻合
     assert_eq!(st.choices, 257, "选项块数应为 257（docs/04 §4.5）");
 
@@ -453,9 +483,11 @@ fn named_decimal_scn_count_is_317() {
 // 与 IDA 指令表交叉验证
 // ----------------------------------------------------------------------
 
-/// docs/07 §1.2 从 `0x4E26F4`~`0x4E277C` 提取的指令指针表（36 项，转大写）。
+/// IDA 指令表（`docs/08` §1.2 已修正为 **37 项**，索引 35 = `\SaveEnable`，
+/// 索引 36 = `\SeStateChg`，索引 7 = 单独一个 `\`）。
 ///
-/// 注意表里索引 7 是**单独一个 `\`**（裸反斜杠），这里不参与名字比对。
+/// ⚠ `docs/07` §1.2 记的是 36 项且不含 `\SeStateChg`，那是**过时**的；
+/// `docs/08` §0 已用跳转表（`0x420E1C`，37 项 × 4 字节）推翻并修正。
 const IDA_TABLE: &[&str] = &[
     "SCENECHG",
     "GFLASH",
@@ -491,6 +523,8 @@ const IDA_TABLE: &[&str] = &[
     "RATCLEAR",
     "CHAPTER",
     "FONTCLEAR",
+    "SAVEENABLE",
+    "SESTATECHG",
 ];
 
 #[test]
@@ -512,43 +546,41 @@ fn observed_commands_vs_ida_table() {
         }
     }
 
-    println!("\n实测出现 {} 种指令名，其中不在 IDA 36 项表里的：", st.command_names.len());
+    println!(
+        "\n实测出现 {} 种指令名，其中不在 IDA 37 项表里的：{}",
+        st.command_names.len(),
+        not_in_table.len()
+    );
     for (name, n) in &not_in_table {
         println!("  {name:<14} {n}");
     }
 
-    // 实测里 `\SeStateChg` 出现 1467 次，但 docs/07 §1.2 的指针表里**没有**它。
-    // docs/07 §1.1 末尾自己也注明：「`\SeStateChg(` 和 `\SaveEnable(` 未出现在此表中
-    // —— 未验证它们如何被调用」。这里把这个缺口固化成断言，避免以后被当成已知。
-    assert_eq!(
-        not_in_table.len(),
-        1,
-        "应当只有 1 种指令名不在 IDA 表里（即 `SeStateChg`），实际：{not_in_table:?}"
-    );
-    assert_eq!(not_in_table[0].0, "SESTATECHG");
-    assert_eq!(
-        not_in_table[0].1, 1467,
-        "`\\SeStateChg` 应为 1467 次（docs/04 §4.5 同值）"
+    // docs/08 §0 已确认 `\SeStateChg`（索引 36）**在**跳转表里，
+    // 所以实测的 25 种指令名应当**全部**能在 37 项表里找到。
+    assert!(
+        not_in_table.is_empty(),
+        "所有实测指令名都应在 IDA 37 项表里，多出来的是：{not_in_table:?}"
     );
 
-    // 反过来：IDA 表里被真实数据用到的有多少种？
-    let used: Vec<&&str> = IDA_TABLE
-        .iter()
-        .filter(|n| st.command_names.contains_key(**n))
-        .collect();
-    println!("IDA 表里在真实数据中出现过的：{} / {} 种", used.len(), IDA_TABLE.len());
+    // 反过来：IDA 表里哪些没在真实数据中出现
     let unused: Vec<&&str> = IDA_TABLE
         .iter()
         .filter(|n| !st.command_names.contains_key(**n))
         .collect();
-    println!("IDA 表里有、但真实数据没出现的：");
+    println!(
+        "IDA 表 {} 项里，真实数据出现过 {} 种；未出现的：",
+        IDA_TABLE.len(),
+        IDA_TABLE.len() - unused.len()
+    );
     for n in &unused {
         println!("  {n}");
     }
+
+    // 未出现的都是 ADV 脚本用不到的战斗/菜单类指令，共 11 项（含 \）
     assert_eq!(
-        used.len() + unused.len(),
-        IDA_TABLE.len(),
-        "自检：分类必须覆盖整张表"
+        unused.len(),
+        11,
+        "未出现的指令应为 11 项，实际 {unused:?}"
     );
 }
 

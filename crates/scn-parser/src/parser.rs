@@ -491,10 +491,31 @@ fn parse_condition(cur: &mut Cursor<'_>) -> Result<Stmt, ParseError> {
         ));
     }
 
-    let expr_text = expr_parts.join(" ");
-    let expr = match parse_condition_expr(&expr_text) {
-        Some(e) => e,
-        None => Expr::Raw(expr_text.clone()),
+    // 条件表达式：实测有两种形态
+    //
+    // 1. 单行（1578 个）：`flg0791 == 1`
+    // 2. 多行（50 个）：每行一个独立条件，**没有 `&&` / `||` 连接符**，
+    //    语义是隐式 AND —— docs/08 §0 已用 IDA（`sub_41ED80`）确认。
+    //
+    // ⚠ 绝不能把多行 `join(" ")` 成一行：`flg0453 == 0 flg0455 == 0` 解析必然失败，
+    // 会把**本来能看懂的东西**错判成 `Expr::Raw`。这是本 crate 修过的一个真 bug。
+    let expr = if expr_parts.len() == 1 {
+        match parse_condition_expr(&expr_parts[0]) {
+            Some(e) => e,
+            None => Expr::Raw(expr_parts[0].clone()),
+        }
+    } else if expr_parts.is_empty() {
+        Expr::Raw(String::new())
+    } else {
+        Expr::And(
+            expr_parts
+                .iter()
+                .map(|part| match parse_condition_expr(part) {
+                    Some(e) => e,
+                    None => Expr::Raw(part.clone()),
+                })
+                .collect(),
+        )
     };
 
     let body = parse_body(cur, 1)?;
@@ -1279,6 +1300,66 @@ mod tests {
         let src = crlf("IDS0001:{\n@(ss\n选项一\n}/");
         let e = parse(&src).unwrap_err();
         assert_eq!(e.kind, ParseErrorKind::UnterminatedChoice);
+    }
+
+    #[test]
+    fn multiline_condition_is_implicit_and() {
+        // 实测 50 个块是这种写法：每行一个独立条件，**没有连接符**
+        let src = crlf("IDS0001:{\n[\nflg0453 == 0\nflg0455 == 0\n]{\nw001 = 1\n}\n}/");
+        let script = parse(&src).unwrap();
+        let Stmt::Cond { expr, .. } = &script.scenes[0].body[0] else {
+            panic!("应当是条件块");
+        };
+        let Expr::And(items) = expr else {
+            panic!("多行条件应当解析成 And，实际 {expr:?}");
+        };
+        assert_eq!(items.len(), 2);
+        assert!(matches!(
+            &items[0],
+            Expr::Compare {
+                op: CmpOp::Eq,
+                lhs,
+                rhs
+            } if **lhs == Expr::Var("flg0453".into()) && **rhs == Expr::Int(0)
+        ));
+        assert!(matches!(
+            &items[1],
+            Expr::Compare {
+                op: CmpOp::Eq,
+                lhs,
+                rhs
+            } if **lhs == Expr::Var("flg0455".into()) && **rhs == Expr::Int(0)
+        ));
+        // 关键：绝不能落成 Raw
+        assert!(!expr.is_raw());
+    }
+
+    #[test]
+    fn four_line_condition_is_implicit_and() {
+        // 实测里最长的一例：4 行条件
+        let src = crlf(
+            "IDS0001:{\n[\nflg0227 == 1\nflg0234 == 1\nflg0236 == 1\nflg0237 == 1\n]{\nw001 = 1\n}\n}/",
+        );
+        let script = parse(&src).unwrap();
+        let Stmt::Cond { expr, .. } = &script.scenes[0].body[0] else {
+            panic!("应当是条件块");
+        };
+        let Expr::And(items) = expr else {
+            panic!("4 行条件应当解析成 And");
+        };
+        assert_eq!(items.len(), 4);
+        assert!(items.iter().all(|e| !e.is_raw()));
+    }
+
+    #[test]
+    fn single_line_condition_is_not_wrapped_in_and() {
+        // 单行条件不应被包成 And，保持原始的 Compare
+        let src = crlf("IDS0001:{\n[\nflg0791 == 1\n]{\nw001 = 1\n}\n}/");
+        let script = parse(&src).unwrap();
+        let Stmt::Cond { expr, .. } = &script.scenes[0].body[0] else {
+            panic!("应当是条件块");
+        };
+        assert!(matches!(expr, Expr::Compare { .. }));
     }
 
     #[test]

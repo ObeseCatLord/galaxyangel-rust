@@ -9,6 +9,7 @@ members = [
     "crates/fmt-tbl",
     "crates/scn-parser",
     "crates/rt-gfx",
+    "apps/desktop",
 ]
 # 注意：crates/rt-gfx 在 vendor 依赖之前**不加入 members**。
 # 它依赖 wgpu/winit，而当前环境无法拉 crates.io，一旦加入会让
