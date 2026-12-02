@@ -1,0 +1,20 @@
+[package]
+name = "fmt-image"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "T32 / 4444 / 1555 / TBM 贴图解码为统一 RGBA8（纯内存，零外部依赖）"
+
+[dependencies]
+
+[dev-dependencies]
+# 只为集成测试从真实容器里取载荷；库本身不依赖容器层（见 lib.rs 分层说明）。
+fmt-hub.workspace = true
+
+[features]
+default = ["tbm16-a1r5g5b5"]
+# TBM `colorBits == 16` 的两种解释，二选一（裁决见 docs/06 §4.1，证据见 docs/03 §10#1）。
+# 两者同时开启会编译失败，而不是悄悄选一个。
+tbm16-a1r5g5b5 = []
+tbm16-x1r5g5b5 = []

@@ -4,16 +4,14 @@ members = [
     "crates/asset-source",
     "crates/nametable",
     "crates/fmt-hub",
+    "crates/fmt-image",
+    "crates/rt-gfx",
 ]
 # 注意：crates/rt-gfx 在 vendor 依赖之前**不加入 members**。
 # 它依赖 wgpu/winit，而当前环境无法拉 crates.io，一旦加入会让
 # 整个 workspace 的 `cargo test --offline` 全部失败（依赖在 workspace
 # 层面解析，一个成员缺依赖就全挂）。
 # vendor 完成后由 tools/vendor-deps.ps1 自动加入。
-exclude = [
-    "crates/rt-gfx",
-]
-
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
@@ -24,3 +22,5 @@ license = "MIT OR Apache-2.0"
 asset-source = { path = "crates/asset-source" }
 nametable = { path = "crates/nametable" }
 fmt-hub = { path = "crates/fmt-hub" }
+fmt-image = { path = "crates/fmt-image" }
+scn-parser = { path = "crates/scn-parser" }

@@ -1,0 +1,16 @@
+[package]
+name = "scn-parser"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "《银河天使》初代 .scn 脚本：词法 + 语法解析（只解析，不执行）"
+
+[dependencies]
+# 刻意留空：本 crate **零外部依赖**，只用标准库。
+
+[dev-dependencies]
+# 仅测试用（`cargo test -p scn-parser --test real_data`）：
+# 从真实 IPF 容器里流式取 `.scn` 字节，全程内存，不落盘。
+fmt-hub.workspace = true
+nametable.workspace = true
