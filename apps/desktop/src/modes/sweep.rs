@@ -1,0 +1,359 @@
+//! `--sweep`：批量跑**全部 `.scn` 脚本**，统计 ADV 剧情模式的实际完成度。
+//!
+//! # 为什么要这个子命令
+//!
+//! 「进度多少了 / 什么时候能玩」这类问题不能靠感觉答。这个模式把游戏里的
+//! **每一份 `.scn` 脚本**逐个喂给 [`AdvDriver`]，统计：
+//!
+//! | 统计项 | 含义 |
+//! |---|---|
+//! | 解析失败 | `scn_parser` 吃不下（格式没覆盖到） |
+//! | 启动失败 | `start_first()` 失败（场景表建不起来） |
+//! | 跑完 | 推进到 `Advance::End` —— 剧情能从头走到尾 |
+//! | 卡住 | `Advance::Stalled`（状态门控死点 / VM 错误） |
+//! | 死循环 | 推进超过 [`MAX_ADVANCE`] 次 |
+//!
+//! # 脚本是怎么枚举的（**不是扫字节**）
+//!
+//! 原版没有「列出容器里所有条目」的接口 —— 容器索引里只有**名字哈希**，
+//! 没有文件名。所以枚举脚本的正确做法是「**哈希命中反查文件名**」：
+//!
+//! 1. 读名字表（`assets/list.txt` 或 `assets/list.hash`，38977 条）
+//! 2. 筛出 `.scn` 结尾的（638 条）
+//! 3. 对每个名字算 `nametable::filehash`，去容器里找
+//! 4. 找到的才是真脚本
+//!
+//! 早先版本是「扫所有条目、看有没有 `@1(` 三个字节」，那是**错的**：
+//!
+//! * 会命中二进制资源里的巧合 —— 实测 `pak 32`（贴图容器）有 5 个假脚本，
+//!   它们能被 `scn_parser` 勉强解析，但场景名和跳转目标全是乱码；
+//! * 会漏掉**没有对白块**的脚本（纯控制流、纯跳转的脚本也是 `.scn`）；
+//! * 还得再加一个 `looks_like_text` 之类的启发式去补救，越补越不可靠。
+//!
+//! 名字表是 Xbox 版附带的 `list.txt` / `list.hash`
+//! （见 `docs/04` §1.2 与 §8.2），属于**移植的关键资产**，不是猜出来的。
+//!
+//! # 为什么不开窗
+//!
+//! 这个模式量化的是「逻辑层」覆盖率。渲染层已由 `--adv` 实景验证；
+//! 跑 638 个脚本时开 GPU 只会把机器拖慢几十倍、并引入「窗口尺寸 / 截图」
+//! 这类和逻辑无关的变量。**逻辑问题就只测逻辑。**
+//!
+//! # 分支覆盖的边界
+//!
+//! 选择支按「第 n 次遇到选第 `n % 选项数` 项」轮换，因此跑通的是
+//! **单条可达路径**。能证明「脚本可达 `End`」，不能证明「每个分支都正确」。
+
+use std::path::PathBuf;
+
+use fmt_hub::HubArchive;
+use nametable::NameTable;
+
+use crate::adv_driver::{AdvDriver, Advance};
+
+/// 一份脚本最多推进多少次。
+///
+/// 正常脚本几千屏台词远达不到；达到就是真死循环（`>Lxxxx` 无条件跳回自己）。
+/// 用固定上限而不是超时，是为了让结果**可复现** —— 超时会随机器负载变。
+const MAX_ADVANCE: usize = 200_000;
+
+/// 遇到多少次选择支后判定「轮换选项也走不出去」。
+const MAX_CHOICE_PASSES: usize = 400;
+
+/// 名字表的候选位置（按优先级）。
+///
+/// `assets/` 是 `.gitignore` 掉的第三方资源目录；环境变量 `GA_LIST` 可以覆盖，
+/// 便于在别的机器上指向 Xbox 版附带的 `list.hash`。
+fn name_table_paths() -> Vec<PathBuf> {
+    let mut v = Vec::new();
+    if let Some(p) = std::env::var_os("GA_LIST") {
+        v.push(PathBuf::from(p));
+    }
+    v.push(PathBuf::from("assets/list.hash"));
+    v.push(PathBuf::from("assets/list.txt"));
+    v
+}
+
+fn load_name_table() -> Option<NameTable> {
+    for p in name_table_paths() {
+        if !p.exists() {
+            continue;
+        }
+        let r = if p.extension().is_some_and(|e| e == "hash") {
+            NameTable::load_binary(&p)
+        } else {
+            NameTable::load_text(&p)
+        };
+        if let Ok(t) = r {
+            println!("名字表：{}（{} 条）", p.display(), t.len());
+            return Some(t);
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    Done,
+    Stalled,
+    Looped,
+    Failed,
+}
+
+impl Outcome {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Done => "跑完",
+            Self::Stalled => "卡住",
+            Self::Looped => "死循环",
+            Self::Failed => "失败",
+        }
+    }
+}
+
+struct Report {
+    name: String,
+    pak: u32,
+    outcome: Outcome,
+    scenes: usize,
+    lines: usize,
+    choices: usize,
+    side_effects: usize,
+    detail: String,
+}
+
+fn run_script(name: &str, pak: u32, script: scn_parser::Script) -> Report {
+    let scenes = script.scenes.len();
+    let mut driver = AdvDriver::new(script);
+    let mut report = Report {
+        name: name.to_owned(),
+        pak,
+        outcome: Outcome::Done,
+        scenes,
+        lines: 0,
+        choices: 0,
+        side_effects: 0,
+        detail: String::new(),
+    };
+
+    if driver.start_first().is_err() {
+        report.outcome = Outcome::Failed;
+        report.detail = "start_first() 返回 Err".to_owned();
+        return report;
+    }
+
+    let mut finished = false;
+    let mut choice_n = 0usize;
+    for _ in 0..MAX_ADVANCE {
+        match driver.advance() {
+            Ok(Advance::NextLine) => report.lines += 1,
+            Ok(Advance::Choices(items)) => {
+                report.choices += 1;
+                if items.is_empty() {
+                    report.outcome = Outcome::Stalled;
+                    report.detail = "选择支为空，无法继续".to_owned();
+                    finished = true;
+                    break;
+                }
+                if choice_n >= MAX_CHOICE_PASSES {
+                    report.outcome = Outcome::Stalled;
+                    report.detail =
+                        format!("选择支已触发 {choice_n} 次仍无法前进（轮换选项也走不出去）");
+                    finished = true;
+                    break;
+                }
+                // 第 n 次遇到选择支就选第 `n % 选项数` 项。
+                //
+                // 对**循环教学脚本**（原版真有，例如 `IDS0202` 的
+                // `flg0000 == 1 ]{ ... >L0220002 }`）：第 1 轮选 0
+                // （「再讲一次」）会跳回开头，第 2 轮选 1（「不用了」）
+                // 才能跳出。固定选 0 会永远出不来。
+                let pick = choice_n % items.len();
+                choice_n += 1;
+                driver.choose(pick);
+            }
+            Ok(Advance::End) => {
+                finished = true;
+                break;
+            }
+            Ok(Advance::Stalled(why)) => {
+                report.outcome = Outcome::Stalled;
+                report.detail = why;
+                finished = true;
+                break;
+            }
+            Err(e) => {
+                report.outcome = Outcome::Stalled;
+                report.detail = format!("VM 错误: {e}");
+                finished = true;
+                break;
+            }
+        }
+    }
+    if !finished {
+        report.outcome = Outcome::Looped;
+        report.detail = format!("推进 {MAX_ADVANCE} 次仍未结束");
+    }
+    report.side_effects = driver.side_effects;
+    report
+}
+
+/// 扫名字表里所有 `.scn`，按哈希去容器里找，返回 `(名字, pak, 字节)`。
+fn collect_scripts(limit: Option<usize>) -> Vec<(String, u32, Vec<u8>)> {
+    let Some(names) = load_name_table() else {
+        println!();
+        println!("找不到名字表。容器索引里只有哈希，没有文件名，");
+        println!("所以**无法**列出脚本 —— 请把 Xbox 版的 list.txt / list.hash");
+        println!("放到 assets/ 下，或用环境变量 GA_LIST 指向它。");
+        println!();
+        println!("（这条路是原版的做法：哈希命中反查文件名。");
+        println!("  不要退化成「扫容器里有没有 @1( 字节」，那会命中二进制巧合、");
+        println!("  也会漏掉没有对白块的脚本。）");
+        return Vec::new();
+    };
+
+    // 容器：0..=200 全开。脚本在 BASE:SCENARIO 指向的 gadat001.pak，
+    // 但这里不写死编号 —— 直接全找，靠哈希定位。
+    let dir = fmt_hub::data_dir();
+    let mut archives: Vec<(u32, HubArchive)> = Vec::new();
+    for id in 0..=200u32 {
+        if let Ok(a) = HubArchive::open(&dir, id) {
+            archives.push((id, a));
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut scn_seen = 0usize;
+    let mut scn_missing = 0usize;
+    for name in names.iter_names() {
+        if !name.to_ascii_lowercase().ends_with(".scn") {
+            continue;
+        }
+        scn_seen += 1;
+        let hash = nametable::filehash(name);
+        let Some((pak, arch)) = archives.iter().find_map(|(id, a)| {
+            a.find_by_hash(hash).map(|e| (*id, (a, e)))
+        }) else {
+            scn_missing += 1;
+            continue;
+        };
+        let (a, e) = arch;
+        let Ok(bytes) = a.read_all(e) else {
+            scn_missing += 1;
+            continue;
+        };
+        out.push((name.to_owned(), pak, bytes));
+        if let Some(n) = limit {
+            if out.len() >= n {
+                break;
+            }
+        }
+    }
+    println!(
+        "名字表里 .scn：{scn_seen} 条，容器里找到 {} 条，缺失 {scn_missing} 条",
+        out.len()
+    );
+    out
+}
+
+/// 入口。`limit` 限制最多跑几个（调试用），`verbose` 打印每个脚本一行。
+///
+/// 返回 `ExitCode`：**只要有脚本没跑完就失败**，这样能直接进 CI。
+pub fn sweep(limit: Option<usize>, verbose: bool) -> std::process::ExitCode {
+    println!("=== ADV 剧情批量检查 ===");
+    println!("说明：选择支按「第 n 次遇到选第 n%选项数 项」轮换，是**单条可达路径**，");
+    println!("      不是全分支覆盖。能证明「可达 End」，不能证明「每个分支都对」。");
+    println!();
+
+    let scripts = collect_scripts(limit);
+    if scripts.is_empty() {
+        return std::process::ExitCode::FAILURE;
+    }
+    println!();
+
+    let total_scripts = scripts.len();
+    let mut reports: Vec<Report> = Vec::with_capacity(total_scripts);
+    for (i, (name, pak, bytes)) in scripts.iter().enumerate() {
+        if i > 0 && i % 100 == 0 {
+            println!("  … 已跑 {i}/{total_scripts}");
+        }
+        let script = match scn_parser::parse_bytes(bytes) {
+            Ok(s) => s,
+            Err(e) => {
+                reports.push(Report {
+                    name: name.clone(),
+                    pak: *pak,
+                    outcome: Outcome::Failed,
+                    scenes: 0,
+                    lines: 0,
+                    choices: 0,
+                    side_effects: 0,
+                    detail: format!("解析失败: {e}"),
+                });
+                continue;
+            }
+        };
+        let r = run_script(name, *pak, script);
+        if verbose {
+            println!(
+                "  {:24} pak{:3}  {:6}  场景{:3}  对白{:6}  选项{:3}  副作用{:5}  {}",
+                r.name,
+                r.pak,
+                r.outcome.label(),
+                r.scenes,
+                r.lines,
+                r.choices,
+                r.side_effects,
+                r.detail
+            );
+        }
+        reports.push(r);
+    }
+
+    let total = reports.len();
+    let done = reports.iter().filter(|r| r.outcome == Outcome::Done).count();
+    let stalled = reports.iter().filter(|r| r.outcome == Outcome::Stalled).count();
+    let looped = reports.iter().filter(|r| r.outcome == Outcome::Looped).count();
+    let failed = reports.iter().filter(|r| r.outcome == Outcome::Failed).count();
+    let total_lines: usize = reports.iter().map(|r| r.lines).sum();
+    let total_scenes: usize = reports.iter().map(|r| r.scenes).sum();
+    let with_dialog = reports.iter().filter(|r| r.lines > 0).count();
+
+    println!();
+    println!("=== 汇总 ===");
+    println!("  脚本总数        {total}");
+    println!(
+        "  跑完            {done:5}  ({:.1}%)",
+        100.0 * done as f64 / total.max(1) as f64
+    );
+    println!(
+        "  卡住            {stalled:5}  ({:.1}%)",
+        100.0 * stalled as f64 / total.max(1) as f64
+    );
+    println!("  死循环          {looped:5}");
+    println!("  解析/启动失败   {failed:5}");
+    println!("  ---");
+    println!("  场景总数        {total_scenes}");
+    println!("  有对白的脚本    {with_dialog}");
+    println!("  累计对白屏数    {total_lines}");
+
+    if done < total {
+        println!();
+        println!("=== 没跑完的脚本 ===");
+        for r in &reports {
+            if r.outcome != Outcome::Done {
+                println!(
+                    "  {:24} pak{:3}  {:6}  对白{:6}  {}",
+                    r.name,
+                    r.pak,
+                    r.outcome.label(),
+                    r.lines,
+                    r.detail
+                );
+            }
+        }
+        std::process::ExitCode::FAILURE
+    } else {
+        std::process::ExitCode::SUCCESS
+    }
+}

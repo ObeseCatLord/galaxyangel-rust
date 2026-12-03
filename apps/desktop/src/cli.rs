@@ -57,6 +57,8 @@ pub(crate) enum Action {
     Title,
     /// `--ui`：开窗画 10 个窗口。
     Ui,
+    /// `--sweep`：不开窗，批量跑所有含台词的脚本，统计剧情模式完成度。
+    Sweep,
     /// 无参数：开窗只画 `pawwin.t32`。
     Default,
 }
@@ -98,6 +100,10 @@ pub(crate) struct Cli {
     /// 与 `--title` 共用同一张路由表（`modes::router`），所以它查出来的
     /// 结果与画面上真按下去走的路径**逐字节相同** —— 这是它能当验收手段的前提。
     pub(crate) route: Option<i32>,
+    /// `--sweep --limit N`：只跑前 N 个脚本（调试用，`None` = 全部）。
+    pub(crate) sweep_limit: Option<usize>,
+    /// `--sweep --verbose`：每个脚本打印一行结果。
+    pub(crate) verbose: bool,
 }
 
 impl Cli {
@@ -176,6 +182,22 @@ impl Cli {
             None => None,
         };
 
+        // `--sweep --limit N`：解析失败报错而不是静默忽略（同 --tick/--route 的理由：
+        // 一个打错的数字会让批量统计悄悄只跑一部分，而百分比看起来仍然"正常"）
+        let sweep_limit = match args.iter().position(|a| a == "--limit") {
+            Some(idx) => match args.get(idx + 1) {
+                Some(s) => match s.parse::<usize>() {
+                    Ok(v) => Some(v),
+                    Err(_) => {
+                        return Err(format!("--limit 需要一个正整数，拿到的是 {s:?}"));
+                    }
+                },
+                None => return Err("--limit 需要一个正整数".to_owned()),
+            },
+            None => None,
+        };
+        let verbose = args.iter().any(|a| a == "--verbose");
+
         let action = if args.iter().any(|a| a == "--help" || a == "-h") {
             Action::Help
         } else if args.iter().any(|a| a == "--headless") {
@@ -191,6 +213,10 @@ impl Cli {
         } else if args.iter().any(|a| a == "--adv") {
             // `--adv`：跑真脚本，显示真台词（M3 整合模式）
             Action::Adv
+        } else if args.iter().any(|a| a == "--sweep") {
+            // `--sweep`：批量跑所有含台词的脚本，统计剧情模式完成度。
+            // 必须排在 `--ui` 之前（理由同下面 `--interactive`）。
+            Action::Sweep
         } else if args.iter().any(|a| a == "--interactive") {
             // `--interactive`：输入系统演示，必须排在 `--ui` 之前，
             // 否则 `--interactive --ui` 会被 `--ui` 抢走（`--ui` 只要出现就为 true）
@@ -216,6 +242,8 @@ impl Cli {
             tick,
             play,
             route,
+            sweep_limit,
+            verbose,
         })
     }
 }

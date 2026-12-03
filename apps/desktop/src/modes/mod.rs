@@ -44,6 +44,7 @@ pub(crate) mod headless;
 pub(crate) mod interactive;
 pub(crate) mod plain;
 pub(crate) mod router;
+pub(crate) mod sweep;
 pub(crate) mod title;
 pub(crate) mod ui;
 

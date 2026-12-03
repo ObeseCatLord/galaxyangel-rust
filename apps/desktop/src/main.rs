@@ -70,6 +70,7 @@ fn main() -> ExitCode {
             modes::title::windowed_title(cli.scene.as_deref(), cli.tick, cli.play, cli.route)
         }
         Action::Ui => modes::ui::windowed_ui(&cli.hide, cli.order),
+        Action::Sweep => modes::sweep::sweep(cli.sweep_limit, cli.verbose),
         Action::Default => modes::plain::windowed(),
     }
 }

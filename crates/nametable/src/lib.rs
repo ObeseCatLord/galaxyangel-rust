@@ -184,6 +184,24 @@ impl NameTable {
         self.by_name.get(&name.to_ascii_lowercase()).copied()
     }
 
+    /// 遍历表里**所有名字**（去重后的，全小写）。
+    ///
+    /// # 为什么需要它
+    ///
+    /// 容器索引里只有哈希、没有文件名，所以「列出容器里全部 `.scn`」这件事
+    /// **只能反过来做**：从名字表出发，按后缀筛（例如 `.scn`），再逐个算
+    /// `filehash` 去容器里找。
+    ///
+    /// 没有这个迭代器时，调用方只能去扫容器里的字节找特征串（例如 `@1(`），
+    /// 那条路会命中二进制资源里的巧合、也会漏掉没有对白块的脚本 —— 实测
+    /// 在 `pak 32`（贴图容器）里扫出 5 个假脚本，还得再加一个「像不像文本」
+    /// 的启发式去补救。
+    ///
+    /// 返回顺序**不保证**（内部是哈希表）。
+    pub fn iter_names(&self) -> impl Iterator<Item = &str> {
+        self.by_hash.values().map(|s| s.as_str())
+    }
+
     pub fn len(&self) -> usize {
         self.by_hash.len()
     }
@@ -264,5 +282,45 @@ mod tests {
         assert_eq!(t.name_of(0x1234_5678), None);
         assert_eq!(t.hash_of("x"), None);
         assert_eq!(t.coverage([1, 2, 3]), (0, 3));
+        assert_eq!(t.iter_names().count(), 0);
+    }
+
+    /// `iter_names` 是「按后缀筛文件名」（例如列出全部 `.scn`）的唯一途径。
+    ///
+    /// 容器索引里只有哈希没有文件名，所以枚举资源**只能**反过来做：
+    /// 从名字表出发筛后缀 → 逐个 `filehash` → 去容器里找。
+    /// 没有它时只能扫容器字节找特征串，那条路会命中二进制里的巧合
+    /// （实测在贴图容器里扫出 5 个假脚本），见 `docs/41` §0.3。
+    #[test]
+    fn iter_names_enumerates_all_and_only_real_names() {
+        let t = NameTable::from_text("0000.scn\n7090.scn\nBGM_A01.wav\npacsr.tan\n");
+        assert_eq!(t.len(), 4);
+
+        let mut scn: Vec<&str> = t
+            .iter_names()
+            .filter(|n| n.ends_with(".scn"))
+            .collect();
+        scn.sort_unstable();
+        assert_eq!(scn, vec!["0000.scn", "7090.scn"]);
+
+        // 迭代出来的每个名字都必须能反查回同一个哈希 —— 否则调用方
+        // 「筛出名字 → filehash → 查容器」这条链会在半路断掉。
+        for name in t.iter_names() {
+            let h = filehash(name);
+            assert_eq!(
+                t.name_of(h),
+                Some(name),
+                "{name} 反查不到自己（哈希 {h:#010X}）"
+            );
+        }
+    }
+
+    /// 大小写重复登记（`list.txt` 里 `.scn` 有 638 行但只有 319 个唯一名）
+    /// 只能算一条：`by_hash` 是 map，重复键天然合并。
+    #[test]
+    fn duplicate_case_variants_collapse() {
+        let t = NameTable::from_text("7090.scn\n7090.SCN\n7090.scn\n");
+        assert_eq!(t.len(), 1, "同名的不同大小写必须合并成一条");
+        assert_eq!(t.iter_names().count(), 1);
     }
 }
