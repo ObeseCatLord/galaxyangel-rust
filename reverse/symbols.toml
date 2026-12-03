@@ -4,7 +4,7 @@
 # 不要手改；改用工具写入：
 #   python tools/rev_add.py    --va 0x... --name ... --summary ...
 #   python tools/rev_update.py --va 0x... --field ... --value ...
-# 共 43 个 symbol + 5 个 data
+# 共 50 个 symbol + 5 个 data
 #   python tools/rev_retire.py --va 0x... --reason ...
 # 查询：python tools/rev_query.py 0x... | --grep 关键词 | --list
 
@@ -65,6 +65,17 @@ confidence = 'confirmed'
 verified_by = 'rev-choice'
 verified_at = '2026-12-03T14:36:38+0900'
 evidence = ['docs/32-选项框.md §6.3']
+
+[[symbol]]
+va = 0x4055D0
+module = 'GA_chs_window.exe'
+name = 'Settings_Commit'
+kind = 'function'
+summary = '设置提交。qmemcpy(*(this+776), a2, 0x38) —— 56 字节设置块整块覆盖，其中 dword[0]=文字播放速度(1->1500ms/2->4000ms/其他->0立即全显)、dword[1]=自动点击速度(1->1500/2->2500/其他->300)、dword[5]=1000、dword[9]=300。UI 侧是组好整块再提交，不是逐字段写。'
+confidence = 'confirmed'
+verified_by = 'rev-typewriter'
+verified_at = '2026-12-03T16:27:47+0900'
+evidence = ['docs/34-打字机.md §2']
 
 [[symbol]]
 va = 0x405C70
@@ -508,6 +519,31 @@ class B vtable 0x4D4594/0x4D45EC。该类完全不引用 TIME_WIN 与 SEMICOLON 
 '''
 
 [[symbol]]
+va = 0x423550
+module = 'GA_chs_window.exe'
+name = 'IksDraw_OnUpdateFrame'
+kind = 'function'
+summary = '每帧更新入口，参数是秒。ADV 模式(*(this+304)==5)走 sub_424970；其余走 CGMan::UpdateObjects(*(this+36), (__int64)(dt*1000.0))，即把秒换成毫秒传给 Iks2DGrp。打字机因此是逐帧 delta-time 驱动，不是定时器。'
+confidence = 'confirmed'
+verified_by = 'rev-typewriter'
+verified_at = '2026-12-03T16:27:46+0900'
+evidence = ['docs/34-打字机.md §1.1']
+calls = [0x424970]
+
+[[symbol]]
+va = 0x423850
+module = 'GA_chs_window.exe'
+name = 'Adv_OnTextMessage'
+kind = 'function'
+summary = 'ADV 消息处理。a2==18504(0x4848) 是 DLL 逐字完成消息，a3 为文本对象句柄，转 sub_424F40 自动接下一行；a2==18501(0x4845) 为点击，按 *(this+304) 模式分发；a2==18241(0x4741) 是另一路。注意 0x4848 在 exe 里没有 cmp 指令，编译器拆成 sub eax,4741h + sub eax,104h + sub eax,3。'
+confidence = 'confirmed'
+verified_by = 'rev-typewriter'
+verified_at = '2026-12-03T16:27:33+0900'
+evidence = ['docs/34-打字机.md §4.4']
+calls = [0x424F40]
+called_by = [0x42B210]
+
+[[symbol]]
 va = 0x4239D0
 module = 'GA_chs_window.exe'
 name = 'Adv_OnKeyDown'
@@ -548,6 +584,32 @@ evidence = ['IDA 反汇编 0x424070 全文；this+536 经 %03d 查 Bg.tbl:BG；1
 notes = '''
 BG 全为 TBM 640x480，位于 gadat030.pak。此路径与 .rat 无关
 '''
+
+[[symbol]]
+va = 0x424970
+module = 'GA_chs_window.exe'
+name = 'Adv_FrameUpdate'
+kind = 'function'
+summary = 'ADV 每帧状态机。switch(*(this+308)): case1 读设置块 *(*(this+4)+776) 的 dword[0] 选时长(1->1500ms,2->4000ms,其他->0=立即全显)后调 ResetText；case2/3 每帧 GetAsyncKeyState(17) 检测 Ctrl 按住则无条件 sub_424F40(this,0) 连跳，并在 state==3 且自动模式时按 dword[1](1->1500,2->2500,其他->300)挂 CMMTimer 自动翻页；case4 收尾。打字本身不用定时器。'
+confidence = 'confirmed'
+verified_by = 'rev-typewriter'
+verified_at = '2026-12-03T16:27:31+0900'
+evidence = ['docs/34-打字机.md §1 §2 §4.2']
+calls = [0x6208A130, 0x426650, 0x424F40]
+called_by = [0x423550]
+
+[[symbol]]
+va = 0x424F40
+module = 'GA_chs_window.exe'
+name = 'Adv_CommitPage'
+kind = 'function'
+summary = '翻页/跳过剩余。state==2 且 a2==0 时：删自动翻页定时器，对本页剩余所有行逐行 ResetText(cgman,obj,text+516*k,0)（时长 0 = 立即全显），行指针推到末尾，state=3 转待确认。state==2 且 a2==当前行对象句柄时（由 DLL 的 0x4848 完成消息回调）：++当前行，state=1 自动接下一行。'
+confidence = 'confirmed'
+verified_by = 'rev-typewriter'
+verified_at = '2026-12-03T16:27:32+0900'
+evidence = ['docs/34-打字机.md §4.3 §4.4']
+calls = [0x6208A130]
+called_by = [0x423850, 0x4239D0, 0x42B010, 0x424530, 0x424970]
 
 [[symbol]]
 va = 0x426540
@@ -729,6 +791,32 @@ notes = '''
 0x4E23A8 处也是同样字节「黑体」。
 CreateFontA 的 pszFaceName 参数指向这里。
 '''
+
+[[symbol]]
+va = 0x62090940
+module = 'Iks2DGrp.dll'
+name = 'TextRun_SetText'
+kind = 'function'
+summary = '文本设定（ResetText 尾部实现）。第4参 a3=动画时长ms：a3!=0 -> 起点 revealidx=0、剩余=总时长=a3、state=0 开始逐字；a3==0 -> 已显示到 count-1、state=2，一次性全显。同时算行长上限：可见字数<=32 直用；单字节行且>44 截到 44；双字节行截到 32。\\c(N) 由 sub_62090D80 解析成颜色写 this[30]。'
+confidence = 'confirmed'
+verified_by = 'rev-typewriter'
+verified_at = '2026-12-03T16:27:46+0900'
+evidence = ['docs/34-打字机.md §3.4 §5']
+calls = [0x62090BD0, 0x62090D80]
+called_by = [0x6208A0D5, 0x6208A18D]
+
+[[symbol]]
+va = 0x62090EC0
+module = 'Iks2DGrp.dll'
+name = 'TextRun_StepTypewriter'
+kind = 'function'
+summary = '逐字推进核心。进度=32*(总时长-剩余)/总时长，向下封顶 count-1 且单次最多+2 字；每字淡入时长=总时长/8；追到末字且末字淡入结束则 state=2 并发 PostMessageA(hWnd,0x4848,句柄,0)。字段：+0x8C 总时长ms / +0x90 剩余ms / +0x94 字数 / +0x95 已显示到第几字 / +0x80 状态。'
+confidence = 'confirmed'
+verified_by = 'rev-typewriter'
+verified_at = '2026-12-03T16:26:57+0900'
+evidence = ['docs/34-打字机.md §3']
+calls = [0x6208BD10]
+called_by = [0x620907F0]
 
 [[symbol]]
 va = 0x62093F80
