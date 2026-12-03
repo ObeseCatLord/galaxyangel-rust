@@ -172,11 +172,34 @@ pub enum InputEvent {
     /// 正值 = 向上滚（winit 的 `LineDelta` 正 y 表示内容向下移，即视点向上翻），
     /// 负值 = 向下滚。
     ///
-    /// # 原版**没有**滚轮
+    /// # 原版**有**滚轮（我早期文档写反了）
     ///
-    /// [C] exe 里没有 `WM_MOUSEWHEEL`(0x20A) 的任何比较，
-    /// `CGMan` 也没有 `OnMouseWheel` 导出。保留这个事件是为了现代操作习惯，
-    /// 但它**不是**原版行为 —— 不要用它替代 PageUp/PageDown 做 backlog 翻页。
+    /// 早先这里写着「exe 里没有 `WM_MOUSEWHEEL` 的任何比较、`CGMan` 也没有
+    /// `OnMouseWheel` 导出，所以原版没有滚轮」。**这个结论是错的**，两层都错：
+    ///
+    /// * `IksApp.dll` 导出了 `OnMouseWheel`，占据窗口 vtable 的 `+0x4C` 槽；
+    /// * exe 的子类 vtable 在 `0x4D36C0`，它的 `+0x4C` 槽是**实函数 `0x4048A0`**，
+    ///   不是空桩。反汇编（MCP 实测）：
+    ///
+    /// ```text
+    /// 0x4048A0  test byte ptr [ecx+344h], 1   ; 一个开关位，关着就直接返回
+    /// 0x4048A7  jz   locret_4048D2
+    /// 0x4048A9  mov  eax, [ecx+314h]          ; 当前子对象，空则返回
+    /// 0x4048AF  test eax, eax
+    /// 0x4048B1  jz   locret_4048D2
+    /// 0x4048B3  mov  eax, [ecx+310h]          ; 容器
+    /// 0x4048B9  mov  ecx, [eax]
+    /// 0x4048C4  mov  ecx, [ecx+18h]
+    /// 0x4048CF  call dword ptr [edx+48h]      ; 三级转发到内层 vtable +0x48
+    /// ```
+    ///
+    /// 也就是说：**开关打开 + 有当前对象** 时，滚轮会被转发给场景对象的
+    /// `+0x48` 槽。原版到底有没有用它翻 backlog，取决于那个开关位与
+    /// 内层 `+0x48` 的实现 —— 这一层还没查。
+    ///
+    /// 所以这个事件**可能**是原版行为，只是我还没确认到消费端。
+    /// 在查清之前：保留事件，但**不**把它当作 `PageUp`/`PageDown` 的等价物。
+    /// 参考 `docs/39-Iks基础层核对.md` §7.3 / §8.1。
     Wheel {
         /// 行数增量（`PixelDelta` 已折算成行，见 [`wheel_to_lines`]）
         delta: i32,
