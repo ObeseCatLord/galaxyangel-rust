@@ -64,6 +64,14 @@
 //!
 //! 用 [`AssetPath::parse`] 判断到底是哪种。
 
+// 这些 API 目前只有测试在调用，主流程还没接进来（各模式仍在硬编码路径）。
+// 不删的理由：它们是资源系统的正确形态，接入是确定要做的事（见 docs/23 §2）。
+// 删了就要重写一遍，而保留的成本只是一个 allow。
+#![allow(
+    dead_code,
+    reason = "资源索引已实现并有真数据测试，等各模式迁移到从表查路径时接入"
+)]
+
 use std::collections::HashMap;
 use std::fmt;
 
@@ -76,7 +84,7 @@ fn latin1_to_string(bytes: &[u8]) -> String {
 
 /// 从 `ga_base.tbl` 解析出来的资源索引。
 ///
-/// 用 [`ResourceIndex::load`] 创建，然后 [`get`](Self::get) 查路径。
+/// 用 [`ResourceIndex::parse`] 创建，然后 [`get`](Self::get) 查路径。
 pub struct ResourceIndex {
     /// 段名 → 键名 → 原始值（例如 `"BASE"` → `"SCENARIO"` → `"dat\gadat001.pak+"`）
     entries: HashMap<String, HashMap<String, String>>,
