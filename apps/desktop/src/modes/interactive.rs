@@ -77,6 +77,10 @@ struct DemoState {
     last_cell: Option<(i32, i32)>,
     /// 上次光标悬停的窗口键，用来在「换窗口」时补一行提示
     last_hover: Option<String>,
+    /// 自动模式开关（原版 `A` 键）。演示里只记录状态并打印。
+    auto_mode: bool,
+    /// Ctrl 是否需要快进（原版是持续态）。演示里只记录并打印。
+    skipping: bool,
 }
 
 impl DemoState {
@@ -87,6 +91,8 @@ impl DemoState {
             selected: 0,
             last_cell: None,
             last_hover: None,
+            auto_mode: false,
+            skipping: false,
         }
     }
 
@@ -156,9 +162,43 @@ impl DemoState {
         match event {
             // ---- 直接数字键：1..9 → 0..8，0 → 9 ----
             InputEvent::Confirm => {
-                // 空格/回车 = 切换选中项
+                // 回车 = 切换选中项
                 let idx = self.selected;
                 self.toggle_index(idx);
+            }
+            // 空格在原版是「切换 UI 显隐」（docs/31 §3.1）。
+            // 这个演示里把它映射成「全部隐藏 / 恢复」，正好对应原版语义。
+            InputEvent::ToggleUi => {
+                if self.layout.visible_count() == 0 {
+                    for w in &mut self.layout.windows {
+                        w.visible = true;
+                    }
+                    println!("UI 显示（{} 个）", self.layout.visible_count());
+                } else {
+                    for w in &mut self.layout.windows {
+                        w.visible = false;
+                    }
+                    println!("UI 隐藏");
+                }
+            }
+            // 原版的 A = 切换自动模式。演示里没有自动播放，先如实打印。
+            InputEvent::ToggleAuto => {
+                self.auto_mode = !self.auto_mode;
+                println!("自动模式 → {}", if self.auto_mode { "开" } else { "关" });
+            }
+            // backlog 翻页：演示里没有 backlog，先打印以便确认按键通了。
+            InputEvent::BacklogPrev => {
+                self.move_selection(-1);
+                println!("backlog 上翻（演示无 backlog，改为移动选择）");
+            }
+            InputEvent::BacklogNext => {
+                self.move_selection(1);
+                println!("backlog 下翻（演示无 backlog，改为移动选择）");
+            }
+            // Ctrl 快进：持续态，演示里只打印，不改变行为。
+            InputEvent::SkipHeld(held) => {
+                self.skipping = held;
+                println!("快进 {}", if held { "按住" } else { "松开" });
             }
             InputEvent::Cancel => {
                 // 右键 / Esc：全部恢复可见，**不退出**

@@ -62,9 +62,14 @@ const PIXELS_PER_WHEEL_LINE: f32 = 40.0;
 /// `match` 之后继续用同一个值（例如先记日志再分发）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum InputEvent {
-    /// 确认：空格 / 回车。
+    /// 确认：**回车**（不是空格）。
     ///
     /// **左键不在这里**，左键走 [`InputEvent::Click`]（带位置），理由见那里。
+    ///
+    /// # 为什么不含空格
+    ///
+    /// [A] 原版空格是「切换 UI 显隐」，不是推进对白。
+    /// 见 [`InputEvent::ToggleUi`] 的注释与 `docs/31-输入映射.md` §3.1。
     Confirm,
     /// 取消：右键 / Esc 短按。
     ///
@@ -79,6 +84,68 @@ pub enum InputEvent {
     Left,
     /// 方向：右
     Right,
+    /// 切换 UI 显隐 —— 原版的**空格**。
+    ///
+    /// # 原版证据
+    ///
+    /// `0x423A47` 是跳转表 `cases 5,6,8` 里的第一项：
+    ///
+    /// ```asm
+    /// 0x423A45  mov  eax, edi      ; edi = 按键码
+    /// 0x423A47  sub  eax, 20h      ; 0x20 = Space
+    /// 0x423A4A  jz   loc_423A01
+    /// ```
+    ///
+    /// 而 `loc_423A01` 处：
+    ///
+    /// ```asm
+    /// 0x423A01  mov  cl, [esi+0F148h]   ; cl = ui_enabled
+    /// 0x423A07  test cl, cl
+    /// 0x423A09  setz dl                 ; dl = !ui_enabled
+    /// 0x423A0F  call sub_42B010         ; 设置显隐
+    /// ```
+    ///
+    /// 即「把 `ui_enabled` 取反再设置」—— 标准的显示/隐藏切换。
+    ToggleUi,
+    /// 切换自动播放 —— 原版的 **A** 键。
+    ///
+    /// # 原版证据
+    ///
+    /// `0x423BD9` 落在跳转表 `default case` 上：
+    ///
+    /// ```asm
+    /// 0x423BD9  cmp  edi, 41h ; 'A'
+    /// 0x423BDC  jnz  short loc_423C02
+    /// 0x423BDE  mov  eax, [esi+4]
+    /// 0x423BE9  mov  edi, [ecx+2E8h]    ; 自动模式相关字段
+    /// ```
+    ///
+    /// # 为什么单独建模
+    ///
+    /// 这是**唯一**一个「字母键有游戏语义」的例子，而且与方向键冲突：
+    /// 把 `A` 当「左」会让玩家按 A 想左移却开成自动播放。
+    ToggleAuto,
+    /// backlog（历史记录）**上翻一条**，也兼作「打开 backlog」。
+    ///
+    /// # 原版证据
+    ///
+    /// 同一张跳转表的第二项（`0x423A4D`，`0x21` = PageUp）：
+    /// 去 `0x423AFF` 打开 backlog；已在 backlog 内（state 16）则
+    /// 去 `sub_425970` 翻上一条。
+    ///
+    /// 原版**用同一个键**做「打开」和「上翻」，靠当前 state 区分，
+    /// 所以这里也只建模成一个事件，由上层按状态解释。
+    BacklogPrev,
+    /// backlog **下翻一条**（`0x423B6C`，`0x22` = PageDown → `sub_425A70`）。
+    BacklogNext,
+    /// 快进（加速文本与动画）的**按住状态**。
+    ///
+    /// # 为什么不像别的事件那样只发「按下」
+    ///
+    /// 原版拿 Ctrl 当**持续态**：15 处调用点全部形如
+    /// `if (ctrl_held) speed = 10;`，抬起就必须变回来。
+    /// 这是本枚举里**唯一**需要抬起事件的情形，见 [`key_to_input`]。
+    SkipHeld(bool),
     /// 鼠标位置（**游戏坐标 640×480**，已从窗口像素换算）。
     PointerMove {
         /// 游戏 X，`0..640`
@@ -100,10 +167,16 @@ pub enum InputEvent {
         /// 游戏 Y，`0..480`
         y: f32,
     },
-    /// 滚轮（backlog 上下翻页用）。
+    /// 滚轮。
     ///
     /// 正值 = 向上滚（winit 的 `LineDelta` 正 y 表示内容向下移，即视点向上翻），
     /// 负值 = 向下滚。
+    ///
+    /// # 原版**没有**滚轮
+    ///
+    /// [C] exe 里没有 `WM_MOUSEWHEEL`(0x20A) 的任何比较，
+    /// `CGMan` 也没有 `OnMouseWheel` 导出。保留这个事件是为了现代操作习惯，
+    /// 但它**不是**原版行为 —— 不要用它替代 PageUp/PageDown 做 backlog 翻页。
     Wheel {
         /// 行数增量（`PixelDelta` 已折算成行，见 [`wheel_to_lines`]）
         delta: i32,
@@ -247,15 +320,22 @@ pub fn key_to_input(
     state: ElementState,
     repeat: bool,
 ) -> Option<InputEvent> {
-    // 抬起不算输入：本作的 UI 全是「按下即触发」，没有按住的状态机
-    if state != ElementState::Pressed {
-        return None;
-    }
-
     let PhysicalKey::Code(code) = physical else {
         // 键盘布局认不出的键（`Unidentified`）：没有语义，忽略
         return None;
     };
+
+    // Ctrl 是**唯一**需要抬起事件的键：原版拿它当"按住快进"的持续态，
+    // 15 处调用点全部形如 `if (ctrl_held) speed = 10`。
+    // 其余键一律只在按下时触发（原版也只处理 keydown 分支）。
+    if matches!(code, KeyCode::ControlLeft | KeyCode::ControlRight) {
+        return Some(InputEvent::SkipHeld(state == ElementState::Pressed));
+    }
+
+    // 抬起不算输入：本作的 UI 全是「按下即触发」，没有按住的状态机
+    if state != ElementState::Pressed {
+        return None;
+    }
 
     let is_repeatable = |ev: InputEvent| {
         // 方向键允许重复；其余键重复时丢弃
@@ -267,20 +347,43 @@ pub fn key_to_input(
     };
 
     match code {
-        // ---- 方向：允许自动重复 ----
-        KeyCode::ArrowUp | KeyCode::KeyW => Some(InputEvent::Up),
-        KeyCode::ArrowDown | KeyCode::KeyS => Some(InputEvent::Down),
-        KeyCode::ArrowLeft | KeyCode::KeyA => Some(InputEvent::Left),
-        KeyCode::ArrowRight | KeyCode::KeyD => Some(InputEvent::Right),
+        // ---- 方向：允许自动重复。**只认方向键** ----
+        //
+        // [A] 原版**不认** W/A/S/D 作为方向：全 exe 没有
+        // `cmp ..., 0x57/0x53/0x44` 形式的消息处理器比较，扫描命中 0。
+        // 而且 `A`(0x41) 在原版是**切换自动模式**（`0x423BD9`），
+        // 把它当「左」会让玩家按 A 想左移却开成自动播放。
+        // 证据：`docs/31-输入映射.md` §3.3 / §7.1。
+        KeyCode::ArrowUp => Some(InputEvent::Up),
+        KeyCode::ArrowDown => Some(InputEvent::Down),
+        KeyCode::ArrowLeft => Some(InputEvent::Left),
+        KeyCode::ArrowRight => Some(InputEvent::Right),
 
-        // ---- 确认 / 取消：不重复（理由见函数文档的表） ----
-        KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space => {
-            is_repeatable(InputEvent::Confirm)
-        }
+        // ---- 确认：回车。**空格不是确认** ----
+        //
+        // [A] 空格在原版是「切换 UI 显隐」：`0x423A47` 是
+        // `sub eax, 20h; jz loc_423A01`，而 `0x423A01` 处是
+        // `mov cl,[esi+0F148h]; test cl,cl; setz dl; call sub_42B010`
+        // —— 把 `ui_enabled` 取反后设置显隐。证据同上。
+        KeyCode::Enter | KeyCode::NumpadEnter => is_repeatable(InputEvent::Confirm),
+
+        // ---- 空格：切换 UI 显隐 ----
+        KeyCode::Space => is_repeatable(InputEvent::ToggleUi),
+
+        // ---- A：切换自动模式 ----
+        // [A] `0x423BD9` 是 `cmp edi, 41h ; 'A'` 后走自动模式处理。
+        KeyCode::KeyA => is_repeatable(InputEvent::ToggleAuto),
+
+        // ---- backlog 翻页 ----
+        // [A] PageUp 开 backlog 且内翻上一条（`0x423A4D`→`0x423AFF`）
+        KeyCode::PageUp => is_repeatable(InputEvent::BacklogPrev),
+        // [A] PageDown 翻下一条（`0x423B6C`→`sub_425A70`）
+        KeyCode::PageDown => is_repeatable(InputEvent::BacklogNext),
+
         KeyCode::Escape => is_repeatable(InputEvent::Cancel),
-        // 退格在多数 AVG 里也是「返回」，顺手认上
-        KeyCode::Backspace => is_repeatable(InputEvent::Cancel),
 
+        // 退格：**原版没有任何证据**（`sub_4239D0` 的分支里没有 0x08）。
+        // 这里不认它 —— 少一个键不会出错，多认一个键就会与原版行为不一致。
         _ => None,
     }
 }
@@ -521,7 +624,7 @@ mod tests {
         assert_eq!(vp.to_game(0.0, 0.0), None);
     }
 
-    // ---- 5) 键盘：重复策略 ----
+    // ---- 5) 键盘：语义映射（全部有原版证据，见 docs/31）----
 
     /// 方向键长按必须持续触发（`repeat` 不能把它吃掉）。
     #[test]
@@ -538,20 +641,125 @@ mod tests {
             Some(InputEvent::Down),
             "方向键重复必须照发，否则长按只动一次"
         );
-        // 确认键重复：丢弃（防止按住空格连跳好几页）
+        // 回车重复：丢弃（防止按住回车连翻好几页）
         assert_eq!(
-            key_to_input(PhysicalKey::Code(KeyCode::Space), pressed, false),
+            key_to_input(PhysicalKey::Code(KeyCode::Enter), pressed, false),
             Some(InputEvent::Confirm)
         );
         assert_eq!(
-            key_to_input(PhysicalKey::Code(KeyCode::Space), pressed, true),
+            key_to_input(PhysicalKey::Code(KeyCode::Enter), pressed, true),
             None,
             "确认键重复必须丢弃"
         );
-        // 回车同理
+    }
+
+    /// [A] 空格是「切换 UI 显隐」，**不是**确认。
+    ///
+    /// 原版 `0x423A47` 的 `sub eax, 20h; jz loc_423A01` 之后是
+    /// 把 `ui_enabled` 取反再设置显隐。见 `docs/31` §3.1。
+    #[test]
+    fn space_toggles_ui_not_confirm() {
+        let pressed = ElementState::Pressed;
         assert_eq!(
-            key_to_input(PhysicalKey::Code(KeyCode::Enter), pressed, true),
+            key_to_input(PhysicalKey::Code(KeyCode::Space), pressed, false),
+            Some(InputEvent::ToggleUi),
+            "空格必须是 ToggleUi；当成 Confirm 会让玩家按空格隐藏 UI 却推进了台词"
+        );
+        assert_ne!(
+            key_to_input(PhysicalKey::Code(KeyCode::Space), pressed, false),
+            Some(InputEvent::Confirm),
+            "空格绝不能是 Confirm"
+        );
+    }
+
+    /// [A] `A` 是「切换自动模式」，**不是**左移。
+    ///
+    /// 原版 `0x423BD9` 是 `cmp edi, 41h ; 'A'` 后走自动模式。
+    /// 见 `docs/31` §3.3 / §7.1。
+    #[test]
+    fn key_a_toggles_auto_not_left() {
+        let pressed = ElementState::Pressed;
+        assert_eq!(
+            key_to_input(PhysicalKey::Code(KeyCode::KeyA), pressed, false),
+            Some(InputEvent::ToggleAuto),
+            "A 必须是 ToggleAuto"
+        );
+        assert_ne!(
+            key_to_input(PhysicalKey::Code(KeyCode::KeyA), pressed, false),
+            Some(InputEvent::Left),
+            "A 绝不能是 Left —— 原版把 A 当左会让玩家误开自动播放"
+        );
+    }
+
+    /// [A] 原版**不认** W/S/D 作为方向（全 exe 扫描命中 0）。
+    #[test]
+    fn wasd_is_not_a_direction() {
+        let pressed = ElementState::Pressed;
+        for k in [KeyCode::KeyW, KeyCode::KeyS, KeyCode::KeyD] {
+            assert_eq!(
+                key_to_input(PhysicalKey::Code(k), pressed, false),
+                None,
+                "{k:?} 在原版没有方向语义，必须返回 None"
+            );
+        }
+    }
+
+    /// backlog 翻页键。
+    #[test]
+    fn page_keys_map_to_backlog() {
+        let pressed = ElementState::Pressed;
+        assert_eq!(
+            key_to_input(PhysicalKey::Code(KeyCode::PageUp), pressed, false),
+            Some(InputEvent::BacklogPrev)
+        );
+        assert_eq!(
+            key_to_input(PhysicalKey::Code(KeyCode::PageDown), pressed, false),
+            Some(InputEvent::BacklogNext)
+        );
+    }
+
+    /// Ctrl 是唯一需要抬起事件的键（原版拿它当持续态）。
+    #[test]
+    fn ctrl_reports_held_state_on_both_edges() {
+        assert_eq!(
+            key_to_input(
+                PhysicalKey::Code(KeyCode::ControlLeft),
+                ElementState::Pressed,
+                false
+            ),
+            Some(InputEvent::SkipHeld(true))
+        );
+        assert_eq!(
+            key_to_input(
+                PhysicalKey::Code(KeyCode::ControlLeft),
+                ElementState::Released,
+                false
+            ),
+            Some(InputEvent::SkipHeld(false)),
+            "Ctrl 抬起必须发事件，否则快进停不下来"
+        );
+        // 其它键抬起仍然是 None（不能因为 Ctrl 的特殊处理被带偏）
+        assert_eq!(
+            key_to_input(
+                PhysicalKey::Code(KeyCode::Space),
+                ElementState::Released,
+                false
+            ),
             None
+        );
+    }
+
+    /// 退格：原版没有任何证据，所以不认。
+    #[test]
+    fn backspace_is_not_mapped() {
+        assert_eq!(
+            key_to_input(
+                PhysicalKey::Code(KeyCode::Backspace),
+                ElementState::Pressed,
+                false
+            ),
+            None,
+            "退格在原版 sub_4239D0 的分支里不存在（0x08 的 102 处命中全是结构体大小）"
         );
     }
 

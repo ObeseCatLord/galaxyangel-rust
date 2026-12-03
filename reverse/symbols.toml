@@ -4,7 +4,7 @@
 # 不要手改；改用工具写入：
 #   python tools/rev_add.py    --va 0x... --name ... --summary ...
 #   python tools/rev_update.py --va 0x... --field ... --value ...
-# 共 19 个 symbol + 5 个 data
+# 共 24 个 symbol + 5 个 data
 #   python tools/rev_retire.py --va 0x... --reason ...
 # 查询：python tools/rev_query.py 0x... | --grep 关键词 | --list
 
@@ -68,6 +68,20 @@ verified_at = '2026-12-03T04:35:14+0900'
 evidence = ['docs/11 §6; apps/desktop/src/ui_layout.rs']
 notes = '''
 实测验证：TIME_WIN 和 SEMICOLON 只来自 map.tbl 的 ADV 段，其余 8 个来自 Adv.tbl。窗口 priority 不能直接用于升序排序：BS_WIN/TELOP_WIN 是 6400（全屏模态大窗），升序会把另外 8 个全埋掉。
+'''
+
+[[symbol]]
+va = 0x410AF0
+module = 'GA_chs_window.exe'
+name = 'Menu_OnKeyDown'
+kind = 'function'
+summary = '菜单/列表按键分派（虚表 off_4D3DD8+0x38）。只认 Tab / Shift+Tab / Enter / Esc / 四个方向键；不认空格、不认 A、不认 PageUp/Down'
+confidence = 'confirmed'
+verified_by = 'rev-input'
+verified_at = '2026-12-03T13:17:46+0900'
+evidence = ['docs/31-输入映射.md §4.4']
+notes = '''
+0x410AFF 先判 *(this+4396)==1 才处理。case 9: GetAsyncKeyState(16)=Shift -> 0x410B47 sub_402670(上) 或 0x410B51 sub_4026E0(下)；case 13 Enter -> sub_4029F0 决定；case 27 Esc -> *(BYTE*)(this+4416)=1（退出标志，由 0x410CF6 消费后调 sub_412290）；case 37/38 -> sub_402670 上；case 39/40 -> sub_4026E0 下。
 '''
 
 [[symbol]]
@@ -362,6 +376,62 @@ evidence = ['docs/29-模式窗口表.md §4.2']
 called_by = [0x422560]
 notes = '''
 class B vtable 0x4D4594/0x4D45EC。该类完全不引用 TIME_WIN 与 SEMICOLON —— 这两个键只属于 class A(map 场景)。整体显隐函数 0x427480 只覆盖 9716..(7槽) 与 9744..(18槽)，不含 +9828(BS_WIN) 与 +61588(ITEM_WIN)。
+'''
+
+[[symbol]]
+va = 0x4239D0
+module = 'GA_chs_window.exe'
+name = 'Adv_OnKeyDown'
+kind = 'function'
+summary = 'ADV 场景按键主分派：switch(wParam=虚拟键码)，按子状态 304 分支。回车=推进(仅state5无列表)/决定，空格=隐藏UI，PageUp=backlog，PageDown=backlog下翻，A=自动模式，Esc=分层退出，方向键/Tab/Shift+Tab=列表游标'
+confidence = 'confirmed'
+verified_by = 'rev-input'
+verified_at = '2026-12-03T13:17:21+0900'
+evidence = ['docs/31-输入映射.md §4.2']
+notes = '''
+入口是 sub_42B9F0（场景虚表 off_4D45C0+0x64），场景子对象在 this+13624。跳转表 jpt_4239F5 @0x423C78：case 5/6/8->0x423A45, 7->0x4239FC, 16->0x423B0C, default->0x423BD9(A键+Esc键)。空格 0x423A47->sub_42B010(UI==0)；A键 0x423BD9 cmp edi,41h -> sub_426540；Esc 0x423C02 分层：backlog->关backlog / 自动模式开->关 / UI关->先开UI / 否则置316退出标志。左方向0x423BBD与上等价，右方向与下等价（一维游标）。
+'''
+
+[[symbol]]
+va = 0x423EF0
+module = 'GA_chs_window.exe'
+name = 'Adv_OnClickAdvance'
+kind = 'function'
+summary = '点击推进正文：仅在 ADV 子状态 5/8 且 UI 可见时，播点击音 sub_42B0F0(0) 并 sub_424F40(this,0) 推进。被 GetAsyncKeyState(27) 屏蔽（按住 Esc 不推进）'
+confidence = 'probable'
+verified_by = 'rev-input'
+verified_at = '2026-12-03T13:17:45+0900'
+evidence = ['docs/31-输入映射.md §4.3']
+notes = '''
+0x423EF6 GetAsyncKeyState(27) 是 exe 里唯一一处 Esc 轮询，作用是「按住就吞掉点击」，不是「Esc=某功能」。置信标 probable 而非 confirmed：调用它的鼠标链（帧代理->场景虚槽）没完全展开，见 docs/31 §2 末尾。case 6/7/16 走别的分支。
+'''
+
+[[symbol]]
+va = 0x426540
+module = 'GA_chs_window.exe'
+name = 'Adv_ToggleAuto'
+kind = 'function'
+summary = '自动模式开/关：写 GameData+744（即 *(*(this+4)+776)+744），并刷新自动模式图标。由 ADV 按键 A(0x41) 触发'
+confidence = 'confirmed'
+verified_by = 'rev-input'
+verified_at = '2026-12-03T13:17:32+0900'
+evidence = ['docs/31-输入映射.md §4.2']
+notes = '''
+0x423BE9 mov edi,[ecx+2E8h] 读 GameData+744；setz dl 取反；0x423BF7 call sub_426540。写回在 0x42662F。Esc 分支 0x423C4A 调 sub_426540(0) 强制关闭。sub_427B70 里 (Ctrl||自动模式) 会立即完成入场动画。
+'''
+
+[[symbol]]
+va = 0x42B010
+module = 'GA_chs_window.exe'
+name = 'Adv_ToggleUi'
+kind = 'function'
+summary = 'UI 显示/隐藏开关：写 this+61768（0F148h），并 Show/Hide 条目窗口。ABG 剧情推进的条件之一。空格键触发'
+confidence = 'confirmed'
+verified_by = 'rev-input'
+verified_at = '2026-12-03T13:17:32+0900'
+evidence = ['docs/31-输入映射.md §4.2']
+notes = '''
+0x423A01 mov cl,[esi+0F148h]; test; setz dl; 0x423A0F call sub_42B010 —— 整表前后条件都是「取反」。内部若 *(this+61772) 且 !sub_42A360(16) 才生效。另 0x423E30(sub_42B010) 与 sub_428830 的鼠标分支也调它。0x42B0D0 = (61772 && 61768) 是「UI 是否可见」的权威判定。
 '''
 
 [[data]]
