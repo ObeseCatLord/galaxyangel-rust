@@ -37,14 +37,44 @@
 //!
 //! 两种回调同时注册时**画面归 `on_frame`**（每帧只有一个绘制权威），
 //! 取舍理由写在 [`App::on_frame`] 上。
+//!
+//! ## `dt` 只能做动画，**不能做长计时**
+//!
+//! `MAX_FRAME_DT` 的截断对动画是对的，但会让「用 `dt` 累加到 1.5 秒以上」的
+//! 计时**系统性偏慢且随时间累积**（`docs/39-Iks基础层核对.md` §5.5 / §8.6）。
+//! 自动翻页（1500 / 2500 / 300 ms）这类长计时必须用绝对时间：
+//!
+//! ```text
+//! 动画（.rat alpha、打字机）  →  on_frame 的 dt 累加     （原版也是）
+//! 长计时（自动翻页）          →  Deadline（墙钟绝对时间） （原版是 CMMTimer）
+//! ```
+//!
+//! 所以本 crate 提供 [`Deadline`]：自带 `Instant` 时间源、`poll` 消费即清除，
+//! 由调用方自己持有（**不需要**改 `on_frame` 的签名 —— 它返回的是
+//! 「这一帧画什么」，计时状态本来就该归上层）。
+//!
+//! ```no_run
+//! use std::time::Duration;
+//! use rt_gfx::Deadline;
+//!
+//! // 每次显示一段正文时挂一个倒计时（原版 0x424DE8 的 SetTimerEvent）
+//! let mut auto_page = Deadline::after(Duration::from_millis(1500));
+//! // 每帧（on_frame 里）问一次；到期只返回一次 true，不会连推两页
+//! if auto_page.poll(std::time::Instant::now()) {
+//!     // 推进到下一段正文，然后重新武装
+//!     auto_page.arm(Duration::from_millis(1500));
+//! }
+//! ```
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod clock;
 pub mod input;
 pub mod renderer;
 pub mod window;
 
+pub use clock::{AutoPageSpeed, AutoPageTimer, Deadline};
 pub use input::{to_game_coords, InputEvent, Viewport};
 pub use renderer::{RenderError, Renderer, TextureId, Vertex};
 pub use window::{App, FrameFn, InputFn, SetupFn, SpriteDraw};

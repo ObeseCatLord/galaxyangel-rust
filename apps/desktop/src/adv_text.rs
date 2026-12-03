@@ -25,12 +25,31 @@
 //! | `BODY_CELL_HEIGHT` | 20 | `CreateFontA(cHeight=-20)` @ `0x40EE0D` |
 //! | `NAME_X / NAME_Y` | 172 / 349 | `docs/10` §2 |
 
+use fmt_font::font::GlyphBitmap;
 use fmt_font::layout;
 use fmt_font::render::{self, Canvas};
 use fmt_font::SystemFont;
 use rt_gfx::{SCREEN_HEIGHT, SCREEN_WIDTH};
 
 use crate::adv_driver::AdvState;
+
+/// 打字机（`docs/34` 的实现）挂在 `adv_text` 下面。
+///
+/// # 为什么要写 `#[path]`
+///
+/// 本任务允许写的文件只有 `adv_text.rs` 与新建的 `typewriter.rs`，
+/// 而 `main.rs`（管 `mod` 声明的那份）不在许可范围内。
+/// 若在 `adv_text.rs` 里直接写 `mod typewriter;`，Rust 会去找
+/// `apps/desktop/src/adv_text/typewriter.rs`（子目录），
+/// 与允许的路径不符。`#[path = "typewriter.rs"]` 把查找位置掰回
+/// `apps/desktop/src/typewriter.rs`，**不需要动 `main.rs`**。
+///
+/// 将来若可以改 `main.rs`，把它提到顶层 `mod typewriter;` 会更常规，
+/// 届时这里换成 `pub use crate::typewriter::*;` 即可（对外的路径不变）。
+#[path = "typewriter.rs"]
+pub mod typewriter;
+
+pub use typewriter::Typewriter;
 
 /// 超采样倍数：字形按 2 倍光栅化再缩小，边缘更平滑。
 ///
@@ -70,16 +89,9 @@ pub fn render_adv_layer_with(
 
     // 正文：最多 3 行，从 (144, 384) 开始，行距 24
     if !state.lines.is_empty() {
-        // 进入这里时 state.lines 已经是"按 46 字节换好行"的结果，
-        // 再 wrap 一次是因为 draw_lines 需要 layout::Line（带字色分组）。
-        let mut lines = Vec::new();
-        for text in state.lines.iter().take(layout::BODY_LINE_COUNT) {
-            let mut wrapped = layout::wrap(text, layout::LINE_BYTES);
-            lines.append(&mut wrapped);
-            if lines.len() >= layout::BODY_LINE_COUNT {
-                break;
-            }
-        }
+        // 换行规则集中在 [`body_lines`]：打字机的「每行字数」也来自那里，
+        // 两处必须看到同一份行划分，否则进度和实际字数会对不上。
+        let lines = body_lines(state);
         render::draw_lines(
             &mut canvas,
             font,
@@ -107,6 +119,171 @@ pub fn render_adv_layer_with(
     }
 
     canvas
+}
+
+/// 把当前对白**按原版规则**换成最多 [`layout::BODY_LINE_COUNT`] 行。
+///
+/// # 为什么抽出来
+///
+/// 打字机需要的「每行字数」必须与真实绘制的行**完全一致**，否则
+/// 「进度 32 步」和「实际字数」对不上，轻则节奏漂移，重则永远打不完。
+/// 一次 wrap 同时喂给绘制与计数，是最省心的保证方式。
+///
+/// # 为什么不重写 wrap
+///
+/// 换行是 `fmt-font::layout::wrap` 的职责（46 字节 + SJIS 禁则表，有 IDA 证据）。
+/// 这里只是**多喂几行直到凑满 3 行** —— 因为 `state.lines` 里的每一项本身
+/// 就可能再被 wrap 成多行。
+pub fn body_lines(state: &AdvState) -> Vec<layout::Line> {
+    let mut lines = Vec::new();
+    for text in state.lines.iter().take(layout::BODY_LINE_COUNT) {
+        let mut wrapped = layout::wrap(text, layout::LINE_BYTES);
+        lines.append(&mut wrapped);
+        if lines.len() >= layout::BODY_LINE_COUNT {
+            break;
+        }
+    }
+    lines.truncate(layout::BODY_LINE_COUNT);
+    lines
+}
+
+/// 当前对白**每行的可见字数**（转义已剔除），交给 [`Typewriter`] 用。
+///
+/// 与 [`body_lines`] 走同一个 wrap，所以两边的行划分一定一致。
+#[allow(
+    dead_code,
+    reason = "打字机逻辑已完成，接线点在 modes/adv.rs（不在本任务写权限内），见 typewriter 模块文档的接线清单"
+)]
+pub fn page_line_counts(state: &AdvState) -> Vec<usize> {
+    body_lines(state)
+        .iter()
+        .map(|l| l.text().chars().count())
+        .collect()
+}
+
+/// 带打字机的文字层：只画已经「打出来」的字，且逐字按淡入 alpha 混合。
+///
+/// # 与 [`render_adv_layer_with`] 的关系
+///
+/// 说话人名字**不参与打字**（原版名字在人名框里，不是逐字对象），
+/// 所以那张 `name` 照旧走 `render::draw_lines`。
+/// 正文则逐字算 alpha，见 [`draw_body_lines_typed`]。
+#[allow(
+    dead_code,
+    reason = "打字机逻辑已完成，接线点在 modes/adv.rs（不在本任务写权限内），见 typewriter 模块文档的接线清单"
+)]
+pub fn render_adv_layer_typed(
+    font: &SystemFont,
+    state: &AdvState,
+    typing: &Typewriter,
+    speakers: Option<&crate::speakers::SpeakerNames>,
+) -> Canvas {
+    let mut canvas = Canvas::new(SCREEN_WIDTH, SCREEN_HEIGHT);
+
+    if state.finished {
+        return canvas;
+    }
+
+    let lines = body_lines(state);
+    draw_body_lines_typed(&mut canvas, font, &lines, typing);
+
+    // 说话人名字：原版在 (172, 349)，不参与逐字
+    if let Some(n) = state.speaker {
+        let name = speaker_name(n, speakers);
+        let name_lines = layout::wrap(&name, layout::LINE_BYTES);
+        render::draw_lines(
+            &mut canvas,
+            font,
+            &name_lines,
+            (layout::NAME_X as i32, layout::NAME_Y as i32),
+            layout::BODY_LINE_HEIGHT as i32,
+            SUPERSAMPLE,
+            DRAW_SCALE,
+        );
+    }
+
+    canvas
+}
+
+/// 按打字机进度画正文。
+///
+/// # 为什么不用 [`render::draw_lines`]
+///
+/// 那个函数要么画整个字（覆盖率不缩放），要么全不画 —— 没有「半透明的字」。
+/// 而原版每个字都带独立淡入（`vtbl_glyph+20` 传 `0x1000000` 与
+/// `HIBYTE(glyph+120)`，即 alpha）。这里把覆盖率和 alpha 相乘后直接调
+/// [`Canvas::blend`]，是唯一能表达逐字 alpha 的路径。
+///
+/// # 字序
+///
+/// 打字机的下标是**行内可见字数**（转义已剔除）。这里按
+/// `line.runs` 顺序展开字符、跨 run 递增同一个下标 —— 与
+/// [`layout::Line::text`] 的字符序完全一致，所以
+/// [`page_line_counts`] 给出的字数在这里数得回来。
+fn draw_body_lines_typed(
+    canvas: &mut Canvas,
+    font: &SystemFont,
+    lines: &[layout::Line],
+    typing: &Typewriter,
+) -> usize {
+    let mut drawn = 0usize;
+
+    for (row, line) in lines.iter().enumerate() {
+        let y = layout::BODY_Y as i32 + row as i32 * layout::BODY_LINE_HEIGHT as i32;
+        let mut x = layout::BODY_X as i32;
+        let mut index = 0usize;
+        for run in &line.runs {
+            let color = render::color_for_index(run.color);
+            for ch in run.text.chars() {
+                let alpha = typing.alpha(row, index);
+                if alpha > 0 {
+                    if let Some(bmp) = font.rasterize_supersampled(ch, SUPERSAMPLE) {
+                        draw_glyph_alpha(canvas, &bmp, x, y, color, alpha, DRAW_SCALE);
+                        drawn += 1;
+                    }
+                }
+                x += (font.advance(ch) * DRAW_SCALE).round() as i32;
+                index += 1;
+            }
+        }
+    }
+
+    drawn
+}
+
+/// 画一个字形，并把覆盖率乘上 `alpha`（`0..=255`）。
+///
+/// 搬的是 [`Canvas::draw_glyph`] 的 1 倍分支（`scale == 1.0`），
+/// 只多了一步 `coverage * alpha / 255`。不复用是因为那个函数不接受 alpha，
+/// 而给 `fmt-font` 加参数属于改 `crates/`，不在本任务范围内
+/// （如果将来要加，符合同一个理由：这个需求会反复出现）。
+fn draw_glyph_alpha(
+    canvas: &mut Canvas,
+    bmp: &GlyphBitmap,
+    x: i32,
+    y: i32,
+    color: [u8; 3],
+    alpha: u8,
+    scale: f32,
+) {
+    // 这里只支持 1 倍绘制（DRAW_SCALE = 1.0）。放大路径是调试用的，
+    // 打字机不需要；真要用时按 `Canvas::draw_glyph` 的最近邻分支照抄一份。
+    debug_assert!((scale - 1.0).abs() < f32::EPSILON, "打字机只按 1 倍绘制");
+    for row in 0..bmp.height {
+        for col in 0..bmp.width {
+            let cov = bmp.coverage(col, row);
+            if cov == 0 {
+                continue;
+            }
+            let scaled = (u32::from(cov) * u32::from(alpha) / 255) as u8;
+            canvas.blend(
+                x + bmp.left + col as i32,
+                y + bmp.top + row as i32,
+                color,
+                scaled,
+            );
+        }
+    }
 }
 
 /// 说话人编号 → 显示名。
@@ -301,6 +478,7 @@ pub const BS_WIN_TITLE_RECT: (u32, u32, u32, u32) = (390, 0, 133, 15);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::adv_text::typewriter::TypeSpeed;
 
     /// 字体加载失败时跳过（不制造假失败）。
     fn font() -> Option<SystemFont> {
@@ -346,5 +524,168 @@ mod tests {
             canvas.pixels.chunks_exact(4).all(|p| p[3] == 0),
             "结束后不应再画字"
         );
+    }
+
+    // ------------------------------------------------------ 打字机接线（逻辑侧）
+
+    #[test]
+    fn body_lines_wraps_like_the_renderer() {
+        // 双重职责的护栏：`body_lines` 既喂绘制也喂打字机计数，
+        // 它必须是真正按 46 字节换行的结果（不是原样返回）。
+        let state = AdvState {
+            lines: vec!["一".repeat(40)], // 40 个汉字 = 80 字节 → 必须换行
+            ..Default::default()
+        };
+        let lines = body_lines(&state);
+        assert!(!lines.is_empty(), "应当至少产出一行");
+        assert!(lines.len() >= 2, "40 个汉字（80 字节）应当换行");
+        assert!(
+            lines.len() <= layout::BODY_LINE_COUNT,
+            "最多只保留 {} 行",
+            layout::BODY_LINE_COUNT
+        );
+    }
+
+    #[test]
+    fn page_line_counts_matches_body_lines() {
+        let state = AdvState {
+            lines: vec!["测试文字".into(), "\\c(1)红色".into()],
+            ..Default::default()
+        };
+        let counts = page_line_counts(&state);
+        let lines = body_lines(&state);
+        assert_eq!(counts.len(), lines.len(), "两边行数必须一致");
+        for (c, l) in counts.iter().zip(&lines) {
+            // 关键：转义序列**不计入**字数（`\c(1)` 不占格）
+            assert_eq!(*c, l.text().chars().count(), "字数必须与真实绘制一致");
+        }
+        assert_eq!(counts[0], 4, "「测试文字」4 个字");
+        assert_eq!(counts[1], 2, "「\\c(1)红色」去掉转义只剩 2 个字");
+    }
+
+    #[test]
+    fn page_line_counts_respects_three_line_cap() {
+        let state = AdvState {
+            lines: vec!["一".into(), "二".into(), "三".into(), "四".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            page_line_counts(&state).len(),
+            layout::BODY_LINE_COUNT,
+            "原版正文只有 3 行，第 4 行不该出现在计数里"
+        );
+    }
+
+    #[test]
+    fn typed_render_starts_blank_and_fills_in() {
+        let Some(font) = font() else { return };
+        let state = AdvState {
+            lines: vec!["测试文字".into()],
+            ..Default::default()
+        };
+        let counts = page_line_counts(&state);
+        let mut tw = Typewriter::new(TypeSpeed::Normal);
+        tw.start_page(&counts);
+
+        // 0 ms：一个字都没打出来 → 正文区不该有像素
+        let blank = render_adv_layer_typed(&font, &state, &tw, None);
+        let painted_blank = blank.pixels.chunks_exact(4).filter(|p| p[3] > 0).count();
+        assert_eq!(painted_blank, 0, "0ms 时正文应当是空的");
+
+        // 跳过整页 → 必须画出与一次性渲染等量的墨迹
+        tw.skip_page();
+        let full = render_adv_layer_typed(&font, &state, &tw, None);
+        let painted_full = full.pixels.chunks_exact(4).filter(|p| p[3] > 0).count();
+        assert!(painted_full > 50, "全显后应当画出文字，实际 {painted_full}");
+    }
+
+    #[test]
+    fn typed_render_is_partial_at_half_time() {
+        let Some(font) = font() else { return };
+        // 20 字：1500 ms 档在 736 ms 时只走到第 16 字（进度 32×736/1500 = 15），
+        // 所以确实还有字没画出来。行短到 10 字时半程就全显了，测不到「部分」。
+        let state = AdvState {
+            lines: vec!["一二三四五六七八九十一二三四五六七八九十".into()],
+            ..Default::default()
+        };
+        let mut tw = Typewriter::new(TypeSpeed::Normal);
+        tw.start_page(&page_line_counts(&state));
+        assert_eq!(page_line_counts(&state), vec![20], "这一行应当是 20 个字");
+
+        let blank = render_adv_layer_typed(&font, &state, &tw, None);
+        let none = blank.pixels.chunks_exact(4).filter(|p| p[3] > 0).count();
+
+        // 推到大约一半
+        for _ in 0..46 {
+            tw.update(1.0 / 60.0);
+        }
+        assert_eq!(tw.visible(0), 16, "736ms 应当显示 16 个字");
+        let half = render_adv_layer_typed(&font, &state, &tw, None);
+        let some = half.pixels.chunks_exact(4).filter(|p| p[3] > 0).count();
+        assert_eq!(none, 0);
+        assert!(some > 0, "半程应当已经画出一部分字");
+
+        tw.skip_page();
+        let full = render_adv_layer_typed(&font, &state, &tw, None);
+        let all = full.pixels.chunks_exact(4).filter(|p| p[3] > 0).count();
+        assert!(
+            some < all,
+            "半程的墨迹应当少于全显：{some} 不应 >= {all}"
+        );
+    }
+
+    /// 打字机全部显示完之后，输出必须与**现有**渲染路径**逐像素相同**。
+    ///
+    /// 这是「只加了逐字显隐、没有偷偷改几何/字色/字序」的最强保证：
+    /// 两个函数各自算坐标、各自取字形，只要有一处漂移（行距、advance、
+    /// `\c(n)` 色分组、转义跳过），像素就对不上。
+    #[test]
+    fn typed_render_matches_plain_render_when_complete() {
+        let Some(font) = font() else { return };
+        let state = AdvState {
+            lines: vec![
+                "普通一行台词".into(),
+                "\\c(1)红字\\c(0)与白字".into(),
+                "第三行".into(),
+            ],
+            speaker: Some(2),
+            ..Default::default()
+        };
+
+        let plain = render_adv_layer_with(&font, &state, None);
+
+        let mut tw = Typewriter::new(TypeSpeed::Normal);
+        tw.start_page(&page_line_counts(&state));
+        tw.skip_page(); // 立刻全显
+        let typed = render_adv_layer_typed(&font, &state, &tw, None);
+
+        assert_eq!(plain.width, typed.width);
+        assert_eq!(plain.height, typed.height);
+        assert_eq!(
+            plain.pixels, typed.pixels,
+            "全显后的打字机输出必须与普通渲染逐像素相同"
+        );
+    }
+
+    #[test]
+    fn typed_render_keeps_speaker_name_fully_drawn() {        let Some(font) = font() else { return };
+        let state = AdvState {
+            lines: vec!["台词".into()],
+            speaker: Some(1),
+            ..Default::default()
+        };
+        let mut tw = Typewriter::new(TypeSpeed::Normal);
+        tw.start_page(&page_line_counts(&state));
+        // 正文一个字都还没打，但名字不参与逐字，应当已经画出来
+        let canvas = render_adv_layer_typed(&font, &state, &tw, None);
+        let mut name_band = 0usize;
+        for y in layout::NAME_Y..layout::NAME_Y + 24 {
+            for x in 0..SCREEN_WIDTH {
+                if canvas.get(x, y).unwrap_or([0; 4])[3] > 0 {
+                    name_band += 1;
+                }
+            }
+        }
+        assert!(name_band > 0, "说话人名字不参与打字，应当立刻可见");
     }
 }
