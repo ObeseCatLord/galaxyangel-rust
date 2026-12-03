@@ -415,6 +415,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "fmt-rat"
+version = "0.1.0"
+dependencies = [
+ "fmt-hub",
+ "fmt-image",
+ "nametable",
+]
+
+[[package]]
 name = "fmt-tbl"
 version = "0.1.0"
 dependencies = [
