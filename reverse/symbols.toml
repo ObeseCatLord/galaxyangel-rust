@@ -4,7 +4,7 @@
 # 不要手改；改用工具写入：
 #   python tools/rev_add.py    --va 0x... --name ... --summary ...
 #   python tools/rev_update.py --va 0x... --field ... --value ...
-# 共 14 个 symbol + 5 个 data
+# 共 15 个 symbol + 5 个 data
 #   python tools/rev_retire.py --va 0x... --reason ...
 # 查询：python tools/rev_query.py 0x... | --grep 关键词 | --list
 
@@ -110,6 +110,75 @@ notes = '''
 \Face(a,b,c,d) 的**第 1 个参数**是 MINIFACE 编号，按 %03d 格式构键。
 b/c/d 语义未知（被 \Bgm/\Se 复用，不应视作坐标）。
 立绘对象存于 this+11836/40/44/48。
+'''
+
+[[symbol]]
+va = 0x41A470
+module = 'GA_chs_window.exe'
+name = 'TitleScene_Init'
+kind = 'function'
+summary = '标题画面初始化：按位深选段、读 title.tbl、取 TITLE/TINY 图名与 LOGO_MOVIE/OP_MOVIE/ BGM'
+confidence = 'confirmed'
+verified_by = 'lead'
+verified_at = '2026-12-03T11:51:28+0900'
+evidence = ['docs/26-标题菜单.md']
+notes = '''
+标题画面的完整初始化流程（IDA 反编译确认）。
+
+【调用链】
+  0x41A470 = TitleScene_Init，1224 字节。
+  被 0x4D4320 的跳转表引用（同表里还有 sub_41A940 / sub_41A970 /
+  sub_41AB60 等，说明是一组画面/模式的初始化函数）。
+  参数 a2 是场景对象，this+8 存它。
+
+【代码逐段】
+  1) v16 = this->game->[776]->[12]  ← 位深
+     v17 = (v16 == 32) ? "TEX32" : "TEX16"
+     CIdxRead::OpenSection(idx, v17)
+     → 位深决定用哪一套资源。32 位是主力。
+
+  2) StrFromKey = GetStrFromKey(idx, "TITLE")
+     → 'dat\gadat000.pak+title.tbl'
+     CIdxRead::Open(StrFromKey) 打开这张表
+
+  3) CIdxRead::OpenSection(&titleTbl, "TITLE")
+     this->[40] = GetIntFromKey(titleTbl, "LOGO_MOVIE")
+     this->[42] = GetIntFromKey(titleTbl, "OP_MOVIE")
+
+  4) v21 = (some_flag) ? "TITLE" : "TINY"
+     name = GetStrFromKey(titleTbl, v21)
+     条件：*(game->[776]->[60]) == 0 时用 TINY
+     → 大概是「是否完整版/是否小窗口」的分支
+
+  5) 拼上目录前缀（this->game+12），CGMan::OpenGObj(cgman, prefix+name, 0)
+     结果存 this+44 = 标题图对象
+
+  6) 再用 off_4E2234 作键取一次（该键名未识别，值里的图名同样拼前缀）
+     结果存 this+64/+68（另一个图对象）
+
+  7) 成功后 a2->[8] = 3 （场景状态 = 3），
+     若有子场景则调 sub_41ACA0(this)，否则 this->[28] |= 1
+
+【关键：段名表位置】
+  0x4D42D8 起是一张字符串指针表：
+    DirectX / GDI / TEX32 / TEX16 / TITLE / TINY / LOGO_MOVIE / OP_MOVIE / BGM
+  这些就是 ga_base.tbl 与 title.tbl 里用到的段名/键名。
+  0x4D4308 = "TITLE"，xrefs: 0x41A59E / 0x41A63B / 0x41A681
+
+【title.tbl 实际内容】（gadat000.pak #20，112 字节解压后）
+  [TITLE]
+    TITLE       = 'dat\gadat032.pak+ptscr00.rat'   标题背景图
+    TINY        = 'dat\gadat032.pak+ptscr01.rat'   小标题图
+    LOGO_MOVIE  = '0'
+    OP_MOVIE    = '2'
+    BGM         = 'dat\gadat010.pak+title.wav'     标题音乐
+
+【已实现】
+  apps/desktop/src/resource_index.rs 的 ResourceIndex::title_table()
+  能查出完全相同的路径（有测试钉住）。
+
+【待办】
+  .rat 格式（魔法值 "RAT "，内部引用 .tbm）。见 docs/26。
 '''
 
 [[symbol]]

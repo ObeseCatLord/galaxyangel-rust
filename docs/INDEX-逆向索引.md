@@ -3,7 +3,7 @@
 > 由 `tools/rev_gen.py` 从 `reverse/symbols.toml` 生成。
 > 查询用 `python tools/rev_query.py <地址|--grep 关键词>`。
 
-共 **19** 条记录。
+共 **20** 条记录。
 
 | 地址 | 名称 | 类型 | 摘要 | 状态 | 验证者 | 详见 |
 |---|---|---|---|---|---|---|
@@ -11,6 +11,7 @@
 | `0x0040F0C0` | `AdvUi_LoadWindows` | function | 按 ga_base.tbl 三层链路加载 UI 窗口资源 | 🔶 | m3-ui | docs/11 §6; apps/desktop/src/ui_layout.rs |
 | `0x00411060` | `Adv_OnClick` | function | 点击推进对话 | ✅ | rev-ui | docs/10-UI交互逻辑.md §3 |
 | `0x00411480` | `Adv_ShowMiniFace` | function | 显示 MINIFACE（小立绘） | ✅ | rev-ui | docs/10-UI交互逻辑.md |
+| `0x0041A470` | `TitleScene_Init` | function | 标题画面初始化：按位深选段、读 title.tbl、取 TITLE/TINY 图名与 LOGO_MOVIE/OP_MOVIE/ BGM | ✅ | lead | docs/26-标题菜单.md |
 | `0x0041EB20` | `Scenario_Compare` | function | 比较运算，实现 == != <= >= < > | ✅ | rev-flow | docs/08-脚本控制流.md |
 | `0x0041EC60` | `Scenario_Return` | function | 执行单独一行的 / （return），弹出调用帧 | ✅ | rev-flow | docs/08-脚本控制流.md |
 | `0x0041ED80` | `Scenario_EvalCondition` | function | 求值条件块 [ var op 值 ]{ } | ✅ | rev-flow | docs/08-脚本控制流.md |
