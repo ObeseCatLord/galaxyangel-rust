@@ -1,0 +1,116 @@
+//! 场景请求：目标类型 + dialog 变体，以及「标题按钮 → 请求」的换算表。
+//!
+//! `TITLE_BUTTON_FORWARD` 存的是引擎里的**裸编号**（`sub_41AD20` 写的那两个整数），
+//! 这样这张表能和反编译逐字对照。
+
+use super::dialog::DialogVariant;
+use super::error::RouteError;
+use super::kind::SceneKind;
+
+/// 一次场景切换请求 —— 与引擎里那个「请求结构」同形。
+///
+/// 原版把它写在 `app+796` 起：`[0]` 类型号、`[1]` 变体/模式、
+/// `[2]` 标志、`[3]` 交给 dialog 的那个数（见 `sub_41AD20` 与 `sub_40DA30`）。
+///
+/// 这里只保留**目前已查清的两个字段**：类型与 dialog 变体。
+/// `[1]` 那个「模式」值（按钮 1/4 写 1、按钮 3 写 2、按钮 2/5 写 3）
+/// **用途未确定**，所以不建模 —— 编一个名字上去只会误导后来人。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SceneRequest {
+    /// 目标场景类型
+    pub kind: SceneKind,
+    /// 若目标是 `dialog`，显示哪个变体；其它类型恒为 `None`
+    pub dialog: Option<DialogVariant>,
+}
+
+impl SceneRequest {
+    /// 造一个不带 dialog 变体的请求。
+    pub(crate) const fn plain(kind: SceneKind) -> Self {
+        Self { kind, dialog: None }
+    }
+
+    /// 造一个 dialog 请求。
+    pub(crate) const fn dialog(variant: DialogVariant) -> Self {
+        Self {
+            kind: SceneKind::Dialog,
+            dialog: Some(variant),
+        }
+    }
+
+    /// 从引擎里的**两个整数**还原一个请求。
+    ///
+    /// 原版把请求写在 `app+796` 起：`[0]` 类型号、`[3]` 交给 dialog 的那个数
+    /// （`sub_41AD20` 写、`sub_40DA30` 读）。这两个都是裸 `u32`，
+    /// 本函数是「从裸整数回到类型」的唯一入口 —— 两侧都走
+    /// [`SceneKind::from_id`] / [`DialogVariant::from_id`]，
+    /// 所以「编号↔枚举」的对应只在一个地方定义。
+    ///
+    /// `variant_id` 只在类型是 `dialog` 时有意义；其余类型传 `None`。
+    pub(crate) fn from_engine_fields(
+        kind_id: u32,
+        variant_id: Option<u32>,
+    ) -> Result<Self, RouteError> {
+        let kind = SceneKind::from_id(kind_id).ok_or(RouteError::UnknownSceneId(kind_id))?;
+        if kind != SceneKind::Dialog {
+            return Ok(Self::plain(kind));
+        }
+        // dialog 必须带一个能认出来的变体：编号认不出时**不能**当成 exit
+        // （那会让「表读错了」表现成「弹了退出确认框」）。
+        let raw = variant_id.ok_or(RouteError::MissingDialogVariant)?;
+        let variant = DialogVariant::from_id(raw).ok_or(RouteError::UnknownDialogVariant(raw))?;
+        Ok(Self::dialog(variant))
+    }
+}
+
+/// 标题菜单 5 个按钮 → 引擎里那**两个裸整数**。**证据：`sub_41AD20` 的 `switch (a2)`。**
+///
+/// | 按钮 | `case` | 写入 `请求[0]`（类型号） | 写入 `请求[+12]` | 场景 |
+/// |---:|---:|---:|---:|---|
+/// | 1 新游戏 | 1 | 11 | — | `new` |
+/// | 2 从存档载入 | 2 | 12 | — | `load` |
+/// | 3 设置 | 3 | 14 | — | `config` |
+/// | 4 鉴赏 | 4 | 15 | — | `appendix` |
+/// | 5 退出 | 5 | 4 | **1** | `dialog`（变体 `exit`） |
+///
+/// # 为什么这里存的是**编号**而不是枚举
+///
+/// 因为原版存的就是编号 —— `sub_41AD20` 里五个 `case` 各自 `mov [app+796], 11/12/14/15/4`。
+/// 把编号照抄下来，这张常量表就能和 IDB 逐字 diff；枚举由
+/// [`SceneRequest::from_engine_fields`] 在运行时转换。
+/// 若这里直接写枚举，编号↔枚举的对应关系就只剩代码里一处，一旦抄错两边一起错。
+///
+/// 元组第 3 项是 [`DialogVariant`] 的编号（`0x4D4478` 表），非 dialog 按钮为 `None`。
+///
+/// # 按钮 5 不是「退出程序」
+///
+/// 反编译里 `case 5` 写的是 `类型 = 4`（dialog）、`请求[+12] = 1`，
+/// 而不会直接退出。`请求[+12]` 正是 dialog 构造 `sub_40DA30` 里
+/// `sub_41B290(*(请求+12))` 的输入，`1` → `"exit"` → `dialog.tbl:exit`
+/// → `pdscr00.rat`。
+///
+/// 所以**点「退出」先是弹一张确认图**，真退出发生在那张图上按「确定」之后。
+/// 这条推翻了「按钮 5 = 退出程序」的直觉写法。
+pub(crate) const TITLE_BUTTON_FORWARD: [(i32, u32, Option<u32>); 5] = [
+    (1, 11, None),   // → new
+    (2, 12, None),   // → load
+    (3, 14, None),   // → config
+    (4, 15, None),   // → appendix
+    (5, 4, Some(1)), // → dialog，变体 exit
+];
+
+/// 标题菜单的按钮 → 场景请求。
+///
+/// `button_id` 是 `.rat` 里那个 `buttonID` 字段（`ptscr00.rat` 实测
+/// `ptbtn00..04` 依次是 1..5），不是「第几个按钮」的数组下标。
+/// 两者在这张场景里恰好相同，但概念不同 —— 用 `buttonID` 才能对上原版。
+///
+/// 转换走 [`SceneRequest::from_engine_fields`]：与本 crate 里任何
+/// 「从引擎裸整数还原请求」的路径共用同一份编号表。
+pub(crate) fn title_button_target(button_id: i32) -> Option<SceneRequest> {
+    let (_, kind_id, variant_id) = TITLE_BUTTON_FORWARD
+        .iter()
+        .find(|(id, _, _)| *id == button_id)?;
+    // 表里写的是合法编号（有单元测试钉住），所以这里是「不可能失败」的转换。
+    // 但仍走 Result 路径：万一张被改错，宁可 `None` 也不要兜底成某个场景。
+    SceneRequest::from_engine_fields(*kind_id, *variant_id).ok()
+}

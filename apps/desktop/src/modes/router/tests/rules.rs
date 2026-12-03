@@ -1,0 +1,165 @@
+//! 路由规则：哪些类型有规则、规则的段/键对不对、模板参数怎么处理。
+
+use super::*;
+
+// ---- 路由规则 ----
+
+/// 7 条已确定的路由，段/键必须与反编译里读的一致。
+#[test]
+fn rule_for_the_seven_confirmed_scenes() {
+    let title = rule_for(SceneRequest::plain(SceneKind::Title)).unwrap();
+    assert_eq!((title.section, title.key), ("TITLE", "TITLE"));
+    assert_eq!(title.template, TemplateArg::None);
+
+    let menu = rule_for(SceneRequest::plain(SceneKind::Menu)).unwrap();
+    assert_eq!((menu.section, menu.key), ("MENU", "MENU"));
+
+    let config = rule_for(SceneRequest::plain(SceneKind::Config)).unwrap();
+    assert_eq!((config.section, config.key), ("TEX32", "CONFIG"));
+
+    let go = rule_for(SceneRequest::plain(SceneKind::GameOver)).unwrap();
+    // GAMEOVER 直接写在 ga_base 的 TEX32 段里，不套子表
+    assert_eq!(go.table, None);
+    assert_eq!((go.section, go.key), ("TEX32", "GAMEOVER"));
+
+    let chapter = rule_for(SceneRequest::plain(SceneKind::ChapterTitle)).unwrap();
+    assert_eq!(chapter.table, None);
+    assert_eq!(chapter.template, TemplateArg::Chapter);
+
+    let eye = rule_for(SceneRequest::plain(SceneKind::Eyecatch)).unwrap();
+    assert_eq!(eye.template, TemplateArg::Chapter);
+    assert_eq!(eye.key, "EYECATCH");
+}
+
+/// dialog 的 6 个变体各自指向 `dialog.tbl` 里自己的键，互不串台。
+#[test]
+fn each_dialog_variant_uses_its_own_table_key() {
+    let mut seen = Vec::new();
+    for (key, variant, _) in DialogVariant::ALL {
+        let rule = rule_for(SceneRequest::dialog(variant)).expect("每个变体都要有规则");
+        assert_eq!(rule.key, key, "{variant:?} 应读 {key}");
+        assert_eq!(rule.section, "DIALOG");
+        // 一定要走 dialog.tbl，不能落到 ga_base 自己
+        let table = rule.table.expect("dialog 必须套 dialog.tbl");
+        assert_eq!(table.base_key, "DIALOG");
+        assert_eq!(table.base_section, "TEX32");
+        seen.push(rule.key);
+    }
+    seen.sort_unstable();
+    let n = seen.len();
+    seen.dedup();
+    assert_eq!(seen.len(), n, "6 条规则不能有两条指向同一个键");
+}
+
+/// 每条已确定的路由，它在 `ga_base.tbl` 里引用的那个 `(段, 键)`
+/// **必须真的存在**，否则运行期会报 `MissingTable`。
+///
+/// 这条抓的是「段名凭印象填」这一类错误 —— 实际上 `CONFIG` 在
+/// `[BASE]` 段而不是 `[TEX32]`，`TITLE`/`MENU`/`DIALOG`/`EYECATCH`/
+/// `GAMEOVER`/`CHAPTER` 才在 `[TEX32]`。写错段名时这条会立刻红。
+#[test]
+fn every_rule_quotes_a_real_base_table_entry() {
+    let Some(assets) = assets_or_skip() else {
+        return;
+    };
+    let Ok(base) = open_base(&assets) else {
+        return;
+    };
+    let cases: Vec<(&str, SceneRequest)> = vec![
+        ("Title", SceneRequest::plain(SceneKind::Title)),
+        ("Menu", SceneRequest::plain(SceneKind::Menu)),
+        ("Config", SceneRequest::plain(SceneKind::Config)),
+        ("Eyecatch", SceneRequest::plain(SceneKind::Eyecatch)),
+        ("GameOver", SceneRequest::plain(SceneKind::GameOver)),
+        ("Dialog", SceneRequest::dialog(DialogVariant::Exit)),
+    ];
+    for (label, req) in cases {
+        let rule = rule_for(req).unwrap();
+        let Some(table) = rule.table else {
+            // 不套子表的规则直接查 ga_base 自己
+            assert!(
+                base.get(rule.section, rule.key).is_some(),
+                "{label}: ga_base.tbl 的 [{}] 段没有 {}",
+                rule.section,
+                rule.key
+            );
+            continue;
+        };
+        let got = base.get(table.base_section, table.base_key);
+        assert!(
+            got.is_some(),
+            "{label}: ga_base.tbl 的 [{}] 段没有 {} —— 段名写错了？",
+            table.base_section,
+            table.base_key
+        );
+        // 拿到的必须是 .tbl 条目，不是 .rat（.rat 不需要再套一层子表）
+        let v = got.unwrap();
+        assert!(
+            v.to_ascii_lowercase().contains(".tbl"),
+            "{label}: [{}]:{} 指向 {v}，不是一张表",
+            table.base_section,
+            table.base_key
+        );
+    }
+}
+
+/// 没有变体的 dialog 请求**没有规则** —— 而不是随便挑一个变体。
+#[test]
+fn dialog_without_variant_has_no_rule() {
+    assert!(rule_for(SceneRequest::plain(SceneKind::Dialog)).is_none());
+}
+
+/// 12 条未确定的路由必须返回 `None`，将来查清了再逐条放开。
+#[test]
+fn the_twelve_unresolved_scenes_have_no_rule_yet() {
+    for kind in [
+        SceneKind::Adv,
+        SceneKind::Slg,
+        SceneKind::SlgResult,
+        SceneKind::Map,
+        SceneKind::Movie,
+        SceneKind::Param,
+        SceneKind::New,
+        SceneKind::Load,
+        SceneKind::Save,
+        SceneKind::Appendix,
+        SceneKind::Ending,
+        SceneKind::Test,
+    ] {
+        assert!(
+            rule_for(SceneRequest::plain(kind)).is_none(),
+            "{} 的路由尚未确定，不应有规则",
+            kind.entry_name()
+        );
+    }
+}
+
+/// 「有规则」的集合必须正好是那 7 个，不多不少。
+#[test]
+fn rule_coverage_is_exactly_seven_scene_kinds() {
+    let with_rules: Vec<SceneKind> = SCENE_KIND_TABLE
+        .iter()
+        .map(|(_, _, k)| *k)
+        .filter(|k| {
+            let req = if *k == SceneKind::Dialog {
+                SceneRequest::dialog(DialogVariant::Exit)
+            } else {
+                SceneRequest::plain(*k)
+            };
+            rule_for(req).is_some()
+        })
+        .collect();
+    assert_eq!(
+        with_rules,
+        vec![
+            SceneKind::Dialog,
+            SceneKind::Eyecatch,
+            SceneKind::ChapterTitle,
+            SceneKind::Title,
+            SceneKind::Config,
+            SceneKind::Menu,
+            SceneKind::GameOver,
+        ],
+        "已确定的 7 条路由（按表顺序）"
+    );
+}

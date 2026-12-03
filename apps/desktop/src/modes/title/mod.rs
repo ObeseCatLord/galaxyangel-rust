@@ -1,0 +1,285 @@
+//! `--title` / `--scene NAME`：开窗，把一张 `.rat` 场景**真正画出来**。
+//!
+//! ```text
+//! cargo run --offline -p desktop -- --title
+//! cargo run --offline -p desktop -- --scene pqscr00.rat          # 暂停菜单
+//! cargo run --offline -p desktop -- --title --tick 25            # 看淡入中途
+//! ```
+//!
+//! 这是三块能力**第一次被串起来**：
+//!
+//! ```text
+//! fmt-rat       解析 .rat          → 「9 个对象 + 各自的关键帧轨道」
+//! rt-rat-scene  + 贴图尺寸 + tick  → 「这一帧按什么顺序画哪几个四边形」
+//! rt-gfx        上传 + 绘制        → 屏幕上的像素
+//! ```
+//!
+//! 在此之前它们各自有测试（47 + 54 + 40 个），但没有任何一条路径真的把三者接上。
+//!
+//! # 为什么默认停在 t = 59
+//!
+//! `.rat` 的「动画」几乎全是 alpha 在跑（`diffuse` 的高字节），标题菜单是**错峰淡入**：
+//!
+//! ```text
+//! ptbtn00 → 51 全不透明   ptbtn01 → 53   ptbtn02 → 55   ptbtn03 → 57   ptbtn04 → 59
+//! ```
+//!
+//! 所以 `t = 0` 只有底图（五个按钮 alpha 全是 0），**`t = 59` 才是五按钮全不透明的时刻**，
+//! 而 `t = 65` 时 btn1 已经开始淡出（alpha = 162）、到 88 又归零。
+//! 直接画 `end_tick()`（= `fade_out` = 120）会得到一张**全黑**的图。
+//!
+//! 这些数字来自 `tools/probe_rat.py` 的实测输出，不是猜的。
+//!
+//! # 逐帧动画（已支持）
+//!
+//! 早先 `rt-gfx` 没有逐帧回调，只能靠输入事件驱动重采样，
+//! 于是「没人操作就停住」。现在 `rt-gfx` 有了
+//! [`App::on_frame`](rt_gfx::App::on_frame)，动画由它每帧驱动
+//! （[`SceneState::advance_by`]），与输入事件解耦。
+//!
+//! 三种模式（优先级从高到低）：
+//!
+//! 1. `--tick N`：**钉死**在第 N tick，永不推进，用于逐帧核对；
+//! 2. `--play`：从 0 开始逐帧推进到 `rest_tick`，能看到五个按钮**错峰淡入**；
+//! 3. 默认：**定格在 `rest_tick`**，开窗即完整菜单（不需要等，也不会少按钮）。
+//!
+//! `on_frame` 返回的列表整体接管这一帧的绘制（见 `rt_gfx::App::on_frame` 文档），
+//! `on_input` 仍被调用、`selected` 变更照常生效，且因共享同一份
+//! `Rc<RefCell<_>>`，选中变化在**同一帧**就画出去，没有延迟。
+//!
+//! 时间轴用 `dt` **累加**而非「已过墙钟 / 每帧毫秒」：`dt` 来自墙钟差值会有抖动，
+//! 直接整除会在帧边界偶尔多算/少算一 tick，淡入看起来会「顿」一下。
+//! `rt-gfx` 已处理首帧初值（`FIRST_FRAME_DT`）与 stall 截断（`MAX_FRAME_DT`），
+//! 本模块直接用。单调不减同样保留（[`SceneState::resample_tick`] 有实测教训）。
+//!
+//! # 选中态
+//!
+//! `.rat` 里**没有**高亮层：标题菜单的五个按钮就是五张静态贴图，
+//! 原版靠什么表现「当前选中哪一项」（换图 / 变色 / 额外光标 sprite）尚未逆向出来。
+//! 所以本模块**只打印**选中项、**不改画面** —— 编一个高亮效果会让画面「看起来对」
+//! 但与原版不符，那比不做更糟。见 [`SceneState::select`] 上的标注。
+//!
+//! # 本模块负责
+//!
+//! * `--title` / `--scene` 的资源加载、贴图尺寸填充、逐帧绘制计划转 `SpriteDraw`
+//! * 上下键在 `button_id` 之间移动、回车打印选中项、Esc 退出
+//!
+//! # 本模块不负责
+//!
+//! * `.rat` / 贴图的二进制解析（[`fmt_rat`] / [`fmt_image`]）
+//! * 「这一帧画哪几个四边形」的几何（[`rt_rat_scene`]）
+//! * 贴图上传与 GPU 绘制（[`rt_gfx`]）
+
+// 子模块：一个文件一个职责，见各自文件头的说明。
+mod anim;
+mod label;
+mod load;
+mod report;
+mod state;
+
+#[cfg(test)]
+mod tests;
+
+use std::cell::RefCell;
+use std::process::ExitCode;
+use std::rc::Rc;
+use std::time::Instant;
+
+use rt_gfx::{App, InputEvent, Renderer, SCREEN_HEIGHT, SCREEN_WIDTH};
+
+use crate::modes::router;
+
+use self::load::load_scene;
+use self::report::report_scene;
+use self::state::SceneState;
+
+// ---------------------------------------------------------------------------
+// 常量
+// ---------------------------------------------------------------------------
+
+/// 默认场景：标题主菜单（`ga_base.tbl` 的 `TEX32.TITLE` 指向 `title.tbl`，
+/// 后者指向 `ptscr00.rat` —— 见 `apps/desktop/src/assets_source.rs` 的测试）。
+const DEFAULT_SCENE: &str = "ptscr00.rat";
+
+// ---------------------------------------------------------------------------
+// 入口
+// ---------------------------------------------------------------------------
+
+/// `--title` / `--scene NAME`：开窗画一张 `.rat` 场景。
+///
+/// `scene` 为 `None` 时画标题菜单（[`DEFAULT_SCENE`]）；
+/// `tick` 为 `Some` 时冻结在该 tick（`--tick N`）。
+pub(crate) fn windowed_title(
+    scene: Option<&str>,
+    tick: Option<u32>,
+    play: bool,
+    route: Option<i32>,
+) -> ExitCode {
+    // `--route N`：**不开窗**，只把「按 N 会去哪」算出来打印。
+    //
+    // 为什么不走开窗那条路：验收时想快速核对 5 条映射，每次开窗关窗要几秒，
+    // 而且没有 GPU 的环境根本跑不了。查路由本身是纯查表，不需要窗口。
+    if let Some(button_id) = route {
+        return print_route(button_id);
+    }
+
+    // `SetupFn` / `InputFn` 都要求 `'static`（见 `rt_gfx::App`），所以场景名必须
+    // 拷贝一份拥有所有权的 `String` 进闭包，不能借用调用方的 `&str`。
+    let scene = scene.unwrap_or(DEFAULT_SCENE).to_owned();
+
+    println!("=== GA 桌面壳 · .rat 场景（{}）===", scene);
+    println!("资源目录: {}", fmt_hub::data_dir().display());
+
+    // 资源加载必须在开窗之前做完的策略在这里**做不到**：上传贴图要 GPU，
+    // 而 GPU 只在 `on_ready` 里才有。所以失败一律在 `on_ready` 里报出来，
+    // 只是那时窗口已经建好了 —— 会先闪一个空窗再关闭。这与 `--ui` 的取舍不同，
+    // 原因就是 `.rat` 的贴图清单要等 `.rat` 解析完才知道，而 `--ui` 的清单是静态表。
+    //
+    // `on_ready`（上传贴图 + 建状态）与 `on_input`（消费状态）是两个闭包，
+    // 需要共享同一份可变状态。事件循环是单线程的，`Rc<RefCell<_>>` 足够，
+    // 也不必给 `SceneState` 加 `Send` —— 与 `--interactive` 同一套做法。
+    let shared: Rc<RefCell<Option<SceneState>>> = Rc::new(RefCell::new(None));
+    let ready_shared = Rc::clone(&shared);
+    let input_shared = Rc::clone(&shared);
+    let frame_shared = Rc::clone(&shared);
+
+    let app = App::new(format!("GA — {scene}"), (SCREEN_WIDTH, SCREEN_HEIGHT))
+        .on_ready(Box::new(move |renderer: &mut Renderer| {
+            let loaded = match load_scene(&scene, renderer) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("加载场景 {scene} 失败：{e}");
+                    eprintln!("  可以先确认资源目录里有 gadat032.pak：");
+                    eprintln!("  cargo run --offline -p desktop -- --headless");
+                    return Vec::new();
+                }
+            };
+
+            report_scene(&loaded, tick, play);
+            let mut state = SceneState::new(loaded, tick, play);
+            state.started = Some(Instant::now());
+            let sprites = state.sprites();
+            // 状态要留给 on_input，所以先算一次绘制列表再存进去
+            *ready_shared.borrow_mut() = Some(state);
+            sprites
+        }))
+        .on_input(Box::new(
+            move |event: InputEvent, renderer: &mut Renderer| {
+                let mut slot = input_shared.borrow_mut();
+                match slot.as_mut() {
+                    Some(state) => state.handle(event, renderer),
+                    // 理论上走不到（输入只可能在窗口建好之后来）；给空列表即可
+                    None => Vec::new(),
+                }
+            },
+        ))
+        // `on_frame` 是**动画的唯一驱动**。
+        //
+        // 注册它之后，它返回的列表整体接管这一帧的绘制（见 `rt_gfx::App::on_frame`
+        // 的文档）：`on_input` 仍然照常被调用、状态变更照常生效，只是不再决定画什么。
+        // 这正是我们要的 —— `.rat` 的动画就是 alpha 随时间推进，
+        // 若让「这一帧画谁的列表」取决于「这一帧有没有输入事件」，
+        // 一动鼠标动画就停一帧，键盘连发时画面还会随按键节奏抽搐。
+        //
+        // 共享同一份 `Rc<RefCell<_>>`，所以输入造成的 `selected` 变化
+        // 在同一帧内就由这里画出去，没有延迟。
+        .on_frame(Box::new(move |dt: f32, renderer: &mut Renderer| {
+            let mut slot = frame_shared.borrow_mut();
+            match slot.as_mut() {
+                Some(state) => state.frame_sprites(dt, renderer),
+                // 场景没加载成功：空列表 = 清屏，等价于「这一帧什么都不画」
+                None => Vec::new(),
+            }
+        }));
+
+    match app.run() {
+        Ok(()) => {
+            println!("窗口已关闭。");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("窗口模式失败：{e}");
+            eprintln!("  无 GPU / 无桌面会话时用 --headless 验证资源链路：");
+            eprintln!("  cargo run --offline -p desktop -- --headless");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `--route N`：打印「标题菜单按第 N 个按钮会去哪」，**不开窗**。
+///
+/// # 为什么不复用 [`SceneState::route_for_button`]
+///
+/// 那个要一个已经加载好的场景（只为了拿 `buttonID` 与标签）。`--route`
+/// 在**没有任何场景**的情况下也要能跑（资源目录里连 `ptscr00.rat` 都没有时，
+/// 至少能看出是路由表的问题还是资源的问题），所以走独立的一条路。
+///
+/// 先报启动入口（`BASE:ENTRY`），再按「用户按了什么 → 代码查哪张表 →
+/// 资源是什么」的顺序打印，验收时一眼能对。实测输出：
+///
+/// ```text
+/// === 标题菜单按钮 3 的路由 ===
+/// （参考）启动入口 BASE:ENTRY → 场景 title（8）
+/// 按钮 3 → 场景 config（14）
+///   路由 BASE 的 [CONFIG] 段 → TEX32 的 [TEX32]:CONFIG
+///   资源 dat\gadat032.pak+poscr01.rat
+/// ```
+pub(crate) fn print_route(button_id: i32) -> ExitCode {
+    println!("=== 标题菜单按钮 {button_id} 的路由 ===");
+    // 先报启动入口：它和「按按钮」是两条互不相干的路（ENTRY 决定开局进哪，
+    // 按钮决定进了标题之后去哪），混在一起看容易误以为按钮 1..5 之一就是入口。
+    match router::resolve_startup() {
+        Ok(kind) => println!(
+            "（参考）启动入口 BASE:ENTRY → 场景 {}（{}）",
+            kind.entry_name(),
+            kind.id()
+        ),
+        Err(e) => println!("（参考）启动入口读不到：{e}"),
+    }
+
+    let Some(request) = router::title_button_target(button_id) else {
+        eprintln!(
+            "标题菜单没有 buttonID {button_id}（实测 ptbtn00..04 的 buttonID 是 1..5，见 sub_41AD20）"
+        );
+        return ExitCode::FAILURE;
+    };
+
+    let variant = match request.dialog {
+        Some(v) => format!("，dialog 变体 {}（{}）", v.key(), v.id()),
+        None => String::new(),
+    };
+    println!(
+        "按钮 {button_id} → 场景 {}（{}）{variant}",
+        request.kind.entry_name(),
+        request.kind.id()
+    );
+
+    match router::rule_for(request) {
+        Some(rule) => match rule.table {
+            Some(t) => println!(
+                "  路由 {} 的 [{}] 段 → {} 的 [{}]:{}",
+                t.base_section, t.base_key, rule.section, rule.section, rule.key
+            ),
+            None => println!("  路由 ga_base.tbl 的 [{}]:{}", rule.section, rule.key),
+        },
+        None => println!("  路由：未确定（这张表还没查清）"),
+    }
+
+    match router::resolve(request, None) {
+        Ok(path) => {
+            println!("  资源 {path}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            println!("  资源：未确定 —— {e}");
+            // 「路由未确定」不是错误：它是一条已知的、刻意的空缺。
+            // 但「表里查不到」是错误（数据/代码不一致），要用失败码区分开。
+            match e {
+                router::RouteError::NoRule(_) | router::RouteError::MissingDialogVariant => {
+                    ExitCode::SUCCESS
+                }
+                _ => ExitCode::FAILURE,
+            }
+        }
+    }
+}
