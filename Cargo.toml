@@ -1,19 +1,14 @@
 [workspace]
 resolver = "2"
-members = [
-    "crates/asset-source",
-    "crates/nametable",
-    "crates/fmt-hub",
-    "crates/fmt-tbl",
-    "crates/fmt-image",
-    "crates/fmt-rat",
-    "crates/rt-rat-scene",
-    "crates/scn-parser",
-    "crates/fmt-font",
-    "crates/rt-vm",
-    "crates/rt-gfx",
-    "apps/desktop",
-]
+# 用通配而不是逐个列举：新增 crate 时**不需要改这个文件**。
+#
+# 为什么：这个项目是多个子代理并行开发的，逐个列举会让每个「新建 crate」的任务
+# 都必须修改 root Cargo.toml —— 那是所有并行任务的**共享写点**，
+# 两个代理同时加 crate 就会互相覆盖（而且 git 合并时也必然冲突）。
+# 改成通配后，「建 crate」这个动作彼此完全独立。
+#
+# 注意：`apps/*` 只匹配目录，desktop 仍按原样纳入。
+members = ["crates/*", "apps/*"]
 [workspace.package]
 version = "0.1.0"
 edition = "2021"

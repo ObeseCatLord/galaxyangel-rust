@@ -1,0 +1,21 @@
+[package]
+name = "fmt-audio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "音频格式层：RIFF/WAVE 解析 + IMA ADPCM 解码（只读、零外部依赖）"
+
+[dependencies]
+# 零外部依赖。本 crate 只接收「一个字节流」，不碰容器、不碰播放设备。
+# 为什么这么严：将来 Android/iOS 要**复用这一层**，只换播放后端（oboe/AudioTrack、
+# AVAudioEngine）。一旦这里混进 winmm/DirectSound，那一层就废了。
+# 规格见 docs/38-IksSnd音频引擎.md §4.2、§6.1，docs/04 §7.1。
+
+[dev-dependencies]
+# 仅测试用：真实数据回归要从容器里取 wav 载荷（tests/real_data.rs）。
+fmt-hub.workspace = true
+# 仅测试用：证明音频取数能通过 `AssetSource` trait 走（mod 覆盖层的前提）。
+asset-source.workspace = true
+# 仅测试用：文件名 → 容器 hash。
+nametable.workspace = true
