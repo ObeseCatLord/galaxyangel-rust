@@ -1,0 +1,19 @@
+[package]
+name = "fmt-rat"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = ".rat 场景/图层描述表：对象表 + 关键帧轨道（只读解析，零外部依赖）"
+
+[dependencies]
+# 零外部依赖：只接收 &[u8]，不碰容器、不碰贴图解码。
+# 规格见 docs/28-rat格式.md
+
+[dev-dependencies]
+# 仅测试用：真实数据回归要从容器里取 RAT 载荷（tests/real_data.rs）。
+fmt-hub.workspace = true
+# 仅测试用：证明 centerX/Y 不是「宽/2」时，需要真的把贴图宽度解出来对照。
+fmt-image.workspace = true
+# 仅测试用：文件名 → 容器 hash。
+nametable.workspace = true
