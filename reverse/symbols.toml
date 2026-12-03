@@ -4,7 +4,7 @@
 # 不要手改；改用工具写入：
 #   python tools/rev_add.py    --va 0x... --name ... --summary ...
 #   python tools/rev_update.py --va 0x... --field ... --value ...
-# 共 60 个 symbol + 12 个 data
+# 共 61 个 symbol + 13 个 data
 #   python tools/rev_retire.py --va 0x... --reason ...
 # 查询：python tools/rev_query.py 0x... | --grep 关键词 | --list
 
@@ -101,6 +101,17 @@ evidence = ['docs/29-模式窗口表.md §3']
 notes = '''
 类型号来自 ga_base.tbl:BASE:ENTRY 经 0x41B240 查表。这是模式分流的唯一位置：AdvUi_CreateWindows(0x40ED80) 内部无模式分支，它只服务 class A（=map 场景）。case1/case11 共用 LABEL_16 同一份代码。调用方 0x404CD9(sub_404B20) 与 0x405517(sub_4050A0)。
 '''
+
+[[symbol]]
+va = 0x4071F0
+module = 'GA_chs_window.exe'
+name = 'std_string_assign'
+kind = 'function'
+summary = 'std::string::assign(MSVC STL 内联)。先 _Tidy 再 qmemcpy 到 this+4，写 this+8=长度、this+12=容量。同族 sub_407130=std::string::append(在 this+2 长度之后 qmemcpy 并累加)；sub_4072B0=std::string::_Grow。这三个被场景启动函数用来把 frame+12（共享前缀缓冲，默认空串）+ 表值 拼成资源路径。'
+confidence = 'confirmed'
+verified_by = 'rev-tables'
+verified_at = '2026-12-03T17:39:25+0900'
+evidence = ['docs/35 §2.4']
 
 [[symbol]]
 va = 0x40C610
@@ -845,6 +856,17 @@ confidence = 'confirmed'
 verified_by = 'rev-tables'
 verified_at = '2026-12-03T17:11:07+0900'
 evidence = ['docs/35 §5.4 与 §3.2']
+
+[[data]]
+va = 0x4D36CC
+module = 'GA_chs_window.exe'
+name = 'rat_object_state_flags'
+kind = 'data'
+summary = 'RAT 对象 state 语义(出图证据): 3000=正常绘制(pobase/peye/peline/pqbase); 3001=正常绘制(pdmes 对话框正文); 3002=【加载但不绘制】(pebtn00..04, pescr01..11 全部); 3003=正常绘制且可交互(pqbtn/pobtn/pdbtn, 是 EnableRatButton/LockRatButton 的对象); 3010=.prm 特效层(无贴图,走特效通道)。判据: pescr01 出图里五个 pebtn 一个像素都没有,同场景 3000 的 peye/peline 正常显示。注意 state16 头部字段是每个 .rat 自己的位标志,各文件不同(pdscr00=D777, pdscr05=6719, pqscr00=24AF),不是全局常量。'
+confidence = 'confirmed'
+verified_by = 'rev-tables'
+verified_at = '2026-12-03T17:48:31+0900'
+evidence = ['docs/35 §5.3, docs/28-rat格式.md']
 
 [[data]]
 va = 0x4D39E0
