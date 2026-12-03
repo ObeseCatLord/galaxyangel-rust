@@ -4,7 +4,7 @@
 # 不要手改；改用工具写入：
 #   python tools/rev_add.py    --va 0x... --name ... --summary ...
 #   python tools/rev_update.py --va 0x... --field ... --value ...
-# 共 27 个 symbol + 5 个 data
+# 共 29 个 symbol + 5 个 data
 #   python tools/rev_retire.py --va 0x... --reason ...
 # 查询：python tools/rev_query.py 0x... | --grep 关键词 | --list
 
@@ -557,4 +557,26 @@ notes = '''
 0x4E23A8 处也是同样字节「黑体」。
 CreateFontA 的 pszFaceName 参数指向这里。
 '''
+
+[[symbol]]
+va = 0x62093F80
+module = 'Iks2DGrp.dll'
+name = 'CGRatObj::CGRatObj'
+kind = 'function'
+summary = ".rat 对象(CGRatObj)构造函数：vtable=off_6210C6C0，GC 分配大小 0xB0。由 CGMan::OpenGObjFromCMem 在 magic=='RAT ' 时分派。"
+confidence = 'confirmed'
+verified_by = 'rev-rat'
+verified_at = '2026-12-03T14:12:42+0900'
+evidence = ['headless IDA 反编译 sub_62093F80；docs/28-rat格式.md 7']
+
+[[symbol]]
+va = 0x620942D0
+module = 'Iks2DGrp.dll'
+name = 'CGRatObj::Open'
+kind = 'function'
+summary = ".rat 场景格式解析器：校验 magic 'RAT '(0x20544152)，依次读 fps@0x04/frame@0x08/fadeIn@0x0C/fadeOut@0x0E/priority@0x10/numObjects@0x14，然后 numObjects 条 56 字节对象记录 + 按序 numObjects 条关键帧轨道(40 字节/帧)。CGRatObj 构造于 sub_62093F80(vtable off_6210C6C0, size 0xB0)。"
+confidence = 'confirmed'
+verified_by = 'rev-rat'
+verified_at = '2026-12-03T14:12:26+0900'
+evidence = ['headless IDA 9.1 反编译；958/958 个 RAT 载荷解析精确到 EOF；渲染出正确标题菜单 target/rat_probe/ptscr00_f25.png；docs/28-rat格式.md']
 
