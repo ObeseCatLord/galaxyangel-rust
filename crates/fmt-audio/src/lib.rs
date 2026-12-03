@@ -229,7 +229,12 @@ impl<R: Read> BlockReader<R> {
             // 满块：走快路径（不检查块内剩余字节）
             ima::decode_partial_block(self.layout, &self.block_buf, want, &mut self.interleaved)
         } else {
-            ima::decode_partial_block(self.layout, &self.block_buf[..filled], want, &mut self.interleaved)
+            ima::decode_partial_block(
+                self.layout,
+                &self.block_buf[..filled],
+                want,
+                &mut self.interleaved,
+            )
         };
 
         if n_interleaved == 0 {

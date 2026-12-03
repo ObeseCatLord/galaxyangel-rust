@@ -84,7 +84,11 @@ fn title_wav_sample_count_equals_fact() {
         info.data_len,
     );
 
-    assert_eq!(info.format.format_tag, ima::WAVE_FORMAT_IMA_ADPCM, "应是 IMA ADPCM");
+    assert_eq!(
+        info.format.format_tag,
+        ima::WAVE_FORMAT_IMA_ADPCM,
+        "应是 IMA ADPCM"
+    );
     assert_eq!(info.format.channels, 2, "源 wav 是立体声");
     assert_eq!(info.format.sample_rate, 44100, "采样率应为 44100");
     assert_eq!(info.format.block_align, 2048, "块大小应为 2048");
@@ -144,10 +148,7 @@ fn title_wav_sample_count_equals_fact() {
 
     // 幅度不能一直贴顶（那说明在回绕或没 clamp）
     let peak = pcm.iter().map(|&s| i32::from(s).abs()).max().unwrap_or(0);
-    let at_full_scale = pcm
-        .iter()
-        .filter(|&&s| i32::from(s).abs() >= 32000)
-        .count();
+    let at_full_scale = pcm.iter().filter(|&&s| i32::from(s).abs() >= 32000).count();
     eprintln!("峰值 {peak} | 零交叉 {crossings} | 贴顶样本 {at_full_scale}");
     assert!(
         at_full_scale < pcm.len() / 100,

@@ -579,7 +579,12 @@ mod tests {
         );
         assert_eq!((vp.w, vp.h), (640.0, 480.0));
         // 居中：左右各留 80，上下各留 60
-        assert!(close(vp.x, 80.0) && close(vp.y, 60.0), "实际 ({},{})", vp.x, vp.y);
+        assert!(
+            close(vp.x, 80.0) && close(vp.y, 60.0),
+            "实际 ({},{})",
+            vp.x,
+            vp.y
+        );
     }
 
     /// 任意窗口尺寸下倍率都必须是整数（或退化成 <1 的小数）。

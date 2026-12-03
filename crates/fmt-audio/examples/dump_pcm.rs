@@ -10,7 +10,9 @@ use fmt_hub::HubArchive;
 use nametable::filehash;
 
 fn main() {
-    let name = std::env::args().nth(1).unwrap_or_else(|| "title.wav".into());
+    let name = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| "title.wav".into());
     let dir = fmt_hub::data_dir();
     let arch = HubArchive::open(&dir, 10).expect("打不开 gadat010.pak");
     let entry = arch

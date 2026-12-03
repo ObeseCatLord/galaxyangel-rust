@@ -461,7 +461,10 @@ mod tests {
         // 同一个坑，换成本类型的 `peek`（只查询、不清除）也一样
         let deadline = Deadline::at(t0);
         assert!(deadline.peek(t0), "第一次 peek：到期");
-        assert!(deadline.peek(t0), "第二次 peek 仍为 true —— 所以它不能用来推进");
+        assert!(
+            deadline.peek(t0),
+            "第二次 peek 仍为 true —— 所以它不能用来推进"
+        );
     }
 
     /// **修好了**：`poll` 消费即清除，第二次问就是 `false`。
@@ -542,7 +545,10 @@ mod tests {
         let mut deadline = Deadline::at(t0 + Duration::from_millis(100));
 
         assert!(!deadline.poll(t0), "0 ms 时还没到期");
-        assert!(deadline.poll(t0 + Duration::from_millis(100)), "100 ms 时到期");
+        assert!(
+            deadline.poll(t0 + Duration::from_millis(100)),
+            "100 ms 时到期"
+        );
     }
 
     /// 端到端：**自动翻页**在多页 + 连续卡顿下的推进页数必须按真实时间算。
@@ -689,7 +695,10 @@ mod tests {
         deadline.clear();
 
         assert!(!deadline.is_armed());
-        assert!(!deadline.poll(t0 + Duration::from_secs(3600)), "清除后一小时也不到期");
+        assert!(
+            !deadline.poll(t0 + Duration::from_secs(3600)),
+            "清除后一小时也不到期"
+        );
     }
 
     /// 每翻一页重新武装（原版「每轮新建计时器」）：新的倒计时从头算。
@@ -703,7 +712,10 @@ mod tests {
 
         // 下一页：从现在起再挂 200 ms
         deadline.arm_at(t0 + Duration::from_millis(400));
-        assert!(!deadline.poll(t0 + Duration::from_millis(399)), "重新武装后从头算");
+        assert!(
+            !deadline.poll(t0 + Duration::from_millis(399)),
+            "重新武装后从头算"
+        );
         assert!(deadline.poll(t0 + Duration::from_millis(400)));
     }
 
@@ -750,10 +762,7 @@ mod tests {
 
         let copy = deadline;
         assert!(!copy.is_armed());
-        assert_eq!(
-            deadline, copy,
-            "Copy 语义：复制之后两者独立，但值相同"
-        );
+        assert_eq!(deadline, copy, "Copy 语义：复制之后两者独立，但值相同");
     }
 
     /// [`Deadline`] 能直接活在 [`FrameFn`] 闭包里 —— **`App` 的签名不用动**。
@@ -839,7 +848,10 @@ mod tests {
         let mut timer = AutoPageTimer::off();
 
         assert!(!timer.is_enabled());
-        assert!(!timer.poll(t0 + Duration::from_secs(86_400)), "未启用时永不到期");
+        assert!(
+            !timer.poll(t0 + Duration::from_secs(86_400)),
+            "未启用时永不到期"
+        );
 
         // 关键：restart 不能把一个关着的计时器打开
         timer.restart(t0);
@@ -897,8 +909,14 @@ mod tests {
         let mid = count_pages(AutoPageSpeed::Tier1, 6000); // 1500 ms
         let fast = count_pages(AutoPageSpeed::Other, 6000); // 300 ms
 
-        assert!(slow < mid, "2500 ms 档应当比 1500 ms 档翻得少：{slow} vs {mid}");
-        assert!(mid < fast, "1500 ms 档应当比 300 ms 档翻得少：{mid} vs {fast}");
+        assert!(
+            slow < mid,
+            "2500 ms 档应当比 1500 ms 档翻得少：{slow} vs {mid}"
+        );
+        assert!(
+            mid < fast,
+            "1500 ms 档应当比 300 ms 档翻得少：{mid} vs {fast}"
+        );
 
         // 2500 ms：6 秒内 2 页（第 3 页落在 7500 ms，越界）
         assert_eq!(slow, 2);
@@ -915,7 +933,10 @@ mod tests {
         // 从那一刻重新 SetTimerEvent —— 同样的量化误差。原版明确不追求
         // 精确（"晚一帧无所谓，但绝不能因为掉帧而越拖越慢"），
         // 而这里误差**不累积**：每页重新计时，不会越翻越慢。
-        assert_eq!(fast, 19, "300 ms 档 6 秒内 19 页（每页量化到 304 ms 的累积后果）");
+        assert_eq!(
+            fast, 19,
+            "300 ms 档 6 秒内 19 页（每页量化到 304 ms 的累积后果）"
+        );
     }
 
     /// `stop` 之后即使时间到了也不翻（原版删掉计时器）。
@@ -927,7 +948,10 @@ mod tests {
         timer.stop();
 
         assert!(!timer.is_enabled());
-        assert!(!timer.poll(t0 + Duration::from_secs(10)), "停用后不该再翻页");
+        assert!(
+            !timer.poll(t0 + Duration::from_secs(10)),
+            "停用后不该再翻页"
+        );
     }
 
     /// 运行时调速**不打断**已挂着的倒计时（`docs/39` §5.3 的行为）。
@@ -945,12 +969,21 @@ mod tests {
         assert_eq!(timer.speed(), AutoPageSpeed::Other);
 
         // 原定 1500 ms 的到期时刻没变
-        assert!(!timer.poll(t0 + Duration::from_millis(1499)), "不该被新档提前");
-        assert!(timer.poll(t0 + Duration::from_millis(1500)), "应当在原定时刻到期");
+        assert!(
+            !timer.poll(t0 + Duration::from_millis(1499)),
+            "不该被新档提前"
+        );
+        assert!(
+            timer.poll(t0 + Duration::from_millis(1500)),
+            "应当在原定时刻到期"
+        );
 
         // 重新计时后按新档走：从 1500 起 300 ms → 1800 到期
         timer.restart(t0 + Duration::from_millis(1500));
-        assert!(!timer.poll(t0 + Duration::from_millis(1799)), "新档 300 ms，1799 时还没到");
+        assert!(
+            !timer.poll(t0 + Duration::from_millis(1799)),
+            "新档 300 ms，1799 时还没到"
+        );
         assert!(timer.poll(t0 + Duration::from_millis(1800)), "1800 时到期");
     }
 

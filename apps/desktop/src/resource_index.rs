@@ -935,7 +935,11 @@ mod tests {
         };
 
         let bg = idx.section_prefix("BG").expect("BG 段有 PATH");
-        assert_eq!(bg.pak(), Some("gadat030.pak"), "背景在 gadat030（与 docs/09 一致）");
+        assert_eq!(
+            bg.pak(),
+            Some("gadat030.pak"),
+            "背景在 gadat030（与 docs/09 一致）"
+        );
 
         // PLACE 段若有自己的 PATH，必须与 BG 不同 —— 这就是"段级"的证据
         if let Some(place) = idx.section_prefix("PLACE") {

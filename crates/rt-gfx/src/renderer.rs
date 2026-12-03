@@ -859,7 +859,10 @@ mod tests {
         assert_eq!(std::mem::size_of::<Vertex>(), 32);
         assert_eq!(std::mem::align_of::<Vertex>(), 4);
         // 8 个 f32，不多不少
-        assert_eq!(std::mem::size_of::<Vertex>(), 8 * std::mem::size_of::<f32>());
+        assert_eq!(
+            std::mem::size_of::<Vertex>(),
+            8 * std::mem::size_of::<f32>()
+        );
     }
 
     /// uniform 必须是 16 字节，满足 uniform 缓冲最小对齐。
@@ -942,11 +945,7 @@ mod tests {
     #[test]
     fn quad_tint_is_white_by_default() {
         assert_eq!(NO_TINT, [1.0, 1.0, 1.0, 1.0]);
-        let q = Vertex::quad(
-            Rect::new(0.0, 0.0, 4.0, 5.0),
-            [0.0, 0.0, 1.0, 1.0],
-            NO_TINT,
-        );
+        let q = Vertex::quad(Rect::new(0.0, 0.0, 4.0, 5.0), [0.0, 0.0, 1.0, 1.0], NO_TINT);
         for v in q {
             assert_eq!(v.color, NO_TINT);
         }
@@ -979,11 +978,7 @@ mod tests {
     /// 中间夹了 padding 就会被 bytemuck 拒编或读错。
     #[test]
     fn vertex_casts_to_bytes_without_padding() {
-        let q = Vertex::quad(
-            Rect::new(1.0, 2.0, 3.0, 4.0),
-            [0.0, 0.0, 1.0, 1.0],
-            NO_TINT,
-        );
+        let q = Vertex::quad(Rect::new(1.0, 2.0, 3.0, 4.0), [0.0, 0.0, 1.0, 1.0], NO_TINT);
         let bytes: &[u8] = bytemuck::cast_slice(&q);
         assert_eq!(bytes.len(), 6 * 32);
     }
@@ -1033,16 +1028,18 @@ mod tests {
             let Some(wgpu::naga::Binding::Location { location, .. }) = arg.binding else {
                 panic!("顶点入参必须有 @location");
             };
-            let wgpu::naga::TypeInner::Vector { size, scalar } =
-                module.types[arg.ty].inner
-            else {
+            let wgpu::naga::TypeInner::Vector { size, scalar } = module.types[arg.ty].inner else {
                 panic!("顶点入参必须是向量");
             };
             found.push((location, size, scalar));
         }
         found.sort_by_key(|(l, _, _)| *l);
 
-        assert_eq!(found.len(), Vertex::ATTRS.len(), "着色器入参个数必须等于属性个数");
+        assert_eq!(
+            found.len(),
+            Vertex::ATTRS.len(),
+            "着色器入参个数必须等于属性个数"
+        );
         for (i, (loc, size, scalar)) in found.iter().enumerate() {
             assert_eq!(*loc, Vertex::ATTRS[i].shader_location, "第 {i} 个 location");
             let want = Vertex::ATTRS[i].format;
@@ -1142,13 +1139,13 @@ mod tests {
     fn gpu_blend_actually_applies_vertex_alpha() {
         // ---- 设备（离屏，不要窗口）----
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
-        let Some(adapter) = pollster::block_on(instance.request_adapter(
-            &wgpu::RequestAdapterOptions {
+        let Some(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::default(),
                 force_fallback_adapter: false,
                 compatible_surface: None,
-            },
-        )) else {
+            }))
+        else {
             eprintln!("跳过：这台机器没有可用 GPU 适配器");
             return;
         };

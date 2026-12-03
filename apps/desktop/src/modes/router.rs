@@ -233,18 +233,27 @@ impl DialogVariant {
 
     /// 编号 → 变体。未知编号返回 `None`。
     pub(crate) fn from_id(id: u32) -> Option<Self> {
-        Self::ALL.iter().find(|(_, _, n)| *n == id).map(|(_, v, _)| *v)
+        Self::ALL
+            .iter()
+            .find(|(_, _, n)| *n == id)
+            .map(|(_, v, _)| *v)
     }
 
     /// 变体 → 编号。
     pub(crate) fn id(self) -> u32 {
-        Self::ALL.iter().find(|(_, v, _)| *v == self).map(|(_, _, n)| *n)
+        Self::ALL
+            .iter()
+            .find(|(_, v, _)| *v == self)
+            .map(|(_, _, n)| *n)
             .expect("DialogVariant::ALL 必须覆盖全部 6 个变体")
     }
 
     /// `dialog.tbl` 里 `[DIALOG]` 段的键名。
     pub(crate) fn key(self) -> &'static str {
-        Self::ALL.iter().find(|(_, v, _)| *v == self).map(|(k, _, _)| *k)
+        Self::ALL
+            .iter()
+            .find(|(_, v, _)| *v == self)
+            .map(|(k, _, _)| *k)
             .expect("DialogVariant::ALL 必须覆盖全部 6 个变体")
     }
 }
@@ -277,7 +286,10 @@ impl SceneRequest {
 
     /// 造一个 dialog 请求。
     pub(crate) const fn dialog(variant: DialogVariant) -> Self {
-        Self { kind: SceneKind::Dialog, dialog: Some(variant) }
+        Self {
+            kind: SceneKind::Dialog,
+            dialog: Some(variant),
+        }
     }
 
     /// 从引擎里的**两个整数**还原一个请求。
@@ -300,8 +312,7 @@ impl SceneRequest {
         // dialog 必须带一个能认出来的变体：编号认不出时**不能**当成 exit
         // （那会让「表读错了」表现成「弹了退出确认框」）。
         let raw = variant_id.ok_or(RouteError::MissingDialogVariant)?;
-        let variant = DialogVariant::from_id(raw)
-            .ok_or(RouteError::UnknownDialogVariant(raw))?;
+        let variant = DialogVariant::from_id(raw).ok_or(RouteError::UnknownDialogVariant(raw))?;
         Ok(Self::dialog(variant))
     }
 }
@@ -335,11 +346,11 @@ impl SceneRequest {
 /// 所以**点「退出」先是弹一张确认图**，真退出发生在那张图上按「确定」之后。
 /// 这条推翻了「按钮 5 = 退出程序」的直觉写法。
 pub(crate) const TITLE_BUTTON_FORWARD: [(i32, u32, Option<u32>); 5] = [
-    (1, 11, None),     // → new
-    (2, 12, None),     // → load
-    (3, 14, None),     // → config
-    (4, 15, None),     // → appendix
-    (5, 4, Some(1)),   // → dialog，变体 exit
+    (1, 11, None),   // → new
+    (2, 12, None),   // → load
+    (3, 14, None),   // → config
+    (4, 15, None),   // → appendix
+    (5, 4, Some(1)), // → dialog，变体 exit
 ];
 
 /// 标题菜单的按钮 → 场景请求。
@@ -403,7 +414,12 @@ pub(crate) struct RouteRule {
 impl RouteRule {
     /// 造一条「值就在 `ga_base.tbl` 里」的规则。
     const fn in_base(section: &'static str, key: &'static str, template: TemplateArg) -> Self {
-        Self { table: None, section, key, template }
+        Self {
+            table: None,
+            section,
+            key,
+            template,
+        }
     }
 
     /// 造一条「值在子表里」的规则。
@@ -415,7 +431,10 @@ impl RouteRule {
         template: TemplateArg,
     ) -> Self {
         Self {
-            table: Some(TableRef { base_section, base_key }),
+            table: Some(TableRef {
+                base_section,
+                base_key,
+            }),
             section,
             key,
             template,
@@ -471,13 +490,25 @@ impl RouteRule {
 pub(crate) fn rule_for(request: SceneRequest) -> Option<RouteRule> {
     match request.kind {
         SceneKind::Title => Some(RouteRule::in_table(
-            "TEX32", "TITLE", "TITLE", "TITLE", TemplateArg::None,
+            "TEX32",
+            "TITLE",
+            "TITLE",
+            "TITLE",
+            TemplateArg::None,
         )),
         SceneKind::Menu => Some(RouteRule::in_table(
-            "TEX32", "MENU", "MENU", "MENU", TemplateArg::None,
+            "TEX32",
+            "MENU",
+            "MENU",
+            "MENU",
+            TemplateArg::None,
         )),
         SceneKind::Config => Some(RouteRule::in_table(
-            "BASE", "CONFIG", "TEX32", "CONFIG", TemplateArg::None,
+            "BASE",
+            "CONFIG",
+            "TEX32",
+            "CONFIG",
+            TemplateArg::None,
         )),
         SceneKind::Dialog => {
             // 没有变体的 dialog 请求是**数据不完整**，不是「随便给一张」：
@@ -491,16 +522,10 @@ pub(crate) fn rule_for(request: SceneRequest) -> Option<RouteRule> {
                 TemplateArg::None,
             ))
         }
-        SceneKind::GameOver => Some(RouteRule::in_base(
-            "TEX32",
-            "GAMEOVER",
-            TemplateArg::None,
-        )),
-        SceneKind::ChapterTitle => Some(RouteRule::in_base(
-            "TEX32",
-            "CHAPTER",
-            TemplateArg::Chapter,
-        )),
+        SceneKind::GameOver => Some(RouteRule::in_base("TEX32", "GAMEOVER", TemplateArg::None)),
+        SceneKind::ChapterTitle => {
+            Some(RouteRule::in_base("TEX32", "CHAPTER", TemplateArg::Chapter))
+        }
         SceneKind::Eyecatch => Some(RouteRule::in_table(
             "TEX32",
             "EYECATCH",
@@ -566,25 +591,38 @@ impl std::fmt::Display for RouteError {
                 k.id()
             ),
             Self::MissingDialogVariant => {
-                write!(f, "dialog 请求没带变体；6 个变体各自对应不同的确认框，不能猜")
+                write!(
+                    f,
+                    "dialog 请求没带变体；6 个变体各自对应不同的确认框，不能猜"
+                )
             }
-            Self::UnknownSceneId(id) => write!(
-                f,
-                "场景类型号 {id} 不在那 19 条里（0x4D43D8 那张表没有它）"
-            ),
+            Self::UnknownSceneId(id) => {
+                write!(f, "场景类型号 {id} 不在那 19 条里（0x4D43D8 那张表没有它）")
+            }
             Self::UnknownDialogVariant(id) => write!(
                 f,
                 "dialog 变体号 {id} 不在那 6 条里（0x4D4478 那张表没有它）"
             ),
             Self::Assets(m) => f.write_str(m),
-            Self::MissingTable { base_section, base_key } => write!(
+            Self::MissingTable {
+                base_section,
+                base_key,
+            } => write!(
                 f,
                 "ga_base.tbl 的 [{base_section}] 段里没有 {base_key}，拿不到子表路径"
             ),
-            Self::MissingKey { table, section, key } => {
+            Self::MissingKey {
+                table,
+                section,
+                key,
+            } => {
                 write!(f, "{table} 的 [{section}] 段里没有 {key}")
             }
-            Self::TemplateMismatch { table, section, key } => write!(
+            Self::TemplateMismatch {
+                table,
+                section,
+                key,
+            } => write!(
                 f,
                 "{table} 的 [{section}]:{key} 与模板参数不匹配（值是模板却没给参数，或反之）"
             ),
@@ -601,8 +639,7 @@ fn read_index(assets: &Assets, entry: &str) -> Result<ResourceIndex, RouteError>
     let bytes = assets
         .read_path(entry)
         .map_err(|e| RouteError::Assets(format!("读不到 {entry}：{e}")))?;
-    ResourceIndex::parse(&bytes)
-        .map_err(|e| RouteError::Assets(format!("{entry} 解析失败：{e}")))
+    ResourceIndex::parse(&bytes).map_err(|e| RouteError::Assets(format!("{entry} 解析失败：{e}")))
 }
 
 /// 读 `ga_base.tbl` 的 `BASE:ENTRY`，得到**启动时该进哪个场景**。
@@ -645,16 +682,18 @@ pub(crate) fn open_base(assets: &Assets) -> Result<ResourceIndex, RouteError> {
 /// [`Assets::read_path`] 就够（它按名字哈希在所有容器里找，
 /// 而 `ga_base.tbl` 自己就在 `gadat000.pak` 里）。
 fn sub_table_entry(base: &ResourceIndex, table: TableRef) -> Result<String, RouteError> {
-    let path = base
-        .get_path(table.base_section, table.base_key)
+    let path =
+        base.get_path(table.base_section, table.base_key)
+            .ok_or(RouteError::MissingTable {
+                base_section: table.base_section,
+                base_key: table.base_key,
+            })?;
+    path.entry()
+        .map(str::to_owned)
         .ok_or(RouteError::MissingTable {
             base_section: table.base_section,
             base_key: table.base_key,
-        })?;
-    path.entry().map(str::to_owned).ok_or(RouteError::MissingTable {
-        base_section: table.base_section,
-        base_key: table.base_key,
-    })
+        })
 }
 
 /// 按一条规则取值，返回 `.rat` 的完整 [`AssetPath`]。
@@ -697,13 +736,15 @@ pub(crate) fn resolve_with_base(
         key: rule.key,
     };
     match rule.template {
-        TemplateArg::None => index
-            .get_resolved(rule.section, rule.key)
-            .ok_or(RouteError::MissingKey {
-                table: table_name,
-                section: rule.section,
-                key: rule.key,
-            }),
+        TemplateArg::None => {
+            index
+                .get_resolved(rule.section, rule.key)
+                .ok_or(RouteError::MissingKey {
+                    table: table_name,
+                    section: rule.section,
+                    key: rule.key,
+                })
+        }
         TemplateArg::Chapter => {
             let n = chapter.ok_or_else(mismatch)?;
             let template = index
@@ -813,7 +854,10 @@ mod tests {
     #[test]
     fn entry_name_lookup_is_case_insensitive() {
         assert_eq!(SceneKind::from_entry_name("TITLE"), Some(SceneKind::Title));
-        assert_eq!(SceneKind::from_entry_name("  title "), Some(SceneKind::Title));
+        assert_eq!(
+            SceneKind::from_entry_name("  title "),
+            Some(SceneKind::Title)
+        );
         // 前缀不能误命中（"title2" 不是 title）
         assert_eq!(SceneKind::from_entry_name("title2"), None);
         assert_eq!(SceneKind::from_entry_name("configx"), None);
@@ -868,8 +912,14 @@ mod tests {
     #[test]
     fn title_buttons_forward_to_the_scenes_sub_41ad20_writes() {
         assert_eq!(title_button_target(1).map(|r| r.kind), Some(SceneKind::New));
-        assert_eq!(title_button_target(2).map(|r| r.kind), Some(SceneKind::Load));
-        assert_eq!(title_button_target(3).map(|r| r.kind), Some(SceneKind::Config));
+        assert_eq!(
+            title_button_target(2).map(|r| r.kind),
+            Some(SceneKind::Load)
+        );
+        assert_eq!(
+            title_button_target(3).map(|r| r.kind),
+            Some(SceneKind::Config)
+        );
         assert_eq!(
             title_button_target(4).map(|r| r.kind),
             Some(SceneKind::Appendix)
@@ -1163,7 +1213,10 @@ mod tests {
         ];
         for ((key, entry), (want_key, want_entry)) in got.iter().zip(expected) {
             assert_eq!(key, want_key);
-            assert_eq!(entry, want_entry, "{key} 应指向 {want_entry}（不是任务描述里的那个）");
+            assert_eq!(
+                entry, want_entry,
+                "{key} 应指向 {want_entry}（不是任务描述里的那个）"
+            );
         }
     }
 
@@ -1269,7 +1322,8 @@ mod tests {
 
     /// 错误类型必须给得出人话（`Display` 不能是空串或 Debug 泄漏）。
     #[test]
-    fn route_errors_display_as_sentences() {        let e = RouteError::NoRule(SceneKind::Adv);
+    fn route_errors_display_as_sentences() {
+        let e = RouteError::NoRule(SceneKind::Adv);
         let s = e.to_string();
         assert!(s.contains("adv"), "{s}");
         assert!(s.contains('1'), "{s}");
@@ -1323,7 +1377,11 @@ mod tests {
 
         // 19 个类型号全能还原（dialog 需要变体，其余不需要）
         for (id, name, kind) in SCENE_KIND_TABLE {
-            let variant = if kind == SceneKind::Dialog { Some(1) } else { None };
+            let variant = if kind == SceneKind::Dialog {
+                Some(1)
+            } else {
+                None
+            };
             let r = SceneRequest::from_engine_fields(id, variant).unwrap();
             assert_eq!(r.kind, kind, "{name}（{id}）还原错了");
         }
@@ -1367,8 +1425,8 @@ mod tests {
             let kind = SceneKind::from_id(kind_id)
                 .unwrap_or_else(|| panic!("按钮 {button} 的类型号 {kind_id} 不在 19 条里"));
             if kind == SceneKind::Dialog {
-                let v = variant_id
-                    .unwrap_or_else(|| panic!("按钮 {button} 是 dialog 却没给变体号"));
+                let v =
+                    variant_id.unwrap_or_else(|| panic!("按钮 {button} 是 dialog 却没给变体号"));
                 assert!(
                     DialogVariant::from_id(v).is_some(),
                     "按钮 {button} 的变体号 {v} 不在 6 条里"

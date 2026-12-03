@@ -296,10 +296,7 @@ mod tests {
         let t = NameTable::from_text("0000.scn\n7090.scn\nBGM_A01.wav\npacsr.tan\n");
         assert_eq!(t.len(), 4);
 
-        let mut scn: Vec<&str> = t
-            .iter_names()
-            .filter(|n| n.ends_with(".scn"))
-            .collect();
+        let mut scn: Vec<&str> = t.iter_names().filter(|n| n.ends_with(".scn")).collect();
         scn.sort_unstable();
         assert_eq!(scn, vec!["0000.scn", "7090.scn"]);
 

@@ -121,7 +121,10 @@ impl TextureTable {
     /// 调试用：这个数不为 0 通常说明「`fmt-image` 没认出某个条目」
     /// （`.prm`/`.tan` 被当成贴图传进来了），那一部分对象就画不出来。
     pub fn unknown_size_count(&self) -> usize {
-        self.sizes.iter().filter(|(w, h)| *w == 0 || *h == 0).count()
+        self.sizes
+            .iter()
+            .filter(|(w, h)| *w == 0 || *h == 0)
+            .count()
     }
 }
 

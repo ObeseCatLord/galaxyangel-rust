@@ -194,12 +194,7 @@ pub trait AssetSource {
     ///
     /// `&mut dyn Write` 的动态分发开销是**每次 `write_all` 一次虚调用**，
     /// 相对于解压本身可以忽略。所以这里不用泛型。
-    fn copy_to(
-        &self,
-        key: &AssetKey,
-        out: &mut dyn Write,
-        buf_len: usize,
-    ) -> Result<u64> {
+    fn copy_to(&self, key: &AssetKey, out: &mut dyn Write, buf_len: usize) -> Result<u64> {
         let buf_len = buf_len.clamp(1, MAX_COPY_BUF);
         let mut r = self.open(key)?;
         let mut buf = vec![0u8; buf_len];

@@ -92,9 +92,9 @@ mod table;
 mod text;
 
 #[cfg(test)]
-mod tests;
-#[cfg(test)]
 mod plan_tests;
+#[cfg(test)]
+mod tests;
 
 pub use plan::{plan_frame, plan_quads, scaled_side};
 pub use table::TextureTable;

@@ -787,7 +787,12 @@ mod tests {
         // diffuse = 0xFFFFFFFF → A = 0xFF
         let a = 0xFFFF_FFFFu32 >> 24;
         assert_eq!(a, 255);
-        assert_eq!(SpriteDraw::new(TextureId(5), 0.0, 0.0).with_alpha(a as u8).alpha, 255);
+        assert_eq!(
+            SpriteDraw::new(TextureId(5), 0.0, 0.0)
+                .with_alpha(a as u8)
+                .alpha,
+            255
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -838,10 +843,16 @@ mod tests {
         let _first = clock.tick(t0);
 
         let dt = clock.tick(t0 + Duration::from_micros(16_667));
-        assert!((dt - 0.016_667).abs() < 1e-4, "16.667ms 应当算成约 0.0167 秒，得到 {dt}");
+        assert!(
+            (dt - 0.016_667).abs() < 1e-4,
+            "16.667ms 应当算成约 0.0167 秒，得到 {dt}"
+        );
 
         let dt = clock.tick(t0 + Duration::from_millis(33));
-        assert!((dt - 0.016_333).abs() < 1e-4, "第二段差值是 16.333ms，得到 {dt}");
+        assert!(
+            (dt - 0.016_333).abs() < 1e-4,
+            "第二段差值是 16.333ms，得到 {dt}"
+        );
     }
 
     /// 拖窗口 / 最小化 / 断点之后的巨大间隔必须被截断到 [`MAX_FRAME_DT`]。
@@ -859,7 +870,10 @@ mod tests {
 
         // 刚好越过上限也截断。注意基准已被上一步推到 t0+5s。
         let after_stall = t0 + Duration::from_secs(5);
-        assert_eq!(clock.tick(after_stall + Duration::from_millis(101)), MAX_FRAME_DT);
+        assert_eq!(
+            clock.tick(after_stall + Duration::from_millis(101)),
+            MAX_FRAME_DT
+        );
 
         // 略低于上限则保留原值（99ms 不该被截成 100ms）
         let near = clock.tick(after_stall + Duration::from_millis(200));
@@ -890,7 +904,10 @@ mod tests {
 
         // 之后恢复正常：基准已被更新成 t0，所以 20ms 就是 20ms
         let dt = clock.tick(t0 + Duration::from_millis(20));
-        assert!((dt - 0.020).abs() < 1e-4, "倒流之后计时器要能继续走，得到 {dt}");
+        assert!(
+            (dt - 0.020).abs() < 1e-4,
+            "倒流之后计时器要能继续走，得到 {dt}"
+        );
     }
 
     /// 连续 60 帧（模拟 60fps 的一秒）累计的 `dt` 应当约等于 1 秒。
@@ -906,7 +923,10 @@ mod tests {
         for i in 0..60u64 {
             total += clock.tick(t0 + Duration::from_micros(i * 16_667));
         }
-        assert!((total - 1.0).abs() < 0.01, "60 帧应当累加约 1 秒，得到 {total}");
+        assert!(
+            (total - 1.0).abs() < 0.01,
+            "60 帧应当累加约 1 秒，得到 {total}"
+        );
     }
 
     /// 注册了 `on_frame` → 它的返回值**整体替换**绘制列表。
@@ -1001,9 +1021,15 @@ mod tests {
         let first = clock.tick(t0);
         assert!(first > 0.0, "首帧 dt 必须是正的");
         assert!(first < MAX_FRAME_DT, "首帧本身不该被上限截断");
-        assert!((first - 1.0 / 60.0).abs() < 1e-6, "首帧应当是一个 60fps 的帧");
+        assert!(
+            (first - 1.0 / 60.0).abs() < 1e-6,
+            "首帧应当是一个 60fps 的帧"
+        );
 
         let stalled = clock.tick(t0 + Duration::from_secs(30));
-        assert!((stalled - 0.1).abs() < 1e-6, "上限应当是 0.1 秒，得到 {stalled}");
+        assert!(
+            (stalled - 0.1).abs() < 1e-6,
+            "上限应当是 0.1 秒，得到 {stalled}"
+        );
     }
 }

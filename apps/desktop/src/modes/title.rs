@@ -192,10 +192,8 @@ fn load_one(
         .read_path(name)
         .map_err(|e| format!("容器里找不到它（{e}）"))?;
 
-    let header = fmt_image::Header::parse(&bytes)
-        .map_err(|e| format!("头解析失败：{e}"))?;
-    let surface =
-        fmt_image::Surface::decode(&bytes).map_err(|e| format!("像素解码失败：{e}"))?;
+    let header = fmt_image::Header::parse(&bytes).map_err(|e| format!("头解析失败：{e}"))?;
+    let surface = fmt_image::Surface::decode(&bytes).map_err(|e| format!("像素解码失败：{e}"))?;
 
     // 尺寸以**贴图自己的头**为准：`plan_frame` 的 dest.w/h 是
     // 「贴图宽高 × stretch%」，填错了位置就全错（而且错得很像「图片没对齐」）
@@ -345,9 +343,7 @@ fn best_visible_tick(rat: &fmt_rat::Rat, table: &TextureTable) -> u32 {
         let deviation: i64 = visible
             .iter()
             .map(|q| match rat.sample(q.source_object, t) {
-                Some(k) => {
-                    i64::from((k.stretch_x - PERCENT).abs() + (k.stretch_y - PERCENT).abs())
-                }
+                Some(k) => i64::from((k.stretch_x - PERCENT).abs() + (k.stretch_y - PERCENT).abs()),
                 None => 0,
             })
             .sum();
@@ -962,10 +958,7 @@ pub(crate) fn print_route(button_id: i32) -> ExitCode {
                 "  路由 {} 的 [{}] 段 → {} 的 [{}]:{}",
                 t.base_section, t.base_key, rule.section, rule.section, rule.key
             ),
-            None => println!(
-                "  路由 ga_base.tbl 的 [{}]:{}",
-                rule.section, rule.key
-            ),
+            None => println!("  路由 ga_base.tbl 的 [{}]:{}", rule.section, rule.key),
         },
         None => println!("  路由：未确定（这张表还没查清）"),
     }
@@ -1007,8 +1000,16 @@ fn report_scene(scene: &LoadedScene, forced_tick: Option<u32>, play: bool) {
     );
 
     let uploaded = scene.textures.iter().filter(|t| t.uploaded).count();
-    let non_texture = scene.textures.iter().filter(|t| !t.uploaded && t.problem.is_none()).count();
-    let broken = scene.textures.iter().filter(|t| t.problem.is_some()).count();
+    let non_texture = scene
+        .textures
+        .iter()
+        .filter(|t| !t.uploaded && t.problem.is_none())
+        .count();
+    let broken = scene
+        .textures
+        .iter()
+        .filter(|t| t.problem.is_some())
+        .count();
     println!(
         "贴图 {} 张：已上传 {uploaded}，非贴图 {non_texture}，失败 {broken}",
         scene.textures.len()
@@ -1070,7 +1071,13 @@ fn report_scene(scene: &LoadedScene, forced_tick: Option<u32>, play: bool) {
         .objects()
         .iter()
         .filter(|o| o.button_id >= 1)
-        .map(|o| format!("{}={}", o.button_id, label_for(&scene.name, o.button_id, &o.name)))
+        .map(|o| {
+            format!(
+                "{}={}",
+                o.button_id,
+                label_for(&scene.name, o.button_id, &o.name)
+            )
+        })
         .collect();
     if buttons.is_empty() {
         println!("按钮：无");
@@ -1097,7 +1104,6 @@ fn report_scene(scene: &LoadedScene, forced_tick: Option<u32>, play: bool) {
     println!();
     println!("开窗 {SCREEN_WIDTH}x{SCREEN_HEIGHT}…（Esc 退出）");
 }
-
 
 #[cfg(test)]
 mod tests {

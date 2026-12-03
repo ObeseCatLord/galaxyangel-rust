@@ -644,10 +644,7 @@ mod tests {
         tw.skip_page();
         let full = render_adv_layer_typed(&font, &state, &tw, None);
         let all = full.pixels.chunks_exact(4).filter(|p| p[3] > 0).count();
-        assert!(
-            some < all,
-            "半程的墨迹应当少于全显：{some} 不应 >= {all}"
-        );
+        assert!(some < all, "半程的墨迹应当少于全显：{some} 不应 >= {all}");
     }
 
     /// 打字机全部显示完之后，输出必须与**现有**渲染路径**逐像素相同**。
@@ -684,7 +681,8 @@ mod tests {
     }
 
     #[test]
-    fn typed_render_keeps_speaker_name_fully_drawn() {        let Some(font) = font() else { return };
+    fn typed_render_keeps_speaker_name_fully_drawn() {
+        let Some(font) = font() else { return };
         let state = AdvState {
             lines: vec!["台词".into()],
             speaker: Some(1),

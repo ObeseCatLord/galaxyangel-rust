@@ -160,10 +160,7 @@ impl BlockLayout {
         }
         let derived = ((u32::from(block_align) - header) * 2 / u32::from(channels) + 1) as u16;
         if declared != 0 && declared != derived {
-            return Err(ImaError::SamplesPerBlockMismatch {
-                declared,
-                derived,
-            });
+            return Err(ImaError::SamplesPerBlockMismatch { declared, derived });
         }
         Ok(Self {
             channels,
@@ -521,10 +518,7 @@ mod tests {
         // 起点是 i16::MIN
         assert_eq!(out[0], i16::MIN);
         // 全程单调不减（正向 nibble 只加不减）
-        assert!(
-            out.windows(2).all(|w| w[1] >= w[0]),
-            "应单调不减: {out:?}"
-        );
+        assert!(out.windows(2).all(|w| w[1] >= w[0]), "应单调不减: {out:?}");
         // 顶到上限后**停住**而不是回绕成负数
         assert_eq!(*out.last().unwrap(), i16::MAX, "应饱和在 i16::MAX: {out:?}");
     }

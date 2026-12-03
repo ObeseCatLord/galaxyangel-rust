@@ -548,7 +548,11 @@ impl Typewriter {
         //
         // 严格说原版会多花一帧（`ResetText` 完成 → 下一帧 `0x4848` 才推进），
         // 但空行没有可看的东西，差一帧既不可见也无从观察，不值得复刻。
-        while self.lines.get(self.current).is_some_and(|l| l.phase() == LinePhase::Done) {
+        while self
+            .lines
+            .get(self.current)
+            .is_some_and(|l| l.phase() == LinePhase::Done)
+        {
             self.current += 1;
         }
         let Some(line) = self.lines.get_mut(self.current) else {
@@ -999,7 +1003,11 @@ mod tests {
         assert!(progress_steps(count) >= count - 1);
         // 短行必须与原版完全一致（中日文行上限 32 字，不能改到它们的节奏）
         for c in 0..=33u32 {
-            assert_eq!(progress_steps(c), PROGRESS_STEPS, "count={c} 不该改动原版节奏");
+            assert_eq!(
+                progress_steps(c),
+                PROGRESS_STEPS,
+                "count={c} 不该改动原版节奏"
+            );
         }
         assert_eq!(progress_steps(34), 33);
         assert_eq!(progress_steps(44), 43);

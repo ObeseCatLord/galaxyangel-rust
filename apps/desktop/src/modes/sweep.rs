@@ -220,9 +220,7 @@ fn run_script(name: &str, pak: u32, script: scn_parser::Script) -> Report {
                 // 所以单独归类，不让它污染「真失败」的统计。
                 if matches!(e, rt_vm::VmError::StepLimitExceeded { .. }) {
                     report.outcome = Outcome::NeedsPrecedingState;
-                    report.detail = format!(
-                        "当前状态无出口，疑似缺少前置剧情写入的全局 flag：{e}"
-                    );
+                    report.detail = format!("当前状态无出口，疑似缺少前置剧情写入的全局 flag：{e}");
                 } else {
                     report.outcome = Outcome::Stalled;
                     report.detail = format!("VM 错误: {e}");
@@ -273,9 +271,10 @@ fn collect_scripts(limit: Option<usize>) -> Vec<(String, u32, Vec<u8>)> {
         }
         scn_seen += 1;
         let hash = nametable::filehash(name);
-        let Some((pak, arch)) = archives.iter().find_map(|(id, a)| {
-            a.find_by_hash(hash).map(|e| (*id, (a, e)))
-        }) else {
+        let Some((pak, arch)) = archives
+            .iter()
+            .find_map(|(id, a)| a.find_by_hash(hash).map(|e| (*id, (a, e))))
+        else {
             scn_missing += 1;
             continue;
         };
@@ -353,10 +352,22 @@ pub fn sweep(limit: Option<usize>, verbose: bool) -> std::process::ExitCode {
     }
 
     let total = reports.len();
-    let done = reports.iter().filter(|r| r.outcome == Outcome::Done).count();
-    let stalled = reports.iter().filter(|r| r.outcome == Outcome::Stalled).count();
-    let looped = reports.iter().filter(|r| r.outcome == Outcome::Looped).count();
-    let failed = reports.iter().filter(|r| r.outcome == Outcome::Failed).count();
+    let done = reports
+        .iter()
+        .filter(|r| r.outcome == Outcome::Done)
+        .count();
+    let stalled = reports
+        .iter()
+        .filter(|r| r.outcome == Outcome::Stalled)
+        .count();
+    let looped = reports
+        .iter()
+        .filter(|r| r.outcome == Outcome::Looped)
+        .count();
+    let failed = reports
+        .iter()
+        .filter(|r| r.outcome == Outcome::Failed)
+        .count();
     let needs_state = reports
         .iter()
         .filter(|r| r.outcome == Outcome::NeedsPrecedingState)
@@ -378,9 +389,7 @@ pub fn sweep(limit: Option<usize>, verbose: bool) -> std::process::ExitCode {
     );
     println!("  死循环          {looped:5}");
     println!("  解析/启动失败   {failed:5}");
-    println!(
-        "  缺前置状态      {needs_state:5}  (脚本无问题，冷启动缺全局 flag)"
-    );
+    println!("  缺前置状态      {needs_state:5}  (脚本无问题，冷启动缺全局 flag)");
     println!("  ---");
     println!("  场景总数        {total_scenes}");
     println!("  有对白的脚本    {with_dialog}");

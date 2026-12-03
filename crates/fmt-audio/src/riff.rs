@@ -158,7 +158,10 @@ impl std::fmt::Display for WavError {
             Self::FmtTooShort => write!(f, "fmt  chunk 短于 16 字节"),
             Self::MissingData => write!(f, "找不到 data chunk"),
             Self::UnsupportedFormat(tag) => {
-                write!(f, "不支持的 wFormatTag = {tag}（只支持 1=PCM / 17=IMA ADPCM）")
+                write!(
+                    f,
+                    "不支持的 wFormatTag = {tag}（只支持 1=PCM / 17=IMA ADPCM）"
+                )
             }
         }
     }
@@ -340,7 +343,10 @@ mod tests {
         let payload = [1u8, 2, 3, 4, 5, 6, 7, 8];
         let buf = build(&ima_fmt(), Some(9), &payload);
         let info = parse(&buf).unwrap();
-        assert_eq!(&buf[info.data_offset..info.data_offset + info.data_len], payload);
+        assert_eq!(
+            &buf[info.data_offset..info.data_offset + info.data_len],
+            payload
+        );
     }
 
     /// 没有 `fact` 时走块数推导（比 fact 多，因为块内有填充位）。

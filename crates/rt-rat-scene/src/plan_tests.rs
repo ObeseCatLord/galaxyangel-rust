@@ -93,7 +93,7 @@ fn build(objs: &[Obj<'_>]) -> Rat {
         b.extend_from_slice(&o.master.to_le_bytes());
         b.extend_from_slice(&0x3000u32.to_le_bytes()); // state
         b.extend_from_slice(&(-1i32).to_le_bytes()); // buttonID
-        // center 故意填一个「绝不可能等于 w/2」的值，用来证明它不参与几何
+                                                     // center 故意填一个「绝不可能等于 w/2」的值，用来证明它不参与几何
         b.extend_from_slice(&(7i32).to_le_bytes());
         b.extend_from_slice(&(9i32).to_le_bytes());
     }
@@ -172,7 +172,10 @@ fn center_xy_never_affects_the_target_rect() {
     // build() 把所有对象的 center 都写成 (7, 9) —— 绝不可能等于 w/2。
     // 若实现里偷偷用 center 算位置，这条会立刻炸。
     let rat = build(&[Obj::plain("a.t32").at(100, 200)]);
-    assert_eq!((rat.objects()[0].center_x, rat.objects()[0].center_y), (7, 9));
+    assert_eq!(
+        (rat.objects()[0].center_x, rat.objects()[0].center_y),
+        (7, 9)
+    );
     let q = plan_quads(&rat, 0, |_| Some((640, 480)));
     assert_eq!(q[0].dest, Rect::new(100, 200, 640, 480));
 }

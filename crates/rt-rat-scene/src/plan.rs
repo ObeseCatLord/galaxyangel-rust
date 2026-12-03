@@ -198,4 +198,3 @@ pub fn plan_frame(rat: &Rat, t: u32, textures: &TextureTable) -> ScenePlan {
         quads,
     }
 }
-
