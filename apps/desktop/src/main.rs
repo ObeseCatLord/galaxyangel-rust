@@ -36,6 +36,7 @@ mod assets_source;
 mod cli;
 mod modes;
 mod resource_index;
+mod speakers;
 mod ui_layout;
 
 use std::process::ExitCode;

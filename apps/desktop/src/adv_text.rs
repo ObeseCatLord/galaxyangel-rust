@@ -45,6 +45,23 @@ const DRAW_SCALE: f32 = 1.0;
 /// 返回的 [`Canvas`] 的 `pixels` 是 RGBA8（非预乘 alpha），
 /// 可直接作为纹理上传。
 pub fn render_adv_layer(font: &SystemFont, state: &AdvState) -> Canvas {
+    render_adv_layer_with(font, state, None)
+}
+
+/// 带说话人名表的版本。
+///
+/// `speakers` 为 `None` 时退回 `#n` 占位（旧行为）；
+/// 传了名表就显示真实人名（例如 `#2` → 「梅尔优」）。
+///
+/// # 为什么做成参数而不是全局状态
+///
+/// 名表来自 `adv_sys.tbl`，是**数据**。做成参数让无 GPU／无资源的
+/// 测试也能跑（传 `None`），不必为了画一行字去读容器。
+pub fn render_adv_layer_with(
+    font: &SystemFont,
+    state: &AdvState,
+    speakers: Option<&crate::speakers::SpeakerNames>,
+) -> Canvas {
     let mut canvas = Canvas::new(SCREEN_WIDTH, SCREEN_HEIGHT);
 
     if state.finished {
@@ -76,7 +93,7 @@ pub fn render_adv_layer(font: &SystemFont, state: &AdvState) -> Canvas {
 
     // 说话人名字：原版在 (172, 349)
     if let Some(n) = state.speaker {
-        let name = speaker_name(n);
+        let name = speaker_name(n, speakers);
         let name_lines = layout::wrap(&name, layout::LINE_BYTES);
         render::draw_lines(
             &mut canvas,
@@ -94,11 +111,21 @@ pub fn render_adv_layer(font: &SystemFont, state: &AdvState) -> Canvas {
 
 /// 说话人编号 → 显示名。
 ///
-/// ⚠ 现在只有编号到名字的**占位**实现：真实人名表还没解出来。
-/// 在解出之前显示 `#n`，让"编号确实传进来了"这件事可见，
+/// # 数据来源（2026-12-03 解出）
+///
+/// `ga_base.tbl:BASE.ADV_SYS` → `adv_sys.tbl` 的 `SPEAKER` 段，70 条。
+/// 键是 3 位十进制字符串，值是 GBK 人名。见 [`crate::speakers`]。
+///
+/// # 为什么保留占位分支
+///
+/// 名表可能缺号（脚本里出现了表里没有的编号）。这时显示 `#n`
+/// 比显示空白好 —— 至少能看出"编号确实传进来了"，
 /// 而不是伪造一个名字（章程第二条：宁可交白卷也不要猜）。
-fn speaker_name(n: u32) -> String {
-    format!("#{n}")
+fn speaker_name(n: u32, speakers: Option<&crate::speakers::SpeakerNames>) -> String {
+    match speakers {
+        Some(sp) => sp.get_or_placeholder(n),
+        None => format!("#{n}"),
+    }
 }
 
 /// 游戏的四个模式（负责人说明，见 `docs/21-游戏模式与状态机.md`）。
@@ -121,10 +148,17 @@ pub enum GameMode {
 impl GameMode {
     /// 该模式下常驻显示的 UI 窗口键。
     ///
-    /// # ⚠ 这张表仍是**推测**，不是从原版代码里读出来的
+    /// # ⚠ [D] 未逆向：这张表是**观察推测**，不是原版逻辑
     ///
-    /// TODO(lead): 正确做法是在 `Iks2DGrp.dll` / 主 exe 里找到原版的
-    /// 「现在该显示哪些对象」函数，照实现。线索见 `docs/22-UI分层细化.md` §7.1。
+    /// 按 `docs/00` 第二条之三的分类，本函数整体是 **D 级**：
+    /// 原版「现在该显示哪些窗口」的判定逻辑还没找到，所以这里的
+    /// 映射是**根据负责人描述 + 资源观察**推出来的，不是照抄。
+    ///
+    /// 已登记在 `docs/27-逆向缺口.md` 的 **D2**。
+    /// 正解：找 `AdvUi_CreateWindows`(0x40ED80) 的调用方，
+    /// 看各模式分别建了哪些窗口。线索见 `docs/22-UI分层细化.md` §7.1。
+    ///
+    /// **在 D2 清掉之前，不要把这个函数当成权威。**
     ///
     /// # 各窗口是什么（已用 `--dump-window` 逐张看过资源）
     ///
