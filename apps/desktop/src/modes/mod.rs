@@ -1,0 +1,74 @@
+//! 七个互斥入口的实现，一个子模块一个。
+//!
+//! ```text
+//! cli::Action           动作                本目录里的入口
+//! ─────────────────────────────────────────────────────────────
+//! Help                  打印帮助            cli::print_help（在 cli.rs）
+//! Headless              --headless [--ui]   headless::headless
+//! DumpWindow            --dump-window KEY   dump::dump_window
+//! Adv                   --adv               adv::windowed_adv
+//! Ui                    --ui                ui::windowed_ui
+//! Default               (无参数)            plain::windowed
+//! ```
+//!
+//! # 为什么分文件
+//!
+//! main.rs 曾经 933 行、7 个模式挤在一起，加第 8 个模式（`docs/21` 规划的
+//! Battle / Cutscene）就要破 1200 行。现在每个模式的实现与它自己的注释、
+//! 失败提示、验收串都待在自己文件里，加模式不再动别人的代码。
+//!
+//! # 本模块负责
+//!
+//! * 声明各模式子模块
+//! * 放**跨两个以上模式**共用的东西（[`TALK_WIN`]、[`load_windows`]、
+//!   [`report_load_error`]）—— 只被一个模式用的辅助函数留在那个模式自己的文件里，
+//!   这里绝不重复实现一份
+//!
+//! # 本模块不负责
+//!
+//! * 命令行解析（在 `cli.rs`）
+//! * 顶层分派（在 `main.rs` 的 `main()`）
+//! * 容器/表/贴图/字体/GPU 的任何实际解析（各 `crates/*` 负责，见 `docs/14` §2）
+
+pub(crate) mod adv;
+pub(crate) mod dump;
+pub(crate) mod headless;
+pub(crate) mod plain;
+pub(crate) mod ui;
+
+use crate::assets::LoadError;
+use crate::ui_layout::{self, DrawOrder, UiError, UiLoadReport};
+
+/// 阶段 1/3 的验收贴图：ADV 正文框（`docs/11` §6.2，实测 504×134 @ (122,341)）。
+///
+/// 被三个模式共用（`headless` 单贴图验收 / `plain` 默认窗口 / `cli` 的帮助文本），
+/// 所以放在这里而不是某个具体模式里。
+pub(crate) const TALK_WIN: &str = "pawwin.t32";
+
+/// 按绘制策略取窗口清单。
+///
+/// `Layered` 走 [`ui_layout::decode_windows`]（最常用那条入口），
+/// `Priority` 才走带参数的版本，这样默认路径不会因为多一个参数而绕开公开 API。
+///
+/// 四个模式共用（`headless` 的 `--ui` / `ui` / `dump` / `adv`），所以留在本文件。
+pub(crate) fn load_windows(order: DrawOrder) -> Result<UiLoadReport, UiError> {
+    let dir = fmt_hub::data_dir();
+    match order {
+        DrawOrder::Layered => ui_layout::decode_windows(&dir),
+        DrawOrder::Priority => ui_layout::decode_windows_ordered(&dir, order),
+    }
+}
+
+/// 加载失败时给出可操作的提示，而不是一句 Debug。
+///
+/// `headless` 与 `plain` 共用（两者都要读同一张 `pawwin.t32`）。
+pub(crate) fn report_load_error(e: &LoadError, name: &str) {
+    match e {
+        LoadError::NotFound { dir, .. } => {
+            eprintln!("找不到 {name}：{e}");
+            eprintln!("  检查目录是否存在，且里面有 gadat030/031/032/041/042.pak");
+            eprintln!("  当前目录: {}", dir.display());
+        }
+        LoadError::Chain(_) => eprintln!("加载失败：{e}"),
+    }
+}

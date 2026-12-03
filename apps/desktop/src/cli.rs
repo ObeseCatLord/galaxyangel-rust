@@ -1,0 +1,167 @@
+//! 命令行解析 —— **整个程序里唯一读 `std::env::args()` 的地方**。
+//!
+//! 7 个入口互斥，优先级（先命中先返回）：
+//!
+//! | 交换式 | 动作 | 入口函数 |
+//! |---|---|---|
+//! | `-h` / `--help` | [`Action::Help`] | [`print_help`] |
+//! | `--headless`（±`--ui`） | [`Action::Headless`] | [`crate::modes::headless::headless`] |
+//! | `--dump-window KEY` | [`Action::DumpWindow`] | [`crate::modes::dump::dump_window`] |
+//! | `--adv`（±`--script` / `--mode`） | [`Action::Adv`] | [`crate::modes::adv::windowed_adv`] |
+//! | `--ui` | [`Action::Ui`] | [`crate::modes::ui::windowed_ui`] |
+//! | （无参数） | [`Action::Default`] | [`crate::modes::plain::windowed`] |
+//!
+//! # 本模块负责
+//!
+//! * 把 `Vec<String>` 解析成 [`Cli`]（一个结构体，不各模式各写一遍 `args.iter()`）
+//! * 帮助文本 [`print_help`] —— 与 [`Cli`] 放同一文件，避免「实现加了开关、help 忘了写」
+//!   这类漂移（`docs/AUDIT-可维护性.md` M14）
+//!
+//! # 本模块不负责
+//!
+//! * 任何模式的执行、资源加载、开窗 —— 它只产出「要做什么」
+//! * 参数校验以外的错误处理（例如资源缺失由各模式的 `LoadError` 负责）
+//!
+//! 与其它模式一样，这里**不加 clap 等外部依赖**（项目零外部依赖）。
+
+use rt_gfx::{SCREEN_HEIGHT, SCREEN_WIDTH};
+
+use crate::adv_text::GameMode;
+use crate::modes::TALK_WIN;
+use crate::ui_layout::DrawOrder;
+
+/// 命令行要求执行的**唯一**动作。
+///
+/// 7 个入口互斥，所以用枚举而不是「一堆 bool」；`DumpWindow` 自带键值，
+/// 免得多出一个「只有 dump 用得上」的空字段。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Action {
+    /// `-h` / `--help`：打印帮助后退出。
+    Help,
+    /// `--headless`（可带 `--ui`）：不开窗，只验资源链路。
+    Headless,
+    /// `--dump-window KEY`：把单个窗口导出成 PNG。
+    DumpWindow(String),
+    /// `--adv`（可带 `--script` / `--mode`）：真脚本 + 真台词。
+    Adv,
+    /// `--ui`：开窗画 10 个窗口。
+    Ui,
+    /// 无参数：开窗只画 `pawwin.t32`。
+    Default,
+}
+
+/// 解析后的命令行。字段语义见各字段注释。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Cli {
+    /// 要执行的动作（互斥，见 [`Action`]）。
+    pub(crate) action: Action,
+    /// `--ui`：**只改变「画什么」，不改变「开不开窗」**。
+    pub(crate) ui: bool,
+    /// `--hide KEY` 可重复：默认全显示（便于验证布局），临时藏几个窗便于对照截图。
+    pub(crate) hide: Vec<String>,
+    /// `--by-priority` 时按 T32 头的 priority 排；默认按 `docs/16 §2` 的固定层次。
+    pub(crate) order: DrawOrder,
+    /// `--adv --script HASH`：显式指定的脚本容器 hash（十六进制）。
+    pub(crate) script: Option<String>,
+    /// `--adv --mode story|shipwalk|battle|cutscene`：游戏模式（默认 story）。
+    pub(crate) mode: GameMode,
+}
+
+impl Cli {
+    /// 解析一次命令行快照（已去掉程序名）。
+    ///
+    /// 返回 `Err` 的唯一情况是 `--dump-window` 后面忘了给键；错误文本由 `main()`
+    /// 原样打到 stderr。
+    pub(crate) fn parse(args: &[String]) -> Result<Self, String> {
+        // `--ui` 只改变「画什么」，不改变「开不开窗」：
+        // `--headless --ui` 打印 10 个窗口的矩形，`--ui` 单独用则开窗画全部窗口。
+        let ui = args.iter().any(|a| a == "--ui");
+        // `--hide KEY` 可重复：默认全显示（便于验证布局），临时藏几个窗便于对照截图。
+        let hide: Vec<String> = args
+            .iter()
+            .zip(args.iter().skip(1))
+            .filter(|(a, _)| a.as_str() == "--hide")
+            .map(|(_, key)| key.clone())
+            .collect();
+        // 默认按 docs/16 §2 的固定层次画；加 `--by-priority` 改成按 T32 头的 priority，
+        // 用来亲眼确认「priority 排序会互相遮挡」这个实测结论。
+        let order = if args.iter().any(|a| a == "--by-priority") {
+            DrawOrder::Priority
+        } else {
+            DrawOrder::Layered
+        };
+        // `--mode story|shipwalk`：游戏有四个模式（docs/21），默认剧情
+        let mode = args
+            .iter()
+            .position(|a| a == "--mode")
+            .and_then(|i| args.get(i + 1))
+            .and_then(|s| GameMode::parse(s))
+            .unwrap_or_default();
+        let script = args
+            .iter()
+            .position(|a| a == "--script")
+            .and_then(|i| args.get(i + 1))
+            .cloned();
+
+        let action = if args.iter().any(|a| a == "--help" || a == "-h") {
+            Action::Help
+        } else if args.iter().any(|a| a == "--headless") {
+            Action::Headless
+        } else if let Some(idx) = args.iter().position(|a| a == "--dump-window") {
+            // `--dump-window KEY`：把单个窗口导出成 PNG（调试用，不开窗）
+            match args.get(idx + 1) {
+                Some(k) => Action::DumpWindow(k.clone()),
+                None => {
+                    return Err("--dump-window 需要一个窗口键，例如 BS_WIN".to_owned());
+                }
+            }
+        } else if args.iter().any(|a| a == "--adv") {
+            // `--adv`：跑真脚本，显示真台词（M3 整合模式）
+            Action::Adv
+        } else if ui {
+            Action::Ui
+        } else {
+            Action::Default
+        };
+
+        Ok(Self {
+            action,
+            ui,
+            hide,
+            order,
+            script,
+            mode,
+        })
+    }
+}
+
+/// 帮助文本。与 [`Cli`] 同文件，开关一改这里就看得见（`docs/AUDIT-可维护性.md` M14）。
+pub(crate) fn print_help() {
+    println!("GA 初代 桌面壳");
+    println!();
+    println!("用法: desktop [选项]");
+    println!();
+    println!("  (无参数)       开 {SCREEN_WIDTH}x{SCREEN_HEIGHT} 窗口，绘制 {TALK_WIN}");
+    println!("  --ui           开窗，按 docs/11 §6.2 绘制全部 10 个 ADV 窗口");
+    println!("  --hide KEY     配合 --ui：隐藏某个窗口（可重复），例如 --hide BS_WIN");
+    println!("  --by-priority  配合 --ui：按 T32 头的 priority 排序绘制（会互相遮挡，仅作对照）");
+    println!("  --headless     不开窗，加载 {TALK_WIN} 并打印尺寸与像素统计");
+    println!("  --headless --ui");
+    println!("                 不开窗，加载全部 10 个窗口并打印实际矩形（含断言核对）");
+    println!("  --dump-window KEY");
+    println!(
+        "                 不开窗，把单个 UI 窗口导出成 PNG（写到 target/window_dump/KEY.png）"
+    );
+    println!("  --adv          开窗，跑真脚本并显示真台词（M3 整合模式）");
+    println!("  --adv --script HASH");
+    println!("                 指定脚本的容器 hash（十六进制）；默认取一份已知的");
+    println!("  --adv --mode story|shipwalk|battle|cutscene");
+    println!("                 游戏模式（默认 story）。不同模式显示不同的 UI 窗口集。");
+    println!("                 story   = 对话框 + 立绘框");
+    println!("                 shipwalk = 再加地点/时间 HUD（舰内游走）");
+    println!("                 battle / cutscene = 窗口集尚未逆向，目前不显示任何常驻窗口");
+    println!("  -h, --help     显示本帮助");
+    println!();
+    println!("窗口模式下按 Esc 退出。");
+    println!("资源目录默认 D:\\ga\\Dat，可用环境变量 GA_DAT_DIR 覆盖。");
+}
