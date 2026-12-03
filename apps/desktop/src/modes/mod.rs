@@ -13,6 +13,9 @@
 //! Default               (无参数)            plain::windowed
 //! ```
 //!
+//! `route` 不是入口，是 [`title`] 与 `--route` 共用的**场景路由表**
+//! （按钮 → 场景类型 → `.rat`），放在这里是因为它不属于任何一个模式。
+//!
 //! # 为什么分文件
 //!
 //! main.rs 曾经 933 行、7 个模式挤在一起，加第 8 个模式（`docs/21` 规划的
@@ -40,6 +43,7 @@ pub(crate) mod dump;
 pub(crate) mod headless;
 pub(crate) mod interactive;
 pub(crate) mod plain;
+pub(crate) mod router;
 pub(crate) mod title;
 pub(crate) mod ui;
 

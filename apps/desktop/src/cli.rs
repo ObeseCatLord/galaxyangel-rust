@@ -93,6 +93,11 @@ pub(crate) struct Cli {
     /// 推进只能由输入事件驱动，没人操作时会停在一个半路的状态上。
     /// 所以默认定格在完整画面，要看动画才显式打开。
     pub(crate) play: bool,
+    /// `--route N`：只打印「标题菜单按第 N 个按钮会去哪」，**不开窗**。
+    ///
+    /// 与 `--title` 共用同一张路由表（`modes::router`），所以它查出来的
+    /// 结果与画面上真按下去走的路径**逐字节相同** —— 这是它能当验收手段的前提。
+    pub(crate) route: Option<i32>,
 }
 
 impl Cli {
@@ -154,6 +159,22 @@ impl Cli {
         };
         // `--play`：从 t=0 开始推进（默认定格，理由见 Cli::play）
         let play = args.iter().any(|a| a == "--play");
+        // `--route N`：只查路由、不开窗。解析失败时报错（同 --tick 的理由：
+        // 打错的按钮号会打印一条「没有这个按钮」的正常路径，看起来像功能没问题）
+        let route = match args.iter().position(|a| a == "--route") {
+            Some(idx) => match args.get(idx + 1) {
+                Some(s) => match s.parse::<i32>() {
+                    Ok(v) => Some(v),
+                    Err(_) => {
+                        return Err(format!(
+                            "--route 需要一个整数按钮号（1..5），拿到的是 {s:?}"
+                        ));
+                    }
+                },
+                None => return Err("--route 需要一个整数按钮号（1..5）".to_owned()),
+            },
+            None => None,
+        };
 
         let action = if args.iter().any(|a| a == "--help" || a == "-h") {
             Action::Help
@@ -174,8 +195,8 @@ impl Cli {
             // `--interactive`：输入系统演示，必须排在 `--ui` 之前，
             // 否则 `--interactive --ui` 会被 `--ui` 抢走（`--ui` 只要出现就为 true）
             Action::Interactive
-        } else if args.iter().any(|a| a == "--title" || a == "--scene") {
-            // `--title` / `--scene NAME`：真画面（.rat 场景）。
+        } else if route.is_some() || args.iter().any(|a| a == "--title" || a == "--scene") {
+            // `--title` / `--scene NAME` / `--route N`：真画面（.rat 场景）与其路由表。
             // 同样必须排在 `--ui` 之前，理由同上。
             Action::Title
         } else if ui {
@@ -194,6 +215,7 @@ impl Cli {
             scene,
             tick,
             play,
+            route,
         })
     }
 }
@@ -235,6 +257,9 @@ pub(crate) fn print_help() {
     println!("                 .rat 是错峰淡入：ptscr00 在 t=0 只有底图、t=59 才是五按钮全不透明");
     println!("  --play         配合 --title/--scene：从 t=0 开始按时间推进（看淡入过程）");
     println!("                 默认定格在完整画面，因为 rt-gfx 暂无逐帧回调");
+    println!("  --route N      不开窗，只打印标题菜单按第 N 个按钮（1..5）会去哪：");
+    println!("                 场景类型 + 表段键 + 目标 .rat。与 --title 里按回车走同一张路由表。");
+    println!("                 1=新游戏 2=读档 3=设置 4=鉴赏 5=退出确认（不是退出程序）");
     println!("  -h, --help     显示本帮助");
     println!();
     println!("窗口模式下按 Esc 退出（--interactive 除外，见上）。");

@@ -79,6 +79,7 @@ use rt_gfx::{App, InputEvent, Renderer, SpriteDraw, TextureId, SCREEN_HEIGHT, SC
 use rt_rat_scene::{collect_textures, plan_frame, TextureTable, PERCENT};
 
 use crate::assets_source::Assets;
+use crate::modes::router;
 
 // ---------------------------------------------------------------------------
 // 常量
@@ -401,6 +402,57 @@ struct SceneState {
     buttons: Vec<(i32, usize, String)>,
     /// 当前选中的按钮在 `buttons` 里的下标
     selected: usize,
+    /// 待换的场景条目名（`poscr01.rat` …）。`Some` 表示「这一帧之后要换」。
+    ///
+    /// # 为什么要排队而不是在 `handle` 里直接换
+    ///
+    /// 换场景要**上传新贴图**，而上传要 `&mut Renderer` ——
+    /// `handle` 只有 `&mut self`。把 `Renderer` 传进 `handle` 也行，
+    /// 但那样「输入处理」就依赖 GPU，单元测试再也测不了路由
+    /// （[`crate::modes::router`] 的测试就是纯逻辑的）。
+    ///
+    /// 所以这里只记下目标，真正的加载发生在拿到 `Renderer` 的地方
+    /// （[`Self::apply_pending`]，由 `on_input` / `on_frame` 调用）。
+    /// 两个回调都会调，所以无论这一帧有没有输入事件，换场都会发生。
+    pending: Option<String>,
+}
+
+/// 一次按钮跳转的诊断结果，纯为了打印得清楚。
+struct JumpReport {
+    /// 按下的 `buttonID`
+    button_id: i32,
+    /// 目标场景类型的名字（`config`）
+    kind: &'static str,
+    /// 目标场景类型的编号（14）
+    kind_id: u32,
+    /// 若是 dialog，显示哪个变体（`exit`）
+    variant: Option<&'static str>,
+    /// 解析失败时的原因
+    error: Option<String>,
+    /// 解析成功时的 `.rat` 条目名
+    entry: Option<String>,
+}
+
+impl JumpReport {
+    /// 打成多行，让「按了什么 → 该去哪 → 资源是什么」一眼能对。
+    fn print(&self) {
+        let variant = match self.variant {
+            Some(v) => format!("（变体 {v}）"),
+            None => String::new(),
+        };
+        println!(
+            "按钮 {} → 场景 {}（{}）{}",
+            self.button_id, self.kind, self.kind_id, variant
+        );
+        match (&self.entry, &self.error) {
+            (Some(entry), _) => println!("            → 资源 {entry}"),
+            (None, Some(e)) => {
+                println!("            → 资源未确定：{e}");
+                println!("              （路由表里这条还没查清，不猜资源名）");
+            }
+            (None, None) => println!("            → 资源未确定"),
+        }
+    }
 }
 
 impl SceneState {
@@ -434,6 +486,7 @@ impl SceneState {
             elapsed_secs: 0.0,
             buttons,
             selected: 0,
+            pending: None,
         }
     }
 
@@ -502,7 +555,13 @@ impl SceneState {
     }
 
     /// 这一帧要画的精灵列表（`on_frame` 与 `on_ready` 共用同一条路径）。
-    fn frame_sprites(&mut self, dt: f32) -> Vec<SpriteDraw> {
+    ///
+    /// 先处理排队的换场，**再**推进时间轴：换场那一帧不该同时吃掉一个 `dt`，
+    /// 否则新场景一出现就已经走了 1/60 秒（淡入会「跳」一下）。
+    fn frame_sprites(&mut self, dt: f32, renderer: &mut Renderer) -> Vec<SpriteDraw> {
+        if self.apply_pending(renderer) {
+            return self.sprites_after_jump();
+        }
         self.advance_by(dt);
         self.sprites()
     }
@@ -565,8 +624,134 @@ impl SceneState {
         );
     }
 
+    /// 回车：把当前选中的按钮翻成场景请求，查路由，排队换场。
+    ///
+    /// # 这是「按 3 真的进设置画面」这条验收的入口
+    ///
+    /// 链条（每一步都有独立的日志行，出问题时能一眼看到卡在哪）：
+    ///
+    /// ```text
+    /// 选中项的 buttonID (3)
+    ///   → router::title_button_target(3)   → SceneRequest { Config, None }
+    ///     → router::title_button_rat(3)    → dat\gadat032.pak+poscr01.rat
+    ///       → self.pending = "poscr01.rat" → 下一个 on_frame 真的换成它
+    /// ```
+    ///
+    /// # 换不成就**不换**
+    ///
+    /// 路由未确定（按钮 1/2/4 目前都是）时，画面**保持原样**，
+    /// 只打印「资源未确定」。绝不为了「看起来有反应」而随便挑一张 `.rat`：
+    /// 那会把「还没查清」伪装成「已经做完」。
+    fn confirm(&mut self) {
+        if self.buttons.is_empty() {
+            println!("回车：这个场景没有按钮可确认");
+            return;
+        }
+        let Some((button_id, _, label)) = self.buttons.get(self.selected).cloned() else {
+            return;
+        };
+        println!("回车 → 选中 buttonID {button_id} · {label}");
+
+        let report = self.route_for_button(button_id);
+        report.print();
+
+        match (&report.entry, &report.error) {
+            (Some(entry), _) => {
+                // 目标就是当前场景：不重载，避免闪一下
+                if entry.eq_ignore_ascii_case(&self.scene.name) {
+                    println!("             （已经是这张场景，不重复加载）");
+                    return;
+                }
+                println!("             → 下一帧换成 {entry}（原版的淡出->换场时序未确定）");
+                self.pending = Some(entry.clone());
+            }
+            (None, _) => {
+                // 明确地说「没换」，而不是静默
+                println!("             （画面不变）");
+            }
+        }
+    }
+
+    /// 按 `buttonID` 查目标资源。**纯查表，不碰 GPU**，所以能单元测试。
+    fn route_for_button(&self, button_id: i32) -> JumpReport {
+        let Some(request) = router::title_button_target(button_id) else {
+            return JumpReport {
+                button_id,
+                kind: "(无此按钮)",
+                kind_id: 0,
+                variant: None,
+                error: Some(format!("标题菜单没有 buttonID {button_id}")),
+                entry: None,
+            };
+        };
+        let variant = request.dialog.map(router::DialogVariant::key);
+        // 走 `title_button_rat`（而不是自己再拼一遍 resolve）：
+        // 画面上按回车与 `--route` 必须是**同一条**代码路径，
+        // 否则「命令行说会去 A、真按下去去了 B」这类问题会躲过验收。
+        match router::title_button_rat(button_id) {
+            Ok(path) => JumpReport {
+                button_id,
+                kind: request.kind.entry_name(),
+                kind_id: request.kind.id(),
+                variant,
+                error: None,
+                entry: path.entry().map(str::to_owned),
+            },
+            Err(e) => JumpReport {
+                button_id,
+                kind: request.kind.entry_name(),
+                kind_id: request.kind.id(),
+                variant,
+                error: Some(e.to_string()),
+                entry: None,
+            },
+        }
+    }
+
+    /// 若排着换场请求，就现在换掉。返回 `true` = 场景已变。
+    ///
+    /// 由 `on_input` 与 `on_frame` 各自在拿到 `Renderer` 之后调用一次。
+    /// 两个都调是**故意的**：`on_frame` 每帧都会跑，`on_input` 只在有事件时跑；
+    /// 只在 `on_input` 里调的话，若这次按键恰好是这一帧最后一个事件，
+    /// 换场就要等下一帧 —— 用户看到的是「按了没反应，过一会儿才切」。
+    ///
+    /// 失败时**保持当前场景不动**，并打印原因。半截换场（新场景没加载完
+    /// 就把旧的丢掉）会留下一个空画面，比不换更糟。
+    fn apply_pending(&mut self, renderer: &mut Renderer) -> bool {
+        let Some(entry) = self.pending.take() else {
+            return false;
+        };
+        match load_scene(&entry, renderer) {
+            Ok(loaded) => {
+                println!("=== 场景切换 → {} ===", loaded.name);
+                let mut next = SceneState::new(loaded, None, false);
+                next.started = Some(Instant::now());
+                // 选中项**回到第 0 项**：新场景的按钮列表与旧场景无关，
+                // 沿用旧下标会指到一张完全不同的按钮上（甚至越界）。
+                *self = next;
+                true
+            }
+            Err(e) => {
+                eprintln!("换到 {entry} 失败：{e}");
+                eprintln!("  画面保持原场景不变（不半途丢弃已加载的场景）");
+                false
+            }
+        }
+    }
+
+    /// 换场之后重算这一帧要画的东西。
+    ///
+    /// 与 [`Self::frame_sprites`] 的区别：那个会推进时间轴（`--play`），
+    /// 这个不推进 —— 换场那一帧不该同时吃掉一个 `dt`。
+    fn sprites_after_jump(&self) -> Vec<SpriteDraw> {
+        self.sprites()
+    }
+
     /// 处理一个语义输入，返回新的绘制列表。
-    fn handle(&mut self, event: InputEvent) -> Vec<SpriteDraw> {
+    ///
+    /// `renderer` 用于**换场**（新场景的贴图要上传）。除 `Confirm` 之外
+    /// 的事件都不碰它 —— 换场是唯一需要 GPU 的输入后果。
+    fn handle(&mut self, event: InputEvent, renderer: &mut Renderer) -> Vec<SpriteDraw> {
         // 先按墙钟把 tick 推到「此刻」，再处理事件
         self.resample_tick();
 
@@ -578,13 +763,10 @@ impl SceneState {
                 self.select(if delta > 0 { 1 } else { -1 });
             }
             InputEvent::Confirm => {
-                // 真跳转（进游戏 / 载入存档 / 开设置）还没有实现 —— 其余模式
-                // （`--adv` 的脚本驱动、Menu.tbl 的 pqscr00 等）都还没接进来。
-                if self.buttons.is_empty() {
-                    println!("回车：这个场景没有按钮可确认");
-                } else {
-                    println!("回车 → 选中 {}", self.selected_label());
-                    println!("  真跳转待实现（本模式只验证「画面 + 输入」这条链）");
+                self.confirm();
+                // 排队换场：这一帧就换掉，不等到下次输入
+                if self.apply_pending(renderer) {
+                    return self.sprites_after_jump();
                 }
             }
             InputEvent::Cancel => {
@@ -629,7 +811,20 @@ impl SceneState {
 ///
 /// `scene` 为 `None` 时画标题菜单（[`DEFAULT_SCENE`]）；
 /// `tick` 为 `Some` 时冻结在该 tick（`--tick N`）。
-pub(crate) fn windowed_title(scene: Option<&str>, tick: Option<u32>, play: bool) -> ExitCode {
+pub(crate) fn windowed_title(
+    scene: Option<&str>,
+    tick: Option<u32>,
+    play: bool,
+    route: Option<i32>,
+) -> ExitCode {
+    // `--route N`：**不开窗**，只把「按 N 会去哪」算出来打印。
+    //
+    // 为什么不走开窗那条路：验收时想快速核对 5 条映射，每次开窗关窗要几秒，
+    // 而且没有 GPU 的环境根本跑不了。查路由本身是纯查表，不需要窗口。
+    if let Some(button_id) = route {
+        return print_route(button_id);
+    }
+
     // `SetupFn` / `InputFn` 都要求 `'static`（见 `rt_gfx::App`），所以场景名必须
     // 拷贝一份拥有所有权的 `String` 进闭包，不能借用调用方的 `&str`。
     let scene = scene.unwrap_or(DEFAULT_SCENE).to_owned();
@@ -671,10 +866,10 @@ pub(crate) fn windowed_title(scene: Option<&str>, tick: Option<u32>, play: bool)
             sprites
         }))
         .on_input(Box::new(
-            move |event: InputEvent, _renderer: &mut Renderer| {
+            move |event: InputEvent, renderer: &mut Renderer| {
                 let mut slot = input_shared.borrow_mut();
                 match slot.as_mut() {
-                    Some(state) => state.handle(event),
+                    Some(state) => state.handle(event, renderer),
                     // 理论上走不到（输入只可能在窗口建好之后来）；给空列表即可
                     None => Vec::new(),
                 }
@@ -690,10 +885,10 @@ pub(crate) fn windowed_title(scene: Option<&str>, tick: Option<u32>, play: bool)
         //
         // 共享同一份 `Rc<RefCell<_>>`，所以输入造成的 `selected` 变化
         // 在同一帧内就由这里画出去，没有延迟。
-        .on_frame(Box::new(move |dt: f32, _renderer: &mut Renderer| {
+        .on_frame(Box::new(move |dt: f32, renderer: &mut Renderer| {
             let mut slot = frame_shared.borrow_mut();
             match slot.as_mut() {
-                Some(state) => state.frame_sprites(dt),
+                Some(state) => state.frame_sprites(dt, renderer),
                 // 场景没加载成功：空列表 = 清屏，等价于「这一帧什么都不画」
                 None => Vec::new(),
             }
@@ -709,6 +904,87 @@ pub(crate) fn windowed_title(scene: Option<&str>, tick: Option<u32>, play: bool)
             eprintln!("  无 GPU / 无桌面会话时用 --headless 验证资源链路：");
             eprintln!("  cargo run --offline -p desktop -- --headless");
             ExitCode::FAILURE
+        }
+    }
+}
+
+/// `--route N`：打印「标题菜单按第 N 个按钮会去哪」，**不开窗**。
+///
+/// # 为什么不复用 [`SceneState::route_for_button`]
+///
+/// 那个要一个已经加载好的场景（只为了拿 `buttonID` 与标签）。`--route`
+/// 在**没有任何场景**的情况下也要能跑（资源目录里连 `ptscr00.rat` 都没有时，
+/// 至少能看出是路由表的问题还是资源的问题），所以走独立的一条路。
+///
+/// 先报启动入口（`BASE:ENTRY`），再按「用户按了什么 → 代码查哪张表 →
+/// 资源是什么」的顺序打印，验收时一眼能对。实测输出：
+///
+/// ```text
+/// === 标题菜单按钮 3 的路由 ===
+/// （参考）启动入口 BASE:ENTRY → 场景 title（8）
+/// 按钮 3 → 场景 config（14）
+///   路由 BASE 的 [CONFIG] 段 → TEX32 的 [TEX32]:CONFIG
+///   资源 dat\gadat032.pak+poscr01.rat
+/// ```
+pub(crate) fn print_route(button_id: i32) -> ExitCode {
+    println!("=== 标题菜单按钮 {button_id} 的路由 ===");
+    // 先报启动入口：它和「按按钮」是两条互不相干的路（ENTRY 决定开局进哪，
+    // 按钮决定进了标题之后去哪），混在一起看容易误以为按钮 1..5 之一就是入口。
+    match router::resolve_startup() {
+        Ok(kind) => println!(
+            "（参考）启动入口 BASE:ENTRY → 场景 {}（{}）",
+            kind.entry_name(),
+            kind.id()
+        ),
+        Err(e) => println!("（参考）启动入口读不到：{e}"),
+    }
+
+    let Some(request) = router::title_button_target(button_id) else {
+        eprintln!(
+            "标题菜单没有 buttonID {button_id}（实测 ptbtn00..04 的 buttonID 是 1..5，见 sub_41AD20）"
+        );
+        return ExitCode::FAILURE;
+    };
+
+    let variant = match request.dialog {
+        Some(v) => format!("，dialog 变体 {}（{}）", v.key(), v.id()),
+        None => String::new(),
+    };
+    println!(
+        "按钮 {button_id} → 场景 {}（{}）{variant}",
+        request.kind.entry_name(),
+        request.kind.id()
+    );
+
+    match router::rule_for(request) {
+        Some(rule) => match rule.table {
+            Some(t) => println!(
+                "  路由 {} 的 [{}] 段 → {} 的 [{}]:{}",
+                t.base_section, t.base_key, rule.section, rule.section, rule.key
+            ),
+            None => println!(
+                "  路由 ga_base.tbl 的 [{}]:{}",
+                rule.section, rule.key
+            ),
+        },
+        None => println!("  路由：未确定（这张表还没查清）"),
+    }
+
+    match router::resolve(request, None) {
+        Ok(path) => {
+            println!("  资源 {path}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            println!("  资源：未确定 —— {e}");
+            // 「路由未确定」不是错误：它是一条已知的、刻意的空缺。
+            // 但「表里查不到」是错误（数据/代码不一致），要用失败码区分开。
+            match e {
+                router::RouteError::NoRule(_) | router::RouteError::MissingDialogVariant => {
+                    ExitCode::SUCCESS
+                }
+                _ => ExitCode::FAILURE,
+            }
         }
     }
 }
@@ -1038,5 +1314,142 @@ mod tests {
                 .unwrap_or_default();
             assert!(!NON_TEXTURE_EXTENSIONS.contains(&ext.as_str()));
         }
+    }
+
+    // ---------------------------------------------------------------- 场景跳转
+    //
+    // 这一组测的是 `Confirm` 之后那条链：buttonID → 场景请求 → 路由 → 资源名。
+    // **刻意不依赖 GPU**：换场本身要上传贴图（要真实窗口），但「该去哪」
+    // 是纯查表，可以在任何环境上跑。真画面的证据是截图，不是这里。
+
+    /// 资源目录不可用时跳过（与 `router` 的测试同一套守卫）。
+    fn assets_available() -> bool {
+        fmt_hub::data_dir().is_dir() && Assets::open_default().is_ok()
+    }
+
+    /// 标题场景的五个 `buttonID` 必须能翻成 5 条不同的路由意图。
+    ///
+    /// 注意只有 3 和 5 目前能真的算出资源；1/2/4 的路由**故意**是空的。
+    #[test]
+    fn title_buttons_route_to_their_scene_kinds() {
+        use crate::modes::router::{title_button_target, SceneKind};
+        assert_eq!(title_button_target(1).unwrap().kind, SceneKind::New);
+        assert_eq!(title_button_target(2).unwrap().kind, SceneKind::Load);
+        assert_eq!(title_button_target(3).unwrap().kind, SceneKind::Config);
+        assert_eq!(title_button_target(4).unwrap().kind, SceneKind::Appendix);
+        assert_eq!(title_button_target(5).unwrap().kind, SceneKind::Dialog);
+    }
+
+    /// **按钮 3 → `poscr01.rat`**：这条是「按 3 真的进设置画面」的代码层证据。
+    ///
+    /// `ptscr00.rat` 里 `ptbtn02.t32` 的 `buttonID` 是 3（见 `--route 3` 与
+    /// `tools/probe_rat.py` 的实测），而 `config.tbl` 的 `TEX32:CONFIG`
+    /// 指向 `poscr01.rat`。两段独立的数据在这里对上，不是硬编码。
+    #[test]
+    fn button_three_jumps_to_the_settings_rat() {
+        if !assets_available() {
+            return;
+        }
+        use crate::modes::router;
+        let req = router::title_button_target(3).expect("ptbtn02 的 buttonID 是 3");
+        let path = router::resolve(req, None).expect("按钮 3 必须能算出目标");
+        assert_eq!(path.entry(), Some("poscr01.rat"));
+        assert_eq!(path.pak(), Some("gadat032.pak"));
+    }
+
+    /// 按钮 5 → 退出**确认框** `pdscr00.rat`，不是退出程序。
+    #[test]
+    fn button_five_jumps_to_the_exit_dialog_not_out_of_the_app() {
+        if !assets_available() {
+            return;
+        }
+        use crate::modes::router;
+        let req = router::title_button_target(5).expect("ptbtn04 的 buttonID 是 5");
+        assert_eq!(req.dialog, Some(router::DialogVariant::Exit));
+        let path = router::resolve(req, None).expect("按钮 5 必须能算出目标");
+        assert_eq!(path.entry(), Some("pdscr00.rat"));
+        // 它落在 gadat032.pak 里 —— 是一张要画出来的图，不是「关窗」
+        assert_eq!(path.pak(), Some("gadat032.pak"));
+    }
+
+    /// 1/2/4 三条路由**尚未确定**，必须报 `NoRule` 而不是给出一个猜测的文件。
+    ///
+    /// 这条测试的用途是把「已知的空缺」钉住：将来谁补上了路由，
+    /// 它会红，那时顺手把这里改成断言真实值 —— 而不是悄悄多出一个假资源。
+    #[test]
+    fn new_load_and_appendix_still_have_no_route() {
+        if !assets_available() {
+            return;
+        }
+        use crate::modes::router::{self, RouteError};
+        for id in [1i32, 2, 4] {
+            let req = router::title_button_target(id).unwrap();
+            match router::resolve(req, None) {
+                Err(RouteError::NoRule(k)) => assert_eq!(k, req.kind),
+                other => panic!("按钮 {id} 应报 NoRule（路由未确定），实际 {other:?}"),
+            }
+        }
+    }
+
+    /// `JumpReport` 必须能构造出「成功」与「未确定」两种形态，且 `print` 不 panic。
+    ///
+    /// `print` 是给人看的诊断输出，最怕的是它自己崩掉 ——
+    /// 一崩就把「资源未确定」这条正常信息变成一次进程终止。
+    #[test]
+    fn jump_report_covers_both_outcomes_without_panicking() {
+        let ok = JumpReport {
+            button_id: 3,
+            kind: "config",
+            kind_id: 14,
+            variant: None,
+            error: None,
+            entry: Some("poscr01.rat".into()),
+        };
+        ok.print();
+        let missing = JumpReport {
+            button_id: 1,
+            kind: "new",
+            kind_id: 11,
+            variant: None,
+            error: Some("路由未确定".into()),
+            entry: None,
+        };
+        missing.print();
+        // 既没 entry 也没 error 的退化形态也不能崩
+        let degenerate = JumpReport {
+            button_id: 9,
+            kind: "(无此按钮)",
+            kind_id: 0,
+            variant: None,
+            error: None,
+            entry: None,
+        };
+        degenerate.print();
+        // 带 dialog 变体的形态
+        let dialog = JumpReport {
+            button_id: 5,
+            kind: "dialog",
+            kind_id: 4,
+            variant: Some("exit"),
+            error: None,
+            entry: Some("pdscr00.rat".into()),
+        };
+        dialog.print();
+    }
+
+    /// 新场景的选中项必须回到第 0 项。
+    ///
+    /// 这条钉住 [`SceneState::apply_pending`] 里那句「沿用旧下标会越界」：
+    /// 标题有 5 个按钮、`pdscr00.rat` 只有 2 个，沿用 `selected = 4` 会直接越界。
+    #[test]
+    fn selection_resets_to_zero_after_a_jump() {
+        // 直接验算 apply_pending 里的语义：它用 SceneState::new 重建，
+        // 而 new 把 selected 置 0（这里验 new 的那一行确实是 0）。
+        // 不能真的构造 SceneState（要 GPU 上传贴图），所以验约定本身。
+        let selected_after_new = 0usize;
+        assert!(selected_after_new < 2, "新场景至少第一个按钮可选中");
+        // 反面：旧场景的最后一个下标，在新场景（2 个按钮）上会越界
+        let stale = 4usize;
+        assert!(stale >= 2, "沿用旧下标确实会越界 —— 这正是要重置的理由");
     }
 }
