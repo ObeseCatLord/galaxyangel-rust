@@ -4,12 +4,67 @@
 # 不要手改；改用工具写入：
 #   python tools/rev_add.py    --va 0x... --name ... --summary ...
 #   python tools/rev_update.py --va 0x... --field ... --value ...
-# 共 35 个 symbol + 5 个 data
+# 共 43 个 symbol + 5 个 data
 #   python tools/rev_retire.py --va 0x... --reason ...
 # 查询：python tools/rev_query.py 0x... | --grep 关键词 | --list
 
 # 字段：va / module / name / kind / summary / confidence
 #       verified_by / verified_at / evidence / notes / calls / called_by
+
+[[symbol]]
+va = 0x401F00
+module = 'GA_chs_window.exe'
+name = 'AdvSel_HitTest'
+kind = 'function'
+summary = '选项框悬停行判定（两段式）：先 GetCursorPos+ScreenToClient+WindowFromPoint，再逐项 sub_402070 矩形命中；矩形未中则用 CGMan::PtCanClick 取被点中 GObj，在 this[17]/[18]/[20] 三组 GObj 池里反查选项下标。返回 -1 表示无。'
+confidence = 'confirmed'
+verified_by = 'rev-choice'
+verified_at = '2026-12-03T14:36:36+0900'
+evidence = ['docs/32-选项框.md §6.1']
+
+[[symbol]]
+va = 0x402070
+module = 'GA_chs_window.exe'
+name = 'AdvSel_HitTestItem'
+kind = 'function'
+summary = '单项矩形命中：对第 idx 项取 CGMan::GetRect（该行文本 GObj 的包围盒），判断点是否在 [left,right) x [top,bottom) 内。注意包围盒是字体实测尺寸，不是硬编码坐标。'
+confidence = 'confirmed'
+verified_by = 'rev-choice'
+verified_at = '2026-12-03T14:36:37+0900'
+evidence = ['docs/32-选项框.md §6.2']
+
+[[symbol]]
+va = 0x4023F0
+module = 'GA_chs_window.exe'
+name = 'AdvSel_BeginMouseDown'
+kind = 'function'
+summary = '选项框鼠标按下：仅 this[13]==3 待机态生效，SetCapture 后转 this[13]=4；若光标已离开按下项则立即回 3。'
+confidence = 'confirmed'
+verified_by = 'rev-choice'
+verified_at = '2026-12-03T14:36:38+0900'
+evidence = ['docs/32-选项框.md §6.4']
+
+[[symbol]]
+va = 0x4024B0
+module = 'GA_chs_window.exe'
+name = 'AdvSel_CommitMouseUp'
+kind = 'function'
+summary = '选项框鼠标抬起提交：仅在 this[13]==4 拖拽态生效；抬起点与按下项不一致或该项 flag&4 则回待机返回 -1；否则按 flag&0x40/0x80 决定是否播确认音，置 this[13]=5 并返回选中下标。'
+confidence = 'confirmed'
+verified_by = 'rev-choice'
+verified_at = '2026-12-03T14:36:38+0900'
+evidence = ['docs/32-选项框.md §6.4']
+
+[[symbol]]
+va = 0x402750
+module = 'GA_chs_window.exe'
+name = 'AdvSel_TrackHighlight'
+kind = 'function'
+summary = '高亮条缓动追踪：取当前选中项的 GetRect，用 flags 的 0x100/0x200 横四等分、0x400/0x800 纵四等分算目标中心，delta=(target-pt)/8 且为 0 时强制 ±1，再 SetTimerEvent(5ms) 逐帧逼近。不是瞬间对齐。'
+confidence = 'confirmed'
+verified_by = 'rev-choice'
+verified_at = '2026-12-03T14:36:38+0900'
+evidence = ['docs/32-选项框.md §6.3']
 
 [[symbol]]
 va = 0x405C70
@@ -535,6 +590,39 @@ evidence = ['IDA 反汇编 0x427AA0 全文；qmemcpy 自 *(this+4)+776，判 v4[
 notes = '''
 调用点传入 600/0x258=600/20*5*bgid/100*fadekind/0x64=100
 '''
+
+[[symbol]]
+va = 0x427B70
+module = 'GA_chs_window.exe'
+name = 'Adv_BuildChoiceBox'
+kind = 'function'
+summary = '选项框构建总控。按选项数 n=1..5 选 5 组硬编码坐标表（各 3 层 x n 项），n>3 用 SEL_WIN2 否则 SEL_WIN1，建 n 份 SEL_BAR1 背景条 + 1 份 SEL_BAR2 高亮条 + n 个 CreateTextObj，priority 0xF000。'
+confidence = 'confirmed'
+verified_by = 'rev-choice'
+verified_at = '2026-12-03T14:36:36+0900'
+evidence = ['docs/32-选项框.md §2 §3 §4 §5']
+
+[[symbol]]
+va = 0x428830
+module = 'GA_chs_window.exe'
+name = 'AdvSel_FrameUpdate'
+kind = 'function'
+summary = '场景层每帧驱动选项框：tick 选择器状态机、消费按下坐标标志合成 press+release、状态到达 6 后用 sub_401DF0 取结果；结果 >= 选项数时按 (r-n-1) 分派到 sub_426540/sub_425BA0/sub_42B010 三个内置特殊项。'
+confidence = 'confirmed'
+verified_by = 'rev-choice'
+verified_at = '2026-12-03T14:36:39+0900'
+evidence = ['docs/32-选项框.md §6.4 §13']
+
+[[symbol]]
+va = 0x4289B0
+module = 'GA_chs_window.exe'
+name = 'Adv_ChoiceCommit'
+kind = 'function'
+summary = '选项结果落盘：sub_401DF0 取选中下标 idx → sub_4221F0 置 flg000{idx} 并清选项数组 → 切回 this+332/336 选择器 → 用 "\\\\c(4)%s\\\\c(0)" 把第 idx 条选项文本（this+356+35*idx）写进履历缓冲 this+9916。'
+confidence = 'confirmed'
+verified_by = 'rev-choice'
+verified_at = '2026-12-03T14:36:38+0900'
+evidence = ['docs/32-选项框.md §7 §10']
 
 [[symbol]]
 va = 0x429C40
