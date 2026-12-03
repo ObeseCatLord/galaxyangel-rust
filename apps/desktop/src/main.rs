@@ -15,6 +15,7 @@
 //! | `--dump-window KEY` | [`modes::dump::dump_window`] |
 //! | `--adv`（±`--script` / `--mode`） | [`modes::adv::windowed_adv`] |
 //! | `--interactive`（±`--hide`） | [`modes::interactive::windowed_interactive`] |
+//! | `--title` / `--scene`（±`--tick`） | [`modes::title::windowed_title`] |
 //! | `--ui`（±`--hide` / `--by-priority`） | [`modes::ui::windowed_ui`] |
 //! | （无参数） | [`modes::plain::windowed`] |
 //!
@@ -64,6 +65,7 @@ fn main() -> ExitCode {
         Action::DumpWindow(key) => modes::dump::dump_window(&key),
         Action::Adv => modes::adv::windowed_adv(cli.script.as_deref(), cli.mode),
         Action::Interactive => modes::interactive::windowed_interactive(&cli.hide, cli.order),
+        Action::Title => modes::title::windowed_title(cli.scene.as_deref(), cli.tick, cli.play),
         Action::Ui => modes::ui::windowed_ui(&cli.hide, cli.order),
         Action::Default => modes::plain::windowed(),
     }

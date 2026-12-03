@@ -9,12 +9,14 @@
 //! | `--dump-window KEY` | [`Action::DumpWindow`] | [`crate::modes::dump::dump_window`] |
 //! | `--adv`（±`--script` / `--mode`） | [`Action::Adv`] | [`crate::modes::adv::windowed_adv`] |
 //! | `--interactive`（±`--hide`） | [`Action::Interactive`] | [`crate::modes::interactive::windowed_interactive`] |
+//! | `--title` / `--scene NAME`（±`--tick N`） | [`Action::Title`] | [`crate::modes::title::windowed_title`] |
 //! | `--ui` | [`Action::Ui`] | [`crate::modes::ui::windowed_ui`] |
 //! | （无参数） | [`Action::Default`] | [`crate::modes::plain::windowed`] |
 //!
-//! `--interactive` 必须排在 `--ui` **之前**判断：`ui` 这个 bool 只要求
+//! `--interactive` 与 `--title` 都必须排在 `--ui` **之前**判断：`ui` 这个 bool 只要求
 //! 「`--ui` 出现过」，所以 `--interactive --ui` 这种组合得先被
 //! `--interactive` 拦下，否则用户点名的模式会被静默换成静态版。
+//! `--title` 同理 —— 它自己就是一张全屏画面，和 `--ui` 的 10 个窗口没有关系。
 //!
 //! # 本模块负责
 //!
@@ -51,6 +53,8 @@ pub(crate) enum Action {
     Adv,
     /// `--interactive`：开窗画 10 个窗口，键鼠可改画面（输入系统验收）。
     Interactive,
+    /// `--title` / `--scene NAME`：开窗画一张 `.rat` 场景（默认标题菜单）。
+    Title,
     /// `--ui`：开窗画 10 个窗口。
     Ui,
     /// 无参数：开窗只画 `pawwin.t32`。
@@ -72,6 +76,23 @@ pub(crate) struct Cli {
     pub(crate) script: Option<String>,
     /// `--adv --mode story|shipwalk|battle|cutscene`：游戏模式（默认 story）。
     pub(crate) mode: GameMode,
+    /// `--title --scene NAME`：要画哪张 `.rat`。`None` = 标题菜单 `ptscr00.rat`。
+    ///
+    /// 留 `None` 而不是在这里填默认名：默认名属于「标题模式自己知道的事」
+    /// （它还知道那张图的定格 tick 是 59），放 `title.rs` 里才是一处定义。
+    pub(crate) scene: Option<String>,
+    /// `--title --tick N`：冻结在该 tick。`None` = 用场景自己的定格时刻。
+    ///
+    /// `.rat` 的错峰淡入让「t 选错」成为最容易踩的坑
+    /// （`ptscr00` 在 t=0 只有底图、t=59 才是五按钮全不透明），
+    /// 所以给一个能**手工钉住** t 的开关，方便逐帧核对。
+    pub(crate) tick: Option<u32>,
+    /// `--title --play`：从 t=0 开始按墙钟推进到定格 tick（看淡入过程）。
+    ///
+    /// 默认**不推进**：`rt-gfx` 没有逐帧回调（见 `modes::title` 模块文档），
+    /// 推进只能由输入事件驱动，没人操作时会停在一个半路的状态上。
+    /// 所以默认定格在完整画面，要看动画才显式打开。
+    pub(crate) play: bool,
 }
 
 impl Cli {
@@ -109,6 +130,30 @@ impl Cli {
             .position(|a| a == "--script")
             .and_then(|i| args.get(i + 1))
             .cloned();
+        // `--scene NAME`：任意 `.rat` 场景（暂停菜单 / 设置界面 / 章节图）
+        let scene = args
+            .iter()
+            .position(|a| a == "--scene")
+            .and_then(|i| args.get(i + 1))
+            .cloned();
+        // `--tick N`：冻结时刻。解析失败时**报错而不是静默忽略**：
+        // 一个打错的 tick 会让画面停在淡入中途，而「少按钮」看起来太像解析 bug。
+        let tick = match args.iter().position(|a| a == "--tick") {
+            Some(idx) => match args.get(idx + 1) {
+                Some(s) => match s.parse::<u32>() {
+                    Ok(v) => Some(v),
+                    Err(_) => {
+                        return Err(format!(
+                            "--tick 需要一个非负整数（tick 数），拿到的是 {s:?}"
+                        ));
+                    }
+                },
+                None => return Err("--tick 需要一个非负整数（tick 数）".to_owned()),
+            },
+            None => None,
+        };
+        // `--play`：从 t=0 开始推进（默认定格，理由见 Cli::play）
+        let play = args.iter().any(|a| a == "--play");
 
         let action = if args.iter().any(|a| a == "--help" || a == "-h") {
             Action::Help
@@ -129,6 +174,10 @@ impl Cli {
             // `--interactive`：输入系统演示，必须排在 `--ui` 之前，
             // 否则 `--interactive --ui` 会被 `--ui` 抢走（`--ui` 只要出现就为 true）
             Action::Interactive
+        } else if args.iter().any(|a| a == "--title" || a == "--scene") {
+            // `--title` / `--scene NAME`：真画面（.rat 场景）。
+            // 同样必须排在 `--ui` 之前，理由同上。
+            Action::Title
         } else if ui {
             Action::Ui
         } else {
@@ -142,6 +191,9 @@ impl Cli {
             order,
             script,
             mode,
+            scene,
+            tick,
+            play,
         })
     }
 }
@@ -174,6 +226,15 @@ pub(crate) fn print_help() {
     println!("  --interactive  开窗画 10 个窗口，键鼠可切换显隐（输入系统演示）");
     println!("                 方向键选题、空格切换、左键点选、右键/Esc 复位；");
     println!("                 本模式 Esc 不退出，关窗按钮退出");
+    println!("  --title        开窗画**真画面**：标题菜单（ptscr00.rat）");
+    println!("                 背景 + 银河天使 logo + 5 个中文按钮；");
+    println!("                 上/下键移动选中、回车打印选中项、Esc 退出");
+    println!("  --scene NAME   配合 --title：画任意 .rat 场景，例如");
+    println!("                 --scene pqscr00.rat（暂停菜单）、--scene poscr01.rat（设置）");
+    println!("  --tick N       配合 --title/--scene：冻结在该 tick（不随时间推进）");
+    println!("                 .rat 是错峰淡入：ptscr00 在 t=0 只有底图、t=59 才是五按钮全不透明");
+    println!("  --play         配合 --title/--scene：从 t=0 开始按时间推进（看淡入过程）");
+    println!("                 默认定格在完整画面，因为 rt-gfx 暂无逐帧回调");
     println!("  -h, --help     显示本帮助");
     println!();
     println!("窗口模式下按 Esc 退出（--interactive 除外，见上）。");

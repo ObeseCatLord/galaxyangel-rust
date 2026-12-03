@@ -325,9 +325,11 @@ dependencies = [
  "fmt-font",
  "fmt-hub",
  "fmt-image",
+ "fmt-rat",
  "fmt-tbl",
  "nametable",
  "rt-gfx",
+ "rt-rat-scene",
  "rt-vm",
  "scn-parser",
 ]

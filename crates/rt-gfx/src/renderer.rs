@@ -1019,4 +1019,341 @@ mod tests {
         };
         assert_eq!(size, wgpu::naga::VectorSize::Quad, "必须是 vec4<f32>");
     }
+
+    /// 管线上的混合状态必须**逐字段等于**改造前手写的那一份。
+    ///
+    /// 任务书担心「原来不是 alpha blending，改成 ALPHA_BLENDING 会让老画面变样」。
+    /// 实测：改造前手写的 `color`/`alpha` 两个 `BlendComponent` 与
+    /// `BlendState::ALPHA_BLENDING` **完全一致**（`alpha` 用的 `BlendComponent::OVER`
+    /// 就是 One/OneMinusSrcAlpha/Add）。这里把「改造前的写法」原样抄下来做对照，
+    /// 将来谁再动 blend 都会在这里被拦下 —— 这比再看一遍 vendor 源码可靠。
+    #[test]
+    fn blend_state_is_bit_identical_to_pre_change() {
+        // 改造前的手写定义，逐字段照抄（不要"整理"它，它就是要保持原样）
+        let before = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::SrcAlpha,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+        };
+        // 现在的定义
+        let after = wgpu::BlendState::ALPHA_BLENDING;
+
+        assert_eq!(before, after, "混合状态变了 —— 老画面的颜色会跟着变");
+        // 再钉一次关键因子，免得将来 wgpu 改了 ALPHA_BLENDING 的默认值
+        assert_eq!(after.color.src_factor, wgpu::BlendFactor::SrcAlpha);
+        assert_eq!(after.color.dst_factor, wgpu::BlendFactor::OneMinusSrcAlpha);
+        assert_eq!(after.alpha.src_factor, wgpu::BlendFactor::One);
+        assert_eq!(after.alpha.dst_factor, wgpu::BlendFactor::OneMinusSrcAlpha);
+    }
+
+    /// 着色器最后一步必须真的是「纹理 × 顶点颜色」。
+    ///
+    /// 顶点色传进去了却没乘上去，是这次改动最容易犯又最难察觉的错
+    /// （画面看起来"正常"，只是 alpha 永远不生效）。这里直接在 WGSL 源码上断言，
+    /// 因为 naga 的 IR 里做这个判断要写很多样板，而表达式只有一行。
+    #[test]
+    fn shader_multiplies_texture_by_vertex_color() {
+        // 去掉所有空白，避开换行缩进带来的匹配麻烦
+        let compact: String = SHADER.split_whitespace().collect();
+        assert!(
+            compact.contains("textureSample(sprite,samp,in.uv)*in.color"),
+            "片元着色器必须把顶点颜色乘进纹理采样结果里，实际源码：\n{SHADER}"
+        );
+        // 且顶点着色器要把 color 透传出去
+        assert!(compact.contains("out.color=color;"));
+    }
+
+    /// 端到端 GPU 验证：真的建管线、真的画、真的把像素读回来。
+    ///
+    /// 上面那些测试都是「离线正确性」（布局、着色器源码、混合参数），
+    /// 但没有任何一条能证明 **alpha 真的作用到了屏幕上**：
+    /// 顶点色可能被着色器忽略、混合可能没生效、stride 可能算错 ——
+    /// 这些全都只在真 GPU 上才暴露。而这里跑完 `--ui` 只能看「有没有画面」，
+    /// 看不出半透明对不对。
+    ///
+    /// 所以这个测试用离屏纹理（不需要窗口）走完整条管线：
+    /// 画一个白色方块，alpha 分别取 255 / 128 / 0，把结果读回来比数值。
+    /// 判据用「混合公式的解析解」，不是拍脑袋的容差。
+    ///
+    /// 没有 GPU 的环境（CI 容器）会优雅跳过，不让测试红。
+    #[test]
+    fn gpu_blend_actually_applies_vertex_alpha() {
+        // ---- 设备（离屏，不要窗口）----
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let Some(adapter) = pollster::block_on(instance.request_adapter(
+            &wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::default(),
+                force_fallback_adapter: false,
+                compatible_surface: None,
+            },
+        )) else {
+            eprintln!("跳过：这台机器没有可用 GPU 适配器");
+            return;
+        };
+        let (device, queue) = pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("rt-gfx alpha test"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::default(),
+                memory_hints: wgpu::MemoryHints::default(),
+            },
+            None,
+        ))
+        .expect("请求设备失败");
+
+        const W: u32 = 16;
+        const H: u32 = 16;
+        // 用非 sRGB 保证读出的是线性值，省掉反解 sRGB 的麻烦
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+
+        // ---- 1x1 纯白贴图 ----
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("1x1 white"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &[255, 255, 255, 255],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        let tex_view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor::default());
+        let tex_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("test texture layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let tex_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("test texture bind"),
+            layout: &tex_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&tex_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+            ],
+        });
+
+        // ---- globals（屏幕尺寸 640x480，与真实渲染一致）----
+        let globals_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test globals"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(
+            &globals_buf,
+            0,
+            bytemuck::bytes_of(&Globals {
+                screen: [640.0, 480.0],
+                _pad: [0.0; 2],
+            }),
+        );
+        let globals_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("test globals layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let globals_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("test globals bind"),
+            layout: &globals_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: globals_buf.as_entire_binding(),
+            }],
+        });
+
+        // 复用**生产管线**：如果它写错了，这个测试一样会红
+        let pipeline = build_pipeline(&device, &globals_layout, &tex_layout, format);
+
+        // ---- 一次性测三个 alpha ----
+        // 每一档都渲染到一个独立纹理，然后读回中心像素
+        let mut results = Vec::new();
+        for alpha in [255u8, 128u8, 0u8] {
+            let target = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("test target"),
+                size: wgpu::Extent3d {
+                    width: W,
+                    height: H,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+
+            // 顶点：整屏大小的白方块（贴图也是白的），alpha 由参数决定。
+            // 用 640x480 里的 (0,0)-(640,480)，正好铺满整个目标纹理。
+            let quad = Vertex::quad(
+                Rect::new(0.0, 0.0, 640.0, 480.0),
+                [0.0, 0.0, 1.0, 1.0],
+                [1.0, 1.0, 1.0, alpha_to_factor(alpha)],
+            );
+            let vbuf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("test vertices"),
+                size: std::mem::size_of_val(&quad) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            queue.write_buffer(&vbuf, 0, bytemuck::cast_slice(&quad));
+
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("test encoder"),
+            });
+            {
+                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("test pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            // 底色纯黑：这样「混合结果 = src * a + dst * (1-a)」
+                            // 直接退化成 src*a，一眼能算出期望值
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &globals_bind, &[]);
+                pass.set_bind_group(1, &tex_bind, &[]);
+                pass.set_vertex_buffer(0, vbuf.slice(..));
+                pass.draw(0..6, 0..1);
+            }
+
+            // 读出：每行必须按 256 字节对齐（COPY_BYTES_PER_ROW_ALIGNMENT）
+            let unpadded = W * 4;
+            let padded = unpadded.div_ceil(256) * 256;
+            let readback = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("test readback"),
+                size: (padded * H) as u64,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            enc.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &target,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &readback,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(padded),
+                        rows_per_image: Some(H),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: W,
+                    height: H,
+                    depth_or_array_layers: 1,
+                },
+            );
+            queue.submit(Some(enc.finish()));
+
+            let slice = readback.slice(..);
+            slice.map_async(wgpu::MapMode::Read, |_| {});
+            device.poll(wgpu::Maintain::Wait);
+
+            let data = slice.get_mapped_range();
+            // 取中心像素的 R 通道（RGB 都一样，白底黑背景）
+            let idx = ((H / 2) * padded + (W / 2) * 4) as usize;
+            let r = data[idx];
+            drop(data);
+            readback.unmap();
+            results.push((alpha, r));
+        }
+
+        // ---- 断言：混合公式的解析解 ----
+        // 白(src=255) 盖黑底，标准 non-premultiplied alpha：
+        //   out = round(src * a + dst * (1 - a))，dst = 0
+        // 不透明：255；半透明 128/255 → 约 128；全透明：0
+        let (a255, r255) = results[0];
+        let (a128, r128) = results[1];
+        let (a0, r0) = results[2];
+        assert_eq!(a255, 255);
+        assert_eq!(a128, 128);
+        assert_eq!(a0, 0);
+
+        assert!(r255 >= 250, "alpha=255 应当几乎全白，实际 R={r255}");
+        // 128/255 ≈ 0.502 → 期望 128，允许字形/采样带来的 ±3 误差
+        assert!(
+            (i32::from(r128) - 128).abs() <= 3,
+            "alpha=128 应当约为中灰 (128)，实际 R={r128} —— 说明顶点 alpha 没生效"
+        );
+        assert!(r0 <= 2, "alpha=0 应当完全看不见底色，实际 R={r0}");
+        // 单调性：数字证明「alpha 越大越不透明」
+        assert!(
+            r255 > r128 && r128 > r0,
+            "alpha 与亮度必须单调：{r255} > {r128} > {r0}"
+        );
+    }
 }

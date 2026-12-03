@@ -26,3 +26,7 @@ scn-parser.workspace = true
 rt-vm.workspace = true
 # 文字渲染（M3 线 B）：系统 TTF → 字形位图 → RGBA8 画布。
 fmt-font.workspace = true
+# `.rat` 场景（标题/菜单/章节图）：描述表解析 + 「RAT + tick → 绘制指令」的合成层。
+# `--title` / `--scene` 用到；其余模式不动这条路。
+fmt-rat.workspace = true
+rt-rat-scene.workspace = true

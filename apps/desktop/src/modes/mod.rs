@@ -8,6 +8,7 @@
 //! DumpWindow            --dump-window KEY   dump::dump_window
 //! Adv                   --adv               adv::windowed_adv
 //! Interactive           --interactive       interactive::windowed_interactive
+//! Title                 --title / --scene   title::windowed_title
 //! Ui                    --ui                ui::windowed_ui
 //! Default               (无参数)            plain::windowed
 //! ```
@@ -39,6 +40,7 @@ pub(crate) mod dump;
 pub(crate) mod headless;
 pub(crate) mod interactive;
 pub(crate) mod plain;
+pub(crate) mod title;
 pub(crate) mod ui;
 
 use crate::assets::LoadError;
