@@ -19,11 +19,54 @@ $ErrorActionPreference = 'Stop'
 
 Add-Type -AssemblyName System.Drawing
 
+# ⚠️ 必须最先执行：之后所有尺寸才是物理像素。
+# 理由见下面 `WinCap::SetProcessDpiAwarenessContext` 的注释（这一条曾经
+# 让「正文不显示」的假象骗了整整一轮排查）。
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public class DpiBoot {
+    [DllImport("user32.dll")]
+    public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetDC(IntPtr h);
+    [DllImport("gdi32.dll")]
+    public static extern int GetDeviceCaps(IntPtr dc, int index);
+}
+'@
+$dpiOk = [DpiBoot]::SetProcessDpiAwarenessContext([IntPtr](-4))
+$savedDc = [DpiBoot]::GetDC([IntPtr]::Zero)
+$dpi = [DpiBoot]::GetDeviceCaps($savedDc, 88)   # LOGPIXELSX
+Write-Host "DPI awareness: $dpiOk, LOGPIXELSX=$dpi$(if ($dpi -ne 96) { "（$(100*$dpi/96)%，截图必须是物理像素）" })"
+
 Add-Type @'
 using System;
 using System.Runtime.InteropServices;
 
 public class WinCap {
+    // ⚠️ 必须在**任何**取尺寸的调用之前执行，否则整套坐标都是错的。
+    //
+    // # 为什么这是硬性要求（踩过的坑）
+    //
+    // PowerShell 默认是 **DPI-unaware** 的。在 125% 缩放的机器上（本机 DPI=120），
+    // 一个物理 800×600 的客户区，`GetClientRect` 会返回**逻辑** 640×480，
+    // 而 `PrintWindow` 渲染的是**物理** 800×600 的像素。
+    //
+    // 后果：脚本按 640×480 建 Bitmap，PrintWindow 只能画进左上那块，
+    // **右下 160×120 被直接裁掉**。而 ADV 的正文区正好在 y=384~452、x=144~431
+    // —— 于是「文字没显示」这个假象骗了整整一轮排查（去查了上传、混合、
+    // sRGB、预乘 alpha，全是错的方向，真正的 bug 是截图裁掉了）。
+    //
+    // -4 = DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+    [DllImport("user32.dll")]
+    public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetDC(IntPtr h);
+
+    [DllImport("gdi32.dll")]
+    public static extern int GetDeviceCaps(IntPtr dc, int index);
+
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     public static extern IntPtr FindWindow(string cls, string title);
 

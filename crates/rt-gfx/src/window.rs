@@ -515,9 +515,19 @@ impl App {
 
     /// 建窗口 + 渲染器 + 上传贴图。
     fn init(&mut self, event_loop: &ActiveEventLoop) -> Result<(), RenderError> {
+        // # 为什么用 `PhysicalSize` 而不是 `LogicalSize`
+        //
+        // `LogicalSize(640, 480)` 会被 winit 按系统 DPI 缩放换算成物理像素：
+        // 125% 缩放的机器上就是 **800×600**，于是 640×480 的游戏画面被放大
+        // 1.25 倍。而 sprite 采样是 `Nearest`（像素画必须如此），
+        // 非整数倍下每个游戏像素映射到的屏幕像素数不等（有的 2 个、有的 1 个），
+        // 画面上就是一层不规则的颗粒/锯齿 —— 实测本机 DPI=120，正是这个情况。
+        //
+        // 用 `PhysicalSize` 则窗口**就是** 640×480 个物理像素，
+        // 配合 `Viewport::fit` 的整数倍缩放（此时倍数 = 1），像素一一对应。
         let attrs = Window::default_attributes()
             .with_title(&self.title)
-            .with_inner_size(winit::dpi::LogicalSize::new(
+            .with_inner_size(winit::dpi::PhysicalSize::new(
                 self.inner_size.0,
                 self.inner_size.1,
             ))

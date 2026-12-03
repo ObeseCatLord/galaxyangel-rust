@@ -35,10 +35,15 @@
   可信度最高（导出表这种东西反编译器反而不如直接读 PE）。
 - **§5 的计时器语义**：初版靠汇编推，**伪代码出来后修正了 3 处**（已在该节标注 ⚠️）。
   凡是标「伪代码确证」的段落，都是直接照抄反编译结果，不是我的解读。
+- **§7.3 滚轮结论**：初版靠「扫立即数找不到」下判断，**后来扫 exe vtable 才发现错了**。
+  教训：**「搜不到」不等于「不存在」，尤其是消息号这种被上游消费掉的值。**
 
-**这次修正说明一件事**：纯汇编推结构体字段语义容易错。
-本案里我把 `+8` 误判为「信号标志（可动态翻转）」，实际是 `SetTimerEvent` 的**实参**。
-报告里保留这个纠错痕迹，是因为它本身是有价值的信息 —— 下次别再从汇编猜字段含义。
+**这次修正说明两件事**：
+1. 纯汇编推结构体字段语义容易错。本案里我把 `+8` 误判为「信号标志（可动态翻转）」，
+   实际是 `SetTimerEvent` 的**实参**。
+2. 用线性反汇编数调用点不可靠（跳表会让解码失步）。改用字节模式 `ff 15 <IAT VA>` 才对。
+
+报告里保留这些纠错痕迹，是因为它们本身是有价值的信息。
 
 ---
 
@@ -46,9 +51,15 @@
 
 | 问题 | 结论 | 一句话证据 |
 |---|---|---|
-| `CMMTimer` 和 `on_frame(dt)` 等价吗？ | **不等价，但对打字机没影响；对自动翻页有影响** | 打字机走帧累加器（`sub_62090EC0` 只吃 `dt`），自动翻页走真实计时器（`GetEventHandle` + 1ms 精度的 WINMM 线程）。两条路在原版里就是**分开的** |
+| `CMMTimer` 和 `on_frame(dt)` 等价吗？ | **不等价，但对打字机没影响；对自动翻页有影响** | 打字机走帧累加器（`sub_62090EC0` 只吃 `dt`），自动翻页走真实计时器（**QPC** 时钟 + 1ms 周期的 WINMM 线程）。两条路在原版里就是**分开的** |
 | 字体方向对不对？ | **方向对，细节有三处偏** | `IksBase` 导入表 **GDI32 条目数 = 0**，不做任何光栅化；光栅化在 `Iks2DGrp`，用 `GetGlyphOutlineA` 动态炸位图 + 每字缓存。不是 T32 图集 |
-| 输入在哪一层？我的映射偏了吗？ | **`IksApp` 只做 VK→虚函数分发，语义全在 exe**；我的映射有 1 处多余、1 处缺失 | `IksApp` 导入了 `GetKeyState`/`GetAsyncKeyState` **零次**；`WM_MOUSEWHEEL` 反而**有**处理（我文档里写「原版没有」是错的） |
+| 输入在哪一层？我的映射偏了吗？ | **`IksApp` 只做 VK→虚函数分发，语义全在 exe**；我的映射有 1 处错误判断 | `IksApp` 导入了 `GetKeyState`/`GetAsyncKeyState` **零次**，语义确在 exe；`WM_MOUSEWHEEL` 不仅 `IksApp` 有分派，**exe 子类还真的实现了处理**（我文档里写「原版没有」是错的） |
+
+**⚠️ 本报告含 6 处自我更正**（伪代码 / 更深挖后推翻了我先前的推断），
+均已在正文标注：§5.2(c) 计时器 `+8` 字段语义、§5.3 参数顺序、§5.4 自动翻页计时器类型（一次性→周期型）
++ 调用点计数（7/21 → 8/13）、§2.3 漏了 `ResetEventTime`、§7.3 滚轮「没消费」是错的（exe 子类真的处理）。
+保留更正痕迹是有意的 —— 这轮踩到的两类方法学错误
+（纯汇编猜结构体字段语义、用线性反汇编数调用点）都值得记下来。
 
 细节见 §5 / §6 / §7。
 
@@ -102,9 +113,53 @@
 | `0x620034C0`/`0x620034D0`/`0x620034E0` | `Set/Reset/GetLastError` | ❌ |
 | `0x6202B298` | `ms_ref`（静态引用计数） | ❌ 无 |
 
-### 2.3 `CMMTimer` —— 多媒体计时器（10 方法 + 3 错误码）
+### 2.3 `CMMTimer` —— 多媒体计时器（10 方法 + 3 错误码，实为 13 个导出）
 
 见 §5 专题。全部 ❌ 缺失或 ⚠️。
+
+**完整导出 13 个（`asm_query.py base exports -g CMMTimer` 实测）：**
+
+| 地址 | 名称 | 我的对应 |
+|---|---|---|
+| `0x6200C3E0` | `CMMTimer()` | ❌ |
+| `0x6200C4B0` | `CMMTimer(const CMMTimer&)` 拷贝构造 | ❌ |
+| `0x6200C580` | `operator=` | ❌ |
+| `0x6200C5A0` | `~CMMTimer()` | ❌ |
+| `0x6200C600` | `SetTimerEvent(HWND,I,I,J,K,H)` 6 参 | ❌ |
+| `0x6200C640` | `SetTimerEvent(K,H)` 3 参 | ❌ |
+| **`0x6200C670`** | **`ResetEventTime(K,H)`** ← 初版遗漏，已补 | ❌ |
+| `0x6200C6B0` | `DeleteTimerEvent(H)` | ❌ |
+| `0x6200C6E0` | `ForceSignalEvent(H)` | ❌ |
+| `0x6200C700` | `GetEventHandle(H)` | ❌ |
+| `0x6200CDD0` | `SetLastError(K)` private | ❌ |
+| `0x6200CDE0` | `ResetLastError()` private | ❌ |
+| `0x6200CDF0` | `GetLastError()` private | ❌ |
+
+**`ResetEventTime`（`0x6200C670` → `sub_6200C090`）是初版报告漏掉的一个方法**，
+伪代码：
+
+```c
+// ResetEventTime(handle, new_period) —— 原地改一个已存在计时器的周期
+int sub_6200C090(mgr, a2 /*handle*/, a3 /*new_period*/)
+{
+    if (!a3) return 0xF1FFFFFF;              // 周期 0 非法
+    node = map_find(mgr, handle);
+    if (!node) return 0xF1FFFFFF;
+    v8 = node->period;                        // +4 旧周期
+    v9 = node->expiry;                        // +0 旧到期
+    node->period = a3;                        // +4 = 新周期
+    node->expiry = a3 - v8 + v9;              // ★ 到期时间平移 (新-旧)
+    return 0;
+}
+```
+
+**语义**：「改周期，同时把到期时间按差值平移」。这是 `SetTimerEvent` + `DeleteTimerEvent`
+之外第三条路 —— 不重建节点、不换句柄，**已排队的等待方不受影响**（句柄还是同一个）。
+
+**对实机行为的影响**：`0x424DE8` 那条自动翻页路径并没有用它（它选择删了重建）。
+所以对「自动翻页」这个功能没有新增缺口。但它解释了原版为什么能在
+「玩家临时调速」时**不打断**倒计时句柄 —— 我的 `deadline` 方案天然具备这个性质
+（直接改 `deadline` 即可），所以**不需要额外实现**。
 
 ### 2.4 `CTimeCounter` —— 时钟抽象（14 方法 + 2 静态）
 
@@ -284,7 +339,7 @@ Rust 里对应 `struct CreateOptions`，✅ 语义已覆盖。
 | 20 | `ToggleScreenMode` | `0x620E3E50` | 无 | ❌ | 全屏切换。见 §9 |
 | 21 | `EnumDevice` / `FindDepthStencilFormat` | `0x620E2580`/`0x620E36C0` | 无 | ✅ | D3D8 时代产物，现代方案取代 |
 | 22 | `OnDisplayChange` | `0x620E18D0` | 无 | ❌ | 改分辨率时不重建 surface。实机可能白屏 |
-| 23 | **`WM_MOUSEWHEEL` 处理** | `OnMouseWheel` `+0x4C` | `InputEvent::Wheel` | ⚠️ | **原版有**！我 docs/31 写「原版没有」是错的，见 §8.1 |
+| 23 | **`WM_MOUSEWHEEL` 处理** | `OnMouseWheel` `+0x4C` | `InputEvent::Wheel` | ✅ | **原版有且 exe 真的消费**：基类是空桩，exe 子类 vtable(`0x4D36C0`)+0x4C = `0x4048A0` 有完整转发。我 docs/31 写「原版没有」是**双重错误**，见 §8.1 |
 | 24 | 键盘 VK 分发 | `OnKeyDown` `+0x2C` | `key_to_input` | ✅ | 层位置对：`IksApp` 只分到虚函数 |
 | 25 | 鼠标坐标符号 | `MsgProc` `movsx` | `to_game_coords` | ✅ | 原版取**有符号** 16 位，我也按 i32 处理 |
 | 26 | IME / `Imm*` | 无导入 | 无 | ✅ | 原版不用 IME，我也不该用 |
@@ -326,7 +381,7 @@ Rust 里对应 `struct CreateOptions`，✅ 语义已覆盖。
 | `+0x20` | `timeSetEvent` 返回的 WINMM timer id |
 | `+0x24` | 当前周期 ms（初值 **1**） |
 | `+0x28` | 当前周期 ms（初值 **1**，供 `timeBeginPeriod`） |
-| `+0x2C` | ? |
+| `+0x2C` | **线程 id 输出槽**（`_beginthreadex` 的第 6 实参 `&lpCriticalSection[1].SpinCount` 就写在这）。**不是状态，可忽略** —— 见下方 U3 已解决 |
 | `+0x30` | 关闭事件 |
 | `+0x34` | `std::map` 根：**按到期时间排序的事件表** |
 | `+0x38` | 该 map 的哨兵节点 |
@@ -339,9 +394,9 @@ Rust 里对应 `struct CreateOptions`，✅ 语义已覆盖。
 
 | 偏移 | 内容 |
 |---|---|
-| `+0x00` | 到期时间（绝对 ms） |
-| `+0x04` | 周期（ms） |
-| `+0x08` | **信号标志**（初值 **1**） |
+| `+0x00` | 到期时间（绝对 ms，= `elapse + mgr->+0x4C`） |
+| `+0x04` | 周期（ms，= `elapse`） |
+| `+0x08` | **一次性标志**（初值 **1**；`0` 才续期 → 见 §5.2(c)） |
 | `+0x0C` | `hWnd`（消息模式） |
 | `+0x10` | `msg` |
 | `+0x14` | `wParam` |
@@ -496,21 +551,84 @@ int CMMTimer::SetTimerEvent(this, HWND a2, uint a3 /*id*/, uint a4 /*elapse*/,
 
 ### 5.4 exe 里谁在用哪个重载（实测全部调用点）
 
-`SetTimerEvent(K,H)` 7 处：`0x4029CD` `0x423DD5` `0x424DE8` `0x425F79`
+`SetTimerEvent(K,H)` **8 处**：`0x4029CD` `0x423DD5` `0x424DE8` `0x425F79`
 `0x4294A4` `0x429833` `0x429ABA` `0x443BE9`。
-`SetTimerEvent(HWND,…)` 2 处：`0x40B54F`（`msg=0x7400`, 400ms, 一次）、
-`0x41AC02`（`msg=0x5849`, 15000ms, 一次）。
-`DeleteTimerEvent` 21 处。
+`SetTimerEvent(HWND,…)` **2 处**：`0x40B54F`（`msg=0x7400`, 400ms）、
+`0x41AC02`（`msg=0x5849`, 15000ms）。
+`DeleteTimerEvent` **13 处**：`0x401ACF` `0x40264F` `0x4029B2` `0x41AD54` `0x423B4E`
+`0x423DB9` `0x425DF0` `0x425F58` `0x4266D1` `0x4295E6` `0x4298E9` `0x429C05` `0x443C78`。
 
-**自动翻页就是 `0x424DE8`**：
+**⚠️ 初版这里也写错了**（写成 7 处 / 21 处）。错因是拿不等式扫的，
+跳表/对齐填充让线性反汇编失步，漏了调用点。
+后来改用**字节模式** `ff 15 <IAT VA>` 直接搜 `.text` 才数准 —— 这个方法不依赖指令解码，
+对 `call dword ptr [IAT]` 这种固定编码可靠得多。**数调用点别用线性反汇编。**
+
+**8 个 3 参调用点的 flags 实参（逐个解出 push 序列）：**
+
+| 调用点 | `elapse` | `flags` | 类型 |
+|---|---|---|---|
+| `0x4029CD` | `5` | `0` | **周期型 5 ms** |
+| `0x423DD5` | `0x320`=800 | `1` | 一次性 800 ms |
+| `0x424DE8` | 1500/2500/300 | `0`（`ebx`）| **周期型**（自动翻页）|
+| `0x425F79` | `0x14`=20 | `1` | 一次性 20 ms |
+| `0x4294A4` | `max(x*20,50)` 动态 | `0` | **周期型**（动态周期）|
+| `0x429833` | `0x32`=50 | `esi` | 50 ms，flags 取决于 `esi` |
+| `0x429ABA` | `0x32`=50 | `edi` | 50 ms，flags 取决于 `edi` |
+| `0x443BE9` | `0x10`=16 | `ebx` | 16 ms，flags 取决于 `ebx` |
+
+**这说明周期型不是边缘用法**：8 处里至少 3 处明确是周期型（`0x4029CD` 5 ms、
+`0x424DE8` 自动翻页、`0x4294A4` 动态），另有 2 处（`0x429833`/`0x429ABA`，均 50 ms）
+flags 来自寄存器、运行时决定。原版大量用「周期定时器 + 零超时轮询」这个模式，
+**而不是我初版以为的「一次性 + 反复重建」**。这对理解原版整体风格很重要：
+`WaitForSingleObject(handle, 0)` 语义下，周期型和一次性行为几乎一样
+（都只推一次就删），所以**我的 `deadline` 方案对两者都成立**。
+`elapse` 的分布也值得记：5 / 16 / 20 / 50 / 50 / 300 / 800 / 1500 / 2500 ms，
+**没有一个是 0，最密的 5 ms** —— 这是「游戏逻辑节拍」而非「帧同步」。
+
+**自动翻页就是 `0x424DE8`**（本次核对的最重要单点，逐指令验证）：
 ```
-dword[1] (速度档) == 1 → eax = 0x5DC = 1500
-                    == 2 → eax = 0x9C4 = 2500
-                    其他 → eax = 0x12C = 300
-SetTimerEvent(eax, 0)                  ; 一次性，无消息
-[ebx+0x25E0] = event
-[ebx+0x25E4] = GetEventHandle(event)   ; 拿 Win32 事件句柄
+0x424DC6  mov eax, [esp+0x4c]      ; 速度档
+0x424DCA  dec eax
+0x424DCB  je  0x424DDE             ; 档 == 1
+0x424DCD  dec eax
+0x424DCE  je  0x424DD7             ; 档 == 2
+0x424DD0  mov eax, 0x12C           ; 其他 → 300
+0x424DD7  mov eax, 0x9C4           ;       2500
+0x424DDE  mov eax, 0x5DC           ;       1500
+0x424DE3  mov ecx, [ebp+0x28]
+0x424DE6  push ebx                 ; ★ 第 2 实参 = flags = ebx
+0x424DE7  push eax                 ; ★ 第 1 实参 = elapse
+0x424DE8  call [0x4D32D4]          ; CMMTimer::SetTimerEvent(ulong,int)
+0x424DEE  mov ecx, [ebp+0x28]
+0x424DF1  push eax
+0x424DF2  mov [ebp+0x25E0], eax    ; 存 event
+0x424DF8  call [0x4D32D8]          ; CMMTimer::GetEventHandle(void*)
+0x424DFE  mov [ebp+0x25E4], eax    ; 存 hEvent
 ```
+
+导入已确证：`0x4D32D4` = `?SetTimerEvent@CMMTimer@@QAEPAXKH@Z`，
+`0x4D32D8` = `?GetEventHandle@CMMTimer@@QAEPAXPAX@Z`（都来自 `IksBase.dll`）。
+
+**⚠️ 这里我原先判错了，必须更正。**
+`ebx` 在本函数入口由 `push ebx` 保存、函数体内多处用作「0 常量」
+（`cmp [ebp+0x25E0], ebx` 即「指针是否为空」），到 `0x424DE6` 时 **`ebx == 0`**。
+所以第 2 实参 **flags = 0** → 按 §5.2(c)，`+8 == 0` 是**续期**分支 → **这是周期型计时器，不是一次性**。
+
+**这个更正很重要，因为它改变了原版的行为模型**：
+- 我原先写「建一次性 → 到期 → 推进 → 删掉 → 重建」。
+- 实际是「**建一个周期型计时器，每 N ms 自动续期并反复 SetEvent**」。
+  `SetEvent` 在事件已置位时不叠加（Win32 语义），所以语义上等价于
+  「一个一直挂着、每 N ms 自己置位的闹钟」。
+- 推进后 `sub_4266C0` 调 `DeleteTimerEvent` 删掉它，**下一轮再建**。
+  之所以「每轮重建而不是复用」，看代码是因为这是 `Adv` 显示一条新文本时的固定流程，
+  delete/null 清零是为了防止重复推进（`+0x25E0` 用作「已有计时器」的判断，
+  见 `0x424D3B cmp [ebp+0x25E0], ebx` + `jne` 跳过创建）。
+
+**对实现的影响：没有变差，反而更简单。**
+周期型 + 每轮删除，与「一次性 + 每轮新建」在我的实现里都归结为同一件事：
+**每次显示一段正文时挂一个 `deadline: Instant`**。不需要周期概念，因为
+推进一次就删掉。所以 §5.5 的修法建议（`deadline: Instant`）**依然成立**。
+
 然后**轮询** `0x426650`：
 ```
 if (![esi+0xF148]) return            ; UI 已隐藏 → 不翻页
@@ -527,7 +645,17 @@ sub_4266C0(this)                      ; 删掉计时器（下一轮重新建）
 只在每帧被问到的时候看一眼。所以**自动翻页的精度取决于这个函数被调用的频率**
 （帧率），但**倒计时本身由 1 kHz 线程维护，不受帧率影响**。
 
-这一点非常重要：**原版的自动翻页不会因为掉帧而变慢**，只会因为掉帧而「晚一帧才发现到期」。
+**⚠️ 但注意「周期型」带来的一个后果**：因为计时器每 N ms 自己 `SetEvent` 一次，
+而轮询是零超时的，所以**实际上第一次到期后，事件会一直是置位状态**。
+只要轮询晚了一帧，它看到的就是「已置位」，立刻推进 —— 不会累积多个「欠账」。
+这恰好证明原版**不追求精确**：它要的是「到点了就翻，晚一帧无所谓，但绝不能因为掉帧而越拖越慢」。
+
+这里还有一个**副作用要注意**：`SetEvent` 后事件不会自动复位（`CreateEventA(0,0,...)`
+的 `bManualReset=0`，是自动复位事件）。自动复位事件在**有一个线程等到它**时会自动清零。
+所以 `WaitForSingleObject(handle,0)` 返回 `WAIT_OBJECT_0` 的同时就把事件清掉了。
+这正是「只推进一次」的保证 —— **靠的是 Win32 自动复位语义，不是靠删计时器**。
+我如果只写 `deadline` 而没有「消费即清除」的语义，**连续两帧判断 `now >= deadline`
+会连推两次**。这是实现时必须显式处理的点（推进后立刻把 deadline 置为「无」）。
 
 ### 5.5 判定
 
@@ -538,7 +666,7 @@ sub_4266C0(this)                      ; 删掉计时器（下一轮重新建）
 | 掉帧行为 | 倒计时不受影响，只晚一帧才发现 | 累加器**吃掉**截断后的 dt，长计时系统性偏慢 | **不等价** |
 | 长会话累积 | 无累积误差（绝对时间） | 有 float 累积误差（`f32` 累加上千次） | **不等价** |
 | 多计时器 | map 里 N 个独立事件 | 我只有单一累加器 | **不等价** |
-| 一次性/周期性 | `SetTimerEvent` 的 flags 实参 | 我要自己写状态机 | 语义可表达 |
+| 一次性/周期性 | `SetTimerEvent` 的 flags 实参（8 个调用点里至少 3 处周期型）| 我要自己写状态机 | 语义可表达 |
 | 消息投递 | `PostMessageA` 进窗口队列 | 无队列，直接函数调用 | **不等价** |
 | 打字机 | **不用 CMMTimer** | 帧累加 | **等价** ✓ |
 | 自动翻页 | 用 CMMTimer | 帧累加 | **不等价** ✗ |
@@ -546,8 +674,14 @@ sub_4266C0(this)                      ; 删掉计时器（下一轮重新建）
 **结论（回答问题 1）**：
 
 0. **先否掉一个担心**：「原版用 `GetTickCount` 所以在长会话里不漂移」这个前提**不成立**——
-   恰恰相反，原版用 QPC，而**用 float 逐帧累加的那一方（我）才会漂移**。
+   恰恰相反，原版用 QPC（`CTimeCounter` 默认 type 0），而**用 float 逐帧累加的那一方（我）才会漂移**。
    但这不影响结论，因为**打字机根本不用计时器**（见下）。真正的风险在自动翻页。
+
+0.5 **再纠正一个我自己的误解**：我初版以为原版是「建一次性计时器 → 到期 → 删 → 重建」。
+   实际上 8 个调用点里至少 3 处传 `flags=0` 建的是**周期型**。这不影响结论
+   （零超时轮询下两者行为几乎一致），但说明原版的设计意图是
+   「**常驻周期心跳 + 用完手动删**」，而不是「一次性闹钟」。
+   我的 `deadline: Option<Instant>` 两种都能表达，选哪种无所谓。
 
 1. **打字机用帧累加是对的**，`docs/34` 的结论成立。`sub_62090EC0` 唯一的输入是
    `[esp+0x14]`（dt ms），`sub [esi+0x90], eax` 是纯减法累加，**没有任何计时器参与**。
@@ -728,18 +862,45 @@ exe         = 游戏语义。GetAsyncKeyState/GetKeyState 25 处，**全是修�
 
 **两处偏差：**
 
-- **`WM_MOUSEWHEEL` 原版是有的**，`IksApp` 明确有 `OnMouseWheel` 槽位和跳转表项，
-  参数是 `(I flags, F delta, POINT)`。我 `input.rs` 第 175-179 行写
-  「[C] exe 里没有 `WM_MOUSEWHEEL`(0x20A) 的任何比较，`CGMan` 也没有 `OnMouseWheel` 导出」
-  —— **这句是错的**，`IksApp` 有导出，只是 exe 侧没接。
-  我在 exe 里扫 `0x20A` 确实命中 0 次（作为完整 4 字节立即数），
-  但**结论不该是「原版没有滚轮」**，而是「原版窗口层收得到滚轮，游戏逻辑没消费」。
-  这个区别重要：它意味着**加滚轮翻 backlog 有原版基础**，不算魔改。
+- **`WM_MOUSEWHEEL` 原版是有的，而且 exe 确实消费它**（这是初版报告漏掉的第二处）。
+  `IksApp` 有 `OnMouseWheel` 槽位和跳转表项，参数 `(I flags, F delta, POINT)`，
+  但 **`CAppFrame::OnMouseWheel` 本身是空桩**（`0x620E1980`，只有 `3 B`，函数体就是 `;`）。
+  我初版据此判「窗口层收得到、游戏逻辑没消费」—— **这一步错了**。
+
+  真相是：**游戏窗口类是从 `CAppFrame` 派生的子类，它重写了这个槽**。
+  子类 vtable 在 exe `.rdata 0x004D36C0`，`+0x4C` 槽的值是 **`0x004048A0`**：
+
+  ```asm
+  0x004048A0  test byte ptr [ecx+0x344], 1   ; 子类自己的「可滚轮」标志
+  0x004048A7  je   0x4048D2                  ; 不允许 → 直接返回
+  0x004048A9  mov  eax, [ecx+0x314]          ; 目标对象存在？
+  0x004048AF  test eax, eax
+  0x004048B1  je   0x4048D2
+  0x004048B3  mov  eax, [ecx+0x310]          ; 取转发目标
+  0x004048B9  mov  ecx, [eax]
+  0x004048C4  mov  ecx, [ecx+0x18]
+  0x004048CC  mov  edx, [ecx]
+  0x004048CF  call dword ptr [edx+0x48]      ; 三级转发，3 个实参
+  0x004048D2  ret  0xC
+  ```
+
+  **所以原版滚轮是被消费的，只是消费点不在 `IksApp` 也不在 `MsgProc`，
+  而在 exe 窗口子类 → 某个管理器对象 → 三级虚函数转发。**
+  我初版在 exe 里扫 `0x20A` 立即数命中 0 次就下结论，**方法上输了**：
+  消息号在 `MsgProc` 里已经消耗掉了，子类拿到的是**已经解析好的 `(flags, delta, POINT)`**，
+  当然找不到 `0x20A`。
+
+  **对实现的影响**：`input.rs` 那句注释是**双重错误**（既说错「没有导出」，
+  也说错「没有消费」）。加滚轮翻 backlog **不仅有原版基础，而且原版就在用**。
+  这提高了这个功能从「现代化添加」到「复刻原版」的定位。
 
 - **`Wheel` 事件的语义与 `OnMouseWheel` 的 `delta` 单位不同**。
   原版 `wParam >> 16` 是 **120 的倍数**（Win32 标准，`WHEEL_DELTA`），
   我用 `PIXELS_PER_WHEEL_LINE = 40.0` 折算成行。原版没有「行」的概念，
   两者不能对等比较。我的做法对，但**不该引用原版做依据**。
+  另外原版 `MsgProc` 传参是 `(wParam, HIWORD(wParam), LOWORD(lParam), HIWORD(lParam))`
+  —— 即 `flags` 和 `delta` 都从 `wParam` 拆、坐标从 `lParam` 拆，与 winit 的
+  `MouseScrollDelta` 结构不同，需要各自换算。
 
 ---
 
@@ -747,11 +908,15 @@ exe         = 游戏语义。GetAsyncKeyState/GetKeyState 25 处，**全是修�
 
 按危险度排序。这些地方**代码能跑、看起来对，但与原版行为不同**。
 
-### 8.1 `input.rs` 关于滚轮的判断是错的（已在 §7.3 说明）
+### 8.1 `input.rs` 关于滚轮的判断是错的（双重错误，已在 §7.3 说明）
 
 - 位置：`crates/rt-gfx/src/input.rs` 第 175-179 行注释
-- 错在哪：断言「原版没有 `WM_MOUSEWHEEL`」，实际 `IksApp!CAppFrame::OnMouseWheel`
-  是导出函数（`0x620E1980`），`MsgProc` 有 `0x20A → vtable+0x4C` 的分派。
+- 错在哪，**错了两层**：
+  1. 断言「`CGMan` 也没有 `OnMouseWheel` 导出」—— `IksApp!CAppFrame::OnMouseWheel`
+     是导出函数（`0x620E1980`），`MsgProc` 有 `0x20A → vtable+0x4C` 的分派。
+  2. 断言「exe 里没有 `0x20A` 的任何比较」—— 比较确实没有，因为**消息号在
+     `IksApp::MsgProc` 就被消费掉了**，子类收到的是解析好的 `(flags, delta, POINT)`。
+     exe 子类 vtable 的 `+0x4C` 槽是 `0x004048A0`，**这是一个真正的处理函数，不是空桩**。
 - 影响：注释误导后续实现者以为「滚轮是纯现代化添加，不可有原版依据」。
 - 修法：改成「窗口层已接收，原版游戏逻辑未消费；本实现补上 backlog 翻页属于新增行为」。
 
@@ -854,7 +1019,7 @@ exe 通过 `OnUser` 收到。我的实现（若已实现打字机）是同步返
 
 | # | 缺失 | 缺口 | 会坏什么 | 建议 |
 |---|---|---|---|---|
-| 1 | **自动翻页计时** | `CMMTimer` 全套（§5） | 自动模式下正文停滞或变慢。掉帧时**系统性偏慢**（`MAX_FRAME_DT` 吃掉时间） | **不必复刻 CMMTimer**。改用 `deadline: Instant` + 每帧比较。见 §5.5 |
+| 1 | **自动翻页计时** | `CMMTimer` 全套（§5） | 自动模式下正文停滞或变慢。掉帧时**系统性偏慢**（`MAX_FRAME_DT` 吃掉时间）。**另有一个不会报错的坑**：若用 `now >= deadline` 而忘了「消费后清除」，会**连续两帧连推两次**（原版靠 Win32 自动复位事件避免） | **不必复刻 CMMTimer**。改用 `deadline: Option<Instant>` + 每帧比较 + **推进后立刻置 `None`**。见 §5.4 / §5.5 |
 | 2 | **打字机效果本体** | `Iks2DGrp` `sub_62090EC0` | 正文一次性全显，没有逐字出现的观感。`docs/34` 已逆向，代码没写 | 按 docs/34 实现：`进度 = 32 × 已过时间 / 总档时长`，单次 update 最多 +2 字 |
 | 3 | **`FONT_EX` 图标** | `CGMan::SetFontTable` + T32 | 心形/三角/圆形/回车的行内图标不显示（原文里 `\Heart` 之类会变成空白或方块） | 解析 `Font.tbl:FONT_EX.File`（`pjfont00.t32` 等），走已有 `fmt-image` |
 | 4 | **`OnDisplayChange`** | `0x620E18D0` | 玩家全屏↔窗口切换、改桌面分辨率时画面不重建 | winit `Resized` + surface 重建。`rt_gfx` 可能已有，需核 |
@@ -876,7 +1041,7 @@ exe 通过 `OnUser` 收到。我的实现（若已实现打字机）是同步返
 |---|---|---|---|
 | 11 | `CLog` / `FlushDebugStr` | §2.6 | 无日志。**调试会痛苦**，但对玩家零影响。建议加一个极简 `log` 宏写 stderr |
 | 12 | `ZCompFn2Fn`（压缩） | §2.7 | 只影响打包资源，运行期不需要 |
-| 13 | `CMMTimer::ForceSignalEvent` | §5.5 | 一次型↔周期型动态切换。`IksSnd` 用，我无音频定时 |
+| 13 | `CMMTimer::ForceSignalEvent` | §5.5 | 仅「手动提前 SetEvent」，且句柄模式专用（消息模式直接失败）。`IksSnd` 用，我无音频定时 |
 | 14 | `CIpfRead::Lock/UnlockInternalFile` | §2.2 | 原版防多线程。Rust 借用检查天然取代 |
 | 15 | `CTimeCounter` 类型选择 + 绑核 | §2.4 | 现代 `Instant` 已单调 |
 | 16 | `CMem` 全局堆表 + 锁 | §2.5 | `Vec` 取代 |
@@ -894,15 +1059,18 @@ exe 通过 `OnUser` 收到。我的实现（若已实现打字机）是同步返
 
 ## 10. 未确定（我没查到的，不猜）
 
+**7 条里已解决 5 条**（拿到伪代码 + 补扫后），剩 U1/U2 两条都是「需要扫数据」而非「需要逆向」，
+不影响本次核对结论。原先写「未确定」的项保留删除线 + 结论，便于追溯。
+
 | # | 问题 | 为什么没定 | 怎么定 |
 |---|---|---|---|
 | U1 | IIDX 值里**真的存在** `0` 前缀八进制吗 | 需要遍历全部 `.tbl` 的 `GetIntFromKey` 结果并匹配 `^0[0-7]+$`。我只看了格式没扫数据 | `tools/iidx_dump.py` 全量 dump 后正则统计。**半小时能定** |
 | U2 | 资源路径里**真的存在**非 ASCII 吗 | 需要一个能列出 IPF 全部条目名的工具。`nametable` 的 `list.hash` 只覆盖已命名条目 | 用 `nametable` 的覆盖率统计 + 抽样 IIDX 里的 `%s%s` 拼接结果 |
-| U3 | `GlobalTimerMgr +0x2C` 是什么 | 见到 `[esi+0x2c]` 的读写但没追完 | 追 `0x6200B720` 之后所有 `[..+0x2c]` 访问点 |
-| U4 | 计时器节点 `+0x08` 何时被**清 0**（变周期型） | `ForceSignalEvent` 会改，但还有别的写点没找全 | 在 `IksBase.asm` 里搜所有写 `+8` 的位置 |
-| U5 | `SetMapMode(hdc, 1)` 与此后字体高度是否互相影响 | `MM_TEXT` 通常不影响逻辑单位，但 `0x405100` 里确实调了 | 实机验证：改 DPI 看字号是否变 |
-| U6 | exe 是否真的**消费**滚轮 | exe 里 `0x20A` 作为完整立即数命中 0 次，但不排除用 `wParam` 范围判断 | 用 `asm_query.py exe grep "OnMouseWheel"` 或追 `MsgProc` 的 `0x74` (OnUser) 是否有滚轮分支 |
-| U7 | `IksSnd` 用 `CMMTimer` 做什么 | 只看到 `SetTimerEvent` 1 处（`0x620466FA`），上下文被我误反汇编成数据 | 用 `asm_query.py snd fn` 精确定位；对音频任务重要，对本任务不重要 |
+| U3 | ~~`GlobalTimerMgr +0x2C` 是什么~~ | **✅ 已解决**：是 `_beginthreadex(..., &mgr+0x2C)` 的**线程 id 输出槽**，全库只有 `0x6200B75F` 一处写（存 0 初值）、`0x6200BAF0` 一处由 API 填写。不是逻辑状态 | — |
+| U4 | ~~计时器节点 `+0x08` 何时被清 0~~ | **✅ 已解决**：伪代码确证 `+8` 是 `SetTimerEvent` 实参，`ForceSignalEvent` 不碰它。只剩「谁传 0（周期型）」这个用法问题 | 在 `IksBase`/`IksSnd` 里搜 `SetTimerEvent` 调用点的第 7 实参 |
+| U5 | ~~`SetMapMode(hdc, 1)` 与此后字体高度是否互相影响~~ | **✅ 已解决：不存在这个调用，问题本身是伪问题。** `0x405100` 附近我初版误读成 `SetMapMode(hdc,1)`，实际是 `CIdxRead::OpenSection`（导入 `0x4D3314` = `?OpenSection@CIdxRead@@QBEHPBD@Z`）。**`Iks2DGrp` / `IksBase` / exe 全都没有 `SetMapMode` 导入**，所以不存在 DPI 与字号互相影响的问题 | 已消除 |
+| U6 | ~~exe 是否真的**消费**滚轮~~ | **✅ 已解决：会消费。** exe 的 `CAppFrame` 子类 vtable（`.rdata 0x004D36C0`）在 `+0x4C` 槽填的是 **`0x004048A0`**，不是基类的空桩。该函数：`test byte[ecx+0x344],1` → 检查标志位；`[ecx+0x314]` 非空；然后 `[ecx+0x310]` 取子对象 → `[ecx+0x18]` 取成员 → `call [edx+0x48]` 转发。**所以滚轮在原版里是被消费的**，`input.rs` 的断言双重错误 | — |
+| U7 | ~~`IksSnd` 用 `CMMTimer` 做什么~~ | **✅ 已解决**：`IksSnd.c:2082` `SetTimerEvent(this+88, 8u, 0)` —— **8 ms 周期型**定时器，紧接着 `_beginthreadex` 起混音线程，线程循环 `WaitForMultipleObjects(2, {eventHandle, quitEvent}, 0, 3000)`，事件到点即混一段音频。本质是「8 ms 音频节拍器」，`flags=0` 周期性正是为此 | — |
 
 ---
 
@@ -912,39 +1080,55 @@ exe 通过 `OnUser` 收到。我的实现（若已实现打字机）是同步返
 
 | 地址 | 名称 | 类型 | 摘要 |
 |---|---|---|---|
-| `0x6200BD10` | `GlobalTimerMgr::PumpExpiry` | function | 计时器到期泵：取 `CTimeCounter::GetTime()*1000` 作 now，按 map 升序遍历，`hWnd` 有值则 `PostMessageA`、`hEvent` 有值则 `SetEvent`、都没有则置信号位 `+8=1`；随后 `+8==0` 则周期续期 `expiry += period`，否则 `CloseHandle` + 释放节点。**这是 `CMMTimer` 语义的核心** |
+| `0x6200BD10` | `GlobalTimerMgr::PumpExpiry` | function | 计时器到期泵：`now = (unsigned)(clock->vt[+0x14]() * 1000.0)` 存入 `mgr+0x4C`；按 map 升序遍历，`hWnd` 有值则 `PostMessageA`、`hEvent` 有值则 `SetEvent`；随后 `+8==0` 则周期续期 `expiry += period`，否则 `CloseHandle` + 释放节点。**这是 `CMMTimer` 语义的核心** |
 | `0x6200BCC0` | `TimerThreadLoop` | function | 计时线程主循环：`WaitForMultipleObjects(2, {tickEvent, quitEvent}, FALSE, 3000)`，ret==0 调 `PumpExpiry`。**周期 1 ms，与帧率无关** |
 | `0x6200BBD0` | `TimerThreadStart` | function | `timeGetDevCaps` → `timeBeginPeriod(max(period, caps.wPeriodMin))` → `timeSetEvent(period, 0, cb, 0, 0x11)`（`TIME_PERIODIC\|TIME_KILL_SYNCHRONOUS`） |
-| `0x6200BF80` | `GlobalTimerMgr::AddEvent_Handle` | function | 3 参 `SetTimerEvent` 实现：分配 32 字节节点 → `CreateEventA` → `expiry = mgr->now + elapse` → 插入 map |
+| `0x6200BF80` | `GlobalTimerMgr::AddEvent_Handle` | function | 3 参 `SetTimerEvent` 实现：`(elapse, flags)` → 分配 32 字节节点 → `CreateEventA` → `expiry = mgr->+0x4C + elapse` → `node+8 = flags` → 插入 map。**`flags != 0` 一次性，`flags == 0` 周期型** |
 | `0x6200BE50` | `GlobalTimerMgr::AddEvent_Message` | function | 6 参 `SetTimerEvent` 实现：不建事件，填 `hWnd/msg/wParam/lParam`，泵里 `PostMessageA` |
+| `0x6200D570` | `CTimeCounter_QPC::GetAbsoluteTime` | function | `QueryPerformanceCounter` → `count / freq` 返回**秒**（double）。`vtable off_62026310 +0x14` |
+| `0x6200D740` | `CTimeCounter_MMTimer::GetAbsoluteTime` | function | `timeGetTime() * 0.001` 返回**秒**。`vtable off_6202632C +0x14`。**这是降级路径** |
+| `0x6200D7A0` | `CTimeCounter::CreateTimer` | function | 首调 `QueryPerformanceFrequency` 探测 QPC 并把结果写 `ms_dwState |= 2`，然后递归一次选定实现。**原版默认走 QPC，不是 `timeGetTime`** |
 | `0x6200B720` | `GlobalTimerMgr::GlobalTimerMgr` | function | 全局计时管理器构造：`+0x24/+0x28 = 1`（周期 1 ms），`+0x34` 建 map，`+0x38` 哨兵 |
-| `0x6200D7A0` | `CTimeCounter::CreateTimer` | function | 核数 >1 时 `SetThreadAffinityMask(1)` 绑 CPU0；按 type 选 QPC（`0x6200D390`）或 `timeGetTime`（`0x6200D5B0`）实现 |
+| `0x6200D7A0` | `CTimeCounter::CreateTimer` | function | 首调 `QueryPerformanceFrequency` 探测 QPC → 写 `ms_dwState \|= 2` → 递归一次选定实现。核数 >1 时还在 `0x6200D7A0` 开头 `SetThreadAffinityMask` 绑 CPU0 |
+| `0x6200D390` | `CTimer_QPC::CTimer_QPC` | function | 构造 QPC 实现，vtable = `off_62026310`。**默认路径** |
+| `0x6200D5B0` | `CTimer_MMTimer::CTimer_MMTimer` | function | 构造 `timeGetTime` 实现，vtable = `off_6202632C`。**仅当 QPC 不可用时才走** |
 | `0x6200D500` | `CTimer_QPC::GetElapsedTime` | function | `(QPC_now - QPC_last) / QPC_freq`，返回 **float 秒**；`+0x10` 槽 |
-| `0x6200D570` | `CTimer_QPC::GetAbsoluteTime` | function | 原始计数 / 频率，**float 秒**；`+0x14` 槽。计时泵用它×1000 得 ms |
-| `0x424DE8` | `Adv_AutoPage_StartTimer` | function | 自动翻页建一次性计时器：档位 `dword[1]` 1→1500 / 2→2500 / 其他→300 ms；随后 `GetEventHandle` 存 `[+0x25E4]` |
+| `0x6200D570` | `CTimer_QPC::GetAbsoluteTime` | function | 原始计数 / 频率，**float 秒**；`+0x14` 槽。计时泵用它×1000 得 ms || `0x424DE8` | `Adv_AutoPage_StartTimer` | function | 自动翻页建**周期型**计时器（`SetTimerEvent(elapse, flags=0)`）：档位 `[esp+0x4c]` 1→1500 / 2→2500 / 其他→300 ms；随后 `GetEventHandle` 存 `[+0x25E4]`。**`ebx==0` 是该函数内恒定的零常量，已逐指令确认** |
 | `0x426650` | `Adv_AutoPage_Poll` | function | 自动翻页零超时轮询：要求 UI 可见、ADV 态 5、子态 3、窗口有焦点，然后 `WaitForSingleObject(handle, 0) == WAIT_OBJECT_0` 才 `sub_424F40` 推进并删计时器 |
 | `0x4266C0` | `Adv_AutoPage_CancelTimer` | function | `DeleteTimerEvent([+0x25E0])` 并把 `+0x25E0/+0x25E4` 清零 |
 | `0x62091054` | `CGMan_TextObj_PostComplete` | const | 文本播完时 `PostMessageA(hwnd, 0x4848, textObj, 0)`；`0x4848` 落 `MsgProc` 的 `0x400..0x7FFF` → `vtable+0x74 OnUser` |
 | `0x62087397` | `CGMan_GlyphFormat` | const | 由平滑开关算 `GetGlyphOutlineA` 的 `uFormat`：`neg/sbb/and 5/inc` → 开关 0 得 `1`(GGO_BITMAP)，非 0 得 `6`(GGO_GRAY8_BITMAP) |
 | `0x62084ABE` | `CGMan_CreateDefaultFont` | function | `CreateFontIndirectA` 用 Shift-JIS「ＭＳ ゴシック」（`0x6211B32C`）作兜底字体；中文黑体由 exe 经 `SetFont` 注入 |
-| `0x620E1980` | `CAppFrame::OnMouseWheel` | function | **导出函数存在**，`MsgProc` 把 `WM_MOUSEWHEEL`(0x20A) 分派到 `vtable+0x4C`，参数 `(flags, delta, POINT)`，`delta = wParam>>16`。**推翻「��版没有滚轮」的说法** |
+| `0x620E1980` | `CAppFrame::OnMouseWheel` | function | 基类是**空桩**（3 B）。`MsgProc` 把 `WM_MOUSEWHEEL`(0x20A) 分派到 `vtable+0x4C`，参数 `(flags=wParam, delta=HIWORD(wParam), POINT)` |
+| `0x004048A0` | `CGameFrame::OnMouseWheel` | function | **exe 子类对 `+0x4C` 槽的真正覆写**（子类 vtable 在 `.rdata 0x004D36C0`）。检查 `[ecx+0x344]&1`、`[ecx+0x314]` 非空，然后经 `[ecx+0x310]→[+0x18]→vtable[+0x48]` 三级转发。**证明原版真的消费滚轮** |
+| `0x004D36C0` | `CGameFrame_vftable` | data | exe 的游戏窗口子类 vtable，46 项。`+0x4C` = `0x004048A0`（滚轮覆写）。**找 exe 侧虚函数覆写的正确入口** |
 | `0x620E47A0` | `CD3DFrame::IntervalEvent` | function | 独立于 `UpdateFrame` 的固定间隔脉冲，`1.0f/intervalsPerSec` 累加后调 `vtable+0xA8 OnIntervalEvent(k)` |
-| `0x6200D7A0`区 | `CTimeCounter::ms_DefaultType` | global | `0x6203067C`，`SetDefaultTimerType` 写，`CreateTimer` 读 |
+| `0x6200D7A0`区 | `CTimeCounter::ms_DefaultType` | global | `0x6203067C`，初值 **0**（BSS）。`SetDefaultTimerType` 写（仅当传入 `0x7FFFFFFF` 时改写为 `1`），`CreateTimer` 读 |
 
 ---
 
 ## 12. 一句话总结
 
-**方向没错，有一处真错。**
+**方向没错，有一处真错，一处定时炸弹，三处自我更正。**
 
 - **打字机**：我的帧累加方案与原版一致（`docs/34` 结论成立），可以继续。
+  **`CMMTimer` 在这条路径上完全不参与**，所以不必担心「用了 `GetTickCount` 会漂移」——
+  原版计时器用的是 **QPC**（`CTimeCounter` 默认类型 0），本来就很准；而打字机压根不用它。
 - **自动翻页**：`CMMTimer` 与我「不等价」，但**正确的修法不是复刻 CMMTimer**，
   而是把 dt 累加换成 `Instant` deadline —— 因为原版自己也是零超时轮询、不要求精确。
+  **两个必须注意的点**：(1) `MAX_FRAME_DT = 0.1` 截断会让 dt 累加系统性偏慢；
+  (2) 原版靠 Win32 自动复位事件的「消费即清零」保证只推进一次，
+  我用 `deadline` 必须手动做等价的事（推进后置 `None`），否则会连推两次。
 - **字体**：`IksBase` 零 GDI，光栅化在 `Iks2DGrp` 用 `GetGlyphOutlineA` 动态炸位图。
   我的「系统字体 + `ab_glyph`」方向正确，`-20` 与 `MulDiv(15,96,72)` 也复算无误。
   补三处细节即可（平滑开关、兜底字体、DBCS 步进）。
-- **一处真错**：`rt-gfx/src/input.rs` 断言「原版没有 `WM_MOUSEWHEEL`」——
-  `IksApp!CAppFrame::OnMouseWheel` 是导出函数（`0x620E1980`）。需改注释。
+- **一处真错（且是双重错误）**：`rt-gfx/src/input.rs` 断言「原版没有 `WM_MOUSEWHEEL`」。
+  `IksApp!CAppFrame::OnMouseWheel` 是导出函数（`0x620E1980`），而且 **exe 的子类 vtable
+  把 `+0x4C` 槽换成了 `0x004048A0`，真的在处理滚轮**。需改注释。
 - **一处定时炸弹**：`filehash` 按 Unicode 字符而非字节。现在不炸（路径全 ASCII），
   但含中文/日文资源名时必错。
+
+**方法论教训（给后来者）**：本任务初版完全靠汇编推，把 `CMMTimer` 节点 `+8` 字段
+误判为「可动态翻转的信号标志」。伪代码一到手，`SetTimerEvent` 第 4 实参直接写 `+8`，
+一眼就知道是「一次性标志」。**纯汇编猜结构体字段语义，错误率不低；能拿到反编译就别硬猜。**
 - **一处读值错误**：`parse_int` 缺八进制。是否有实际影响取决于 U1。

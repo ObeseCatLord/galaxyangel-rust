@@ -467,6 +467,61 @@ impl Renderer {
         id
     }
 
+    /// 用新的像素内容覆盖一张**已存在**的贴图，尺寸必须完全相同。
+    ///
+    /// # 为什么需要这个（而不是「再 `upload` 一次」）
+    ///
+    /// [`upload`](Self::upload) 每次都新建 `wgpu::Texture` + `Sampler` + `BindGroup`，
+    /// 旧的**没有任何回收路径**（`textures` 只增不减）。对「一次上传、长期使用」的
+    /// UI 贴图这没问题；但对**每帧内容都在变**的图层（打字机正文、滚动列表）
+    /// 就是灾难：640×480 RGBA 是 1.2 MB，60 fps 下每秒 72 MB，
+    /// 几秒内就堆到几百张纹理。
+    ///
+    /// 而且它的失败方式是**静默**的：GPU 资源耗尽后 `create_bind_group` 返回的
+    /// 绑定组会让绘制直接不出现，没有任何错误码 —— 表现是「文字层消失」，
+    /// 但 CPU 侧一切正常（画布有像素、sprite 在列表里）。
+    /// 这个坑真的踩到了：见 `apps/desktop/src/modes/adv.rs` 的注释。
+    ///
+    /// # 返回
+    ///
+    /// `true` 表示更新成功；`false` 表示句柄无效或**尺寸变了**
+    /// （调用方应当改用 `upload` 新建一张）。尺寸不一致时**不做任何写入**，
+    /// 避免越界或局部更新的半张图。
+    pub fn update_texture(&mut self, id: TextureId, surf: &fmt_image::Surface) -> bool {
+        let idx = id.0 as usize;
+        if idx >= self.textures.len() {
+            return false;
+        }
+        let t = &self.textures[idx];
+        if t.width != surf.width || t.height != surf.height {
+            return false;
+        }
+        if surf.pixels.is_empty() {
+            return false;
+        }
+        let size = wgpu::Extent3d {
+            width: surf.width.max(1),
+            height: surf.height.max(1),
+            depth_or_array_layers: 1,
+        };
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &t._texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &surf.pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(surf.width * 4),
+                rows_per_image: Some(surf.height),
+            },
+            size,
+        );
+        true
+    }
+
     /// 该贴图的像素尺寸；句柄无效返回 `None`。
     pub fn texture_size(&self, id: TextureId) -> Option<(u32, u32)> {
         self.textures

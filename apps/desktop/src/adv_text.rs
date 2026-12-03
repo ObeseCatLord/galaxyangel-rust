@@ -61,8 +61,19 @@ const DRAW_SCALE: f32 = 1.0;
 
 /// 把当前 ADV 状态画成一张 640×480 的 RGBA8 纹理（透明底）。
 ///
-/// 返回的 [`Canvas`] 的 `pixels` 是 RGBA8（非预乘 alpha），
-/// 可直接作为纹理上传。
+/// # 只给测试用
+///
+/// 正式渲染走 [`render_adv_layer_typed`]（带逐字显隐）。保留这个版本是因为
+/// [`render_adv_layer_typed`] 的测试需要一个**独立的**逐像素基准：
+/// 两个函数各自算坐标、各自取字形，只要有一处漂移（行距、advance、
+/// `\c(n)` 色分组、转义跳过），像素就对不上。删了它就没有这个保证了。
+///
+/// # 返回值的 alpha 是**预乘**的
+///
+/// [`Canvas::blend`] 用预乘公式（`rgb = color*src_a/255 + dst*inv/255`），
+/// 所以 `pixels` 里的 RGB 已经乘过 alpha。上传给 `rt-gfx` 之前必须反预乘
+/// （见 `modes::adv::unpremultiply`），否则抗锯齿边缘和淡入中间帧会平方衰减。
+#[cfg(test)]
 pub fn render_adv_layer(font: &SystemFont, state: &AdvState) -> Canvas {
     render_adv_layer_with(font, state, None)
 }
@@ -76,6 +87,11 @@ pub fn render_adv_layer(font: &SystemFont, state: &AdvState) -> Canvas {
 ///
 /// 名表来自 `adv_sys.tbl`，是**数据**。做成参数让无 GPU／无资源的
 /// 测试也能跑（传 `None`），不必为了画一行字去读容器。
+///
+/// # 只给测试用
+///
+/// 理由同 [`render_adv_layer`]：它是 [`render_adv_layer_typed`] 的逐像素基准。
+#[cfg(test)]
 pub fn render_adv_layer_with(
     font: &SystemFont,
     state: &AdvState,
