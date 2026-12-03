@@ -4,7 +4,7 @@
 # 不要手改；改用工具写入：
 #   python tools/rev_add.py    --va 0x... --name ... --summary ...
 #   python tools/rev_update.py --va 0x... --field ... --value ...
-# 共 24 个 symbol + 5 个 data
+# 共 27 个 symbol + 5 个 data
 #   python tools/rev_retire.py --va 0x... --reason ...
 # 查询：python tools/rev_query.py 0x... | --grep 关键词 | --list
 
@@ -186,6 +186,22 @@ notes = '''
 '''
 
 [[symbol]]
+va = 0x41AD20
+module = 'GA_chs_window.exe'
+name = 'Scenario_RequestModeChange'
+kind = 'function'
+summary = '写 game+796 的四元组 {mode, x, 1, flag}（唯一写点），由 sub_404B20 每帧轮询消费后交给场景工厂 sub_405C70。\\Exit(n) 不写此字段。'
+confidence = 'confirmed'
+verified_by = 'rev-exit'
+verified_at = '2026-12-03T13:35:18+0900'
+evidence = ['docs/30-Exit参数.md §4.1', '写: 0x41B016/0x41B01d/0x41B027/0x41B02a ; 消费: sub_404B20 @ 0x404CD9']
+calls = [0x405C70]
+called_by = [0x41B060, 0x41B0DE]
+notes = '''
+a2 模式号: 1->11, 2->12, 3->14, 4->15, 5->4
+'''
+
+[[symbol]]
 va = 0x41B240
 module = 'GA_chs_window.exe'
 name = 'EntryNameToSceneType'
@@ -331,6 +347,36 @@ notes = '''
 @"(ss" 和 "@)ss" 是 4 字符完整字面量，硬匹配。
 选项调度不是自动的：脚本在 @)ss 之后用 [flg000N == 1]{ <L... } 分派。
 253 个 @(ss = 253 个 \SelStart = 253 个 @)ss。
+'''
+
+[[symbol]]
+va = 0x420460
+module = 'GA_chs_window.exe'
+name = 'Scenario_ExecExit'
+kind = 'function'
+summary = '处理 \\Exit(n) 指令：无条件快照VM状态+置this+946闩锁；仅当 n==4 时用 switch(w004) 置 game[776]+0x3C 位1..5 并与 +0x38 位1，每次落盘SAVEDATA。返回值恒为15，与 n 无关。'
+confidence = 'confirmed'
+verified_by = 'rev-exit'
+verified_at = '2026-12-03T13:35:10+0900'
+evidence = ['docs/30-Exit参数.md', '0x4205F6 cmp eax,4 ; 0x420603 switch(w004) ; 0x420662 if(w005)']
+calls = [0x41F410, 0x412570, 0x412600, 0x405AC0]
+called_by = [0x420A00]
+notes = '''
+n 不是模式号。1/2/5 在处理函数内无任何分支，差别仅在脚本预写的 w004/w098/w101/w102。见 docs/30
+'''
+
+[[symbol]]
+va = 0x4205F6
+module = 'GA_chs_window.exe'
+name = 'Scenario_Exit_EndingFlagsCheck'
+kind = 'const'
+summary = '\\\\Exit(n) 中唯一读 n 的指令：cmp eax,4。仅 n==4 才执行 switch(w004) 置 game[776]+0x3C 位1..5 + if(w005) 置 +0x38 位1 并落盘。'
+confidence = 'confirmed'
+verified_by = 'rev-exit'
+verified_at = '2026-12-03T13:35:25+0900'
+evidence = ['docs/30-Exit参数.md §2.3-2.4']
+notes = '''
+w004=1..5 对应五位女主角(11C0.scn L6-L32)；+0x3C 即 docs/27 D6 的 TITLE/TINY 判据
 '''
 
 [[symbol]]
