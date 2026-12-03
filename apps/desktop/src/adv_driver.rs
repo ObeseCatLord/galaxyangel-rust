@@ -38,8 +38,19 @@ pub enum Advance {
     Choices(Vec<String>),
     /// 脚本结束。
     End,
-    /// 卡住了（例如能证明的状态门控死点）。附原因。
-    Stalled(String),
+    /// 卡住了。附原因，以及**「当前状态无出口」**这个更具体的判定。
+    ///
+    /// 后者（`needs_preceding_state == true`）表示 VM 本身没出错，
+    /// 只是脚本依赖的全局 flag 在当前状态全是 0 —— 例如 `7090.scn` 的
+    /// `IDS0740`，它的选项中枢由前置剧情写入的 `flg0791..flg0795` 门控。
+    /// 原版玩家走到那里时这些 flag 必然已置好（入边图证明），
+    /// 是「逐文件冷启动」造出了原版静态不可达的全 0 状态。见 `docs/46`。
+    Stalled {
+        /// 人类可读的原因（含原始 VM 错误文本）。
+        why: String,
+        /// 是否属于「当前状态无出口、疑似缺前置剧情状态」。
+        needs_preceding_state: bool,
+    },
 }
 
 /// ADV 当前画面状态。
@@ -149,10 +160,20 @@ impl AdvDriver {
             let action = match self.vm.step() {
                 Ok(a) => a,
                 Err(e) => {
-                    // 把"数据层死点"和"实现 bug"分开报
+                    // 把"数据层死点"和"实现 bug"分开报。
+                    //
+                    // 单步配额用尽是**状态**问题不是**实现**问题：
+                    // 脚本在「所有前置 flag 为 0」时确实没有出口，
+                    // 而原版玩家走不到那个状态。所以要保留这个区分，
+                    // 不能像以前那样一律吞成「卡住」。
+                    let needs_preceding_state =
+                        matches!(e, rt_vm::VmError::StepLimitExceeded { .. });
                     let msg = format!("{e}");
                     self.state.waiting = false;
-                    return Ok(Advance::Stalled(msg));
+                    return Ok(Advance::Stalled {
+                        why: msg,
+                        needs_preceding_state,
+                    });
                 }
             };
             match action {

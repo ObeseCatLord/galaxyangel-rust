@@ -788,24 +788,81 @@ fn face_bgm_se_voice_map_to_their_real_argument_indices() {
 }
 
 // ----------------------------------------------------------------------
-// 防御性：不 panic、不死循环
+// 防御性：不 panic、不卡死
+//
+// 注意这里**不再**断言「纯空转被判定为死循环」—— 那个机制（`StalledLoop`）
+// 是我方发明的、原版没有的，已删除（见 `Vm::step` 的文档与 `docs/45`）。
+// 现在纯空转由**开发期兜底** `StepLimitExceeded` 拦下，且该兜底不改变
+// 正常脚本的推进语义。
 // ----------------------------------------------------------------------
 
 #[test]
-fn tight_infinite_loop_is_detected_as_stalled_not_hung() {
-    // `:L1 >L1` —— 纯空转。必须报 StalledLoop，而不是卡死。
+fn tight_infinite_loop_hits_step_limit_not_a_stalled_error() {
+    // `:L1 >L1` —— 纯空转。原版会一直转；我们不能卡死进程，
+    // 所以由单步配额拦下。关键：**不允许**出现任何「死循环判定」式的错误，
+    // 也不允许把「回到同一 pc」本身当成错误。
     let mut vm = vm_of(
         "IDS0001:{\r\n\
          :L0001\r\n\
          >L0001\r\n\
          }/\r\n",
-    );
+    )
+    .with_limits(Limits {
+        max_instr_per_step: 500,
+        max_call_depth: 64,
+        max_actions: 100,
+    });
     vm.start("IDS0001").unwrap();
     let err = vm.step().unwrap_err();
     assert!(
-        matches!(err, VmError::StalledLoop { .. }),
-        "应当被判定为原地打转，实际 {err:?}"
+        matches!(err, VmError::StepLimitExceeded { .. }),
+        "纯空转应由单步配额拦下，实际 {err:?}"
     );
+}
+
+#[test]
+fn revisiting_the_same_pc_with_unchanged_vars_is_not_an_error() {
+    // 这是 `7090.scn` `IDS0740` 的真实形状：一个状态门控中枢，
+    // 门控标志由**别的场景/存档**写入。单独启动时一个分支都不成立，
+    // 于是回到同一标签重扫。
+    //
+    // 原版没有死循环检测 ⇒ 我们必须**不报错**（除了开发期的配额兜底）。
+    // 然后用「外部写入门控标志」证明：同一个 pc 被反复访问之后，
+    // 状态一变就能正常走出去 —— 说明「重复访问同一 pc」本身不是错误。
+    let body = format!(
+        "IDS0001:{{\r\n\
+         :L0001\r\n\
+         {}\
+         >L0001\r\n\
+         :L0002\r\n\
+         @1(\r\n终于出来了。\r\n@@)\r\n\
+         \\Exit(0)\r\n\
+         }}/\r\n",
+        cond("flg0791 == 1", ">L0002\r\n")
+    );
+    let mut vm = vm_of(&body).with_limits(Limits {
+        max_instr_per_step: 10_000,
+        max_call_depth: 64,
+        max_actions: 100,
+    });
+    vm.start("IDS0001").unwrap();
+
+    // 第一次 step：门控全 0，会一直空转到配额用尽。
+    // 这本身**不是**「可证明的死循环」—— 不应当出现任何「打转判定」式错误。
+    let err = vm.step().unwrap_err();
+    assert!(
+        matches!(err, VmError::StepLimitExceeded { .. }),
+        "门控全 0 时应由配额兜底（而不是任何「死循环判定」），实际 {err:?}"
+    );
+
+    // 外部把门控标志写上（等价于「刚才那个场景写好了 flg0791」），
+    // 再 step 就必须一路走到对白 —— 证明同一个 pc 被反复访问**不会**被误判。
+    vm.set_var("flg0791", 1);
+    let act = vm.step().unwrap();
+    match act {
+        Action::Dialogue { lines, .. } => assert_eq!(lines, vec!["终于出来了。".to_string()]),
+        other => panic!("门控满足后应当直接出对白，实际 {other:?}"),
+    }
 }
 
 #[test]
@@ -828,7 +885,7 @@ fn loop_that_changes_variables_is_not_flagged_as_stalled() {
     let err = vm.step().unwrap_err();
     assert!(
         matches!(err, VmError::StepLimitExceeded { .. }),
-        "变量在变应触发配额而不是打转判定，实际 {err:?}"
+        "变量在变应触发配额，实际 {err:?}"
     );
 }
 

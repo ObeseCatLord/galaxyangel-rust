@@ -357,6 +357,27 @@ fn is_dialogue_open(t: &str) -> bool {
 }
 
 /// 解析对白块 `@1(` … `@@)`。
+///
+/// # 块是整体，空行不进 `lines`
+///
+/// `docs/45` 用全部 41 个 pak 实测：`@1(` 块共 **17977** 个，正确拆分后行数分布是
+/// **1 行 4900 / 2 行 8329 / 3 行 4748**（本机用同一口径复算，结果完全一致），
+/// 零空行、最大 3 行 —— 3 行正好是对白窗口的物理容量（y=384/408/432，行距 24）。
+/// 也就是说 **一个 `@1(` 块 = 一屏对白**。
+///
+/// 真实数据里有极少数块带多余空行（`7090.scn` 的 `IDS0740` 就是
+/// 2 行正文 + 1 个真空行），那是脚本作者手写留下的。原版遇到空行就是
+/// 「该行没有内容、不显示」，所以这里**跳过完全空白的行**，不把它收进 `lines`。
+///
+/// 注意：只跳 `trim().is_empty()`；带缩进的正文行原样保留（实测 303 行带缩进，
+/// 缩进有意义）。
+///
+/// # 已知边界：`@0(` 块不受「最多 3 行」这条约束
+///
+/// 全量实测里另有 **29 个 `@0(` 块**（不是 `@1(`），其中 26 个超过 3 行
+/// （最多 9 行）、1 个只有 1 行。它们的语义（是否是另一种窗口/分页）**尚未逆向**，
+/// 按章程「D 级是停下，不是自己实现」，这里**不做任何特殊处理**，与 `@1(` 走同一条
+/// 解析路径。跳过空行对它们同样适用（空行不显示）。
 fn parse_dialogue(cur: &mut Cursor<'_>) -> Result<Stmt, ParseError> {
     let open_line = cur.lineno();
     let head = cur.peek().unwrap_or_default().trim().to_string();
@@ -378,8 +399,12 @@ fn parse_dialogue(cur: &mut Cursor<'_>) -> Result<Stmt, ParseError> {
                 line: open_line,
             }));
         }
-        // 正文逐字节保留（行首缩进有意义：实测 303 行带缩进）
-        lines.push(l.to_string());
+        // 空行不显示（原版行为）⇒ 不进正文。
+        // 同时这也顺手吃掉了 `@1(\r\n` 与 `\r\n@@)` 之间因切行产生的边界空串。
+        if !t.is_empty() {
+            // 正文逐字节保留（行首缩进有意义：实测 303 行带缩进）
+            lines.push(l.to_string());
+        }
         cur.pos += 1;
     }
 
@@ -1157,14 +1182,39 @@ mod tests {
     }
 
     #[test]
-    fn dialogue_block_keeps_indent_and_blank_lines() {
+    fn dialogue_block_keeps_indent_but_skips_blank_lines() {
+        // 缩进有意义（实测 303 行带缩进）⇒ 保留；
+        // 空行不显示（原版行为，`docs/45` §3）⇒ 跳过。
         let src = crlf("IDS0001:{\n@1(\n  第一行\n\n  第二行\n@@)\n}/");
         let script = parse(&src).unwrap();
         let Stmt::Dialogue(d) = &script.scenes[0].body[0] else {
             panic!("应当是对白块");
         };
         assert_eq!(d.id, "1");
-        assert_eq!(d.lines, vec!["  第一行", "", "  第二行"]);
+        assert_eq!(d.lines, vec!["  第一行", "  第二行"]);
+    }
+
+    #[test]
+    fn dialogue_trailing_blank_line_is_skipped() {
+        // `7090.scn` `IDS0740` 的真实形态：2 行正文 + 末尾 1 个真空行。
+        // 空行必须不进 `lines`，否则会白白占掉对白窗口的一行屏位（物理容量 3 行）。
+        let src = crlf("IDS0001:{\n@1(\n第一行\n第二行\n\n@@)\n}/");
+        let script = parse(&src).unwrap();
+        let Stmt::Dialogue(d) = &script.scenes[0].body[0] else {
+            panic!("应当是对白块");
+        };
+        assert_eq!(d.lines, vec!["第一行", "第二行"]);
+    }
+
+    #[test]
+    fn dialogue_all_blank_body_yields_empty_lines() {
+        // 极端情形：块里全是空行 ⇒ `lines` 为空（不是错误，原版就是「什么都不显示」）。
+        let src = crlf("IDS0001:{\n@1(\n\n\n@@)\n}/");
+        let script = parse(&src).unwrap();
+        let Stmt::Dialogue(d) = &script.scenes[0].body[0] else {
+            panic!("应当是对白块");
+        };
+        assert!(d.lines.is_empty(), "全空行应得到空列表，实际 {:?}", d.lines);
     }
 
     #[test]

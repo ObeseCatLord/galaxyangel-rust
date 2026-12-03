@@ -414,9 +414,8 @@ impl Vm {
     ///
     /// - [`VmError::SceneNotFound`]：还没 `start`。
     /// - [`VmError::TargetNotFound`]：跳转目标解析不到（真实数据 0 例）。
-    /// - [`VmError::StepLimitExceeded`]：单步指令配额用尽（疑似死循环）。
+    /// - [`VmError::StepLimitExceeded`]：单步指令配额用尽（防「坏数据卡死」）。
     /// - [`VmError::CallDepthExceeded`]：`<L` 递归过深。
-    /// - [`VmError::StalledLoop`]：**可证明**的原地打转，见下。
     ///
     /// # 幂等性
     ///
@@ -424,26 +423,34 @@ impl Vm {
     /// 且不执行任何指令。这条很重要：`\Exit` 之后不该再跑，跨文件交出控制权
     /// 之后也不该重跑同一个跳转（否则会无限返回同一个 `SceneChange`）。
     ///
-    /// # 为什么会检测出「原地打转」
+    /// # 为什么**没有**「原地打转」检测（历史说明）
     ///
-    /// 真实数据里存在**状态门控的空转**，最典型的是 `ADS 0740`（hash `4232B2E3`）
-    /// 的「女神宿舍闲聊」中枢：
+    /// 本 VM 曾经有一个 `StalledLoop` 判定：把「回到同一个 `(场景, pc)` 且期间
+    /// 没写过变量」当成**可证明的死循环**并 `return Err`。**该机制已删除**，
+    /// 原因是它属于 A 级违规：
     ///
-    /// ```text
-    /// :L7090001
-    /// [ flg0791 == 1 ]{ @(ss ... @)ss }   ← 5 个可选话题，全部由 flg0791..flg0795 门控
-    /// [ flg0792 == 1 ]{ ... }
-    /// ...
-    /// >L7090001                            ← 一个都没解锁 ⇒ 无限重扫
-    /// ```
+    /// 1. **原版没有任何死循环检测**。引擎就是个 `while` 取指循环（`docs/42` §4），
+    ///    我们凭空加了一个会打断推进的机制 —— 这正是章程第二条之三禁止的
+    ///    「没逆向出来的东西自己发明」，对应「D 级是停下，不是自己实现」。
+    /// 2. **它的判据本身不成立**。执行状态远不止「变量」：跨场景的门控标志、
+    ///    「玩家还没按键」这件事都是状态。`ADS 0740`（hash `4232B2E3`）的
+    ///    宿舍闲聊中枢 `:L7090001` 就是这样被误判的 —— 它靠 `flg0791..flg0795`
+    ///    门控 5 个话题，那些标志由**别的场景/存档**写入，单独从本场景启动时
+    ///    全为 0，于是被当成「数据死点」报错，玩家看不到后面的剧情。
+    /// 3. **它改变了可感知结果** —— 它把「这个场景还能不能继续跑」从一个普通的
+    ///    控制流事实变成了致命错误 ⇒ A 级行为被改坏。
     ///
-    /// 引擎里这些 `flg` 由**之前的场景**写下；单独从一个场景启动、变量全 0 时，
-    /// 这段代码在真机上同样会一直转（它假设存档里已经有标志位）。
+    /// 删除后的实测变化（`--sweep`，317 个真脚本）：**卡住的错误文案变了，但
+    /// 「跑完 316 / 卡住 1」这个结果没变** —— `7090.scn` 依然跑不完，因为它在
+    /// 变量全 0 的冷启动前提下**确实**没有出口（`flg0791..0795` 由别的脚本
+    /// `IDS0700`/`IDS0725`/`IDS0733`/`IDS0741` 等写入）。原版在这个前提下同样
+    /// 会一直转。所以这个删除**不是**为了让数字变好看，而是为了让机制与原版一致：
+    /// 我们不替原版发明「什么时候算卡死」。
     ///
-    /// 因为本 VM 是确定性的、状态只由变量决定，所以「回到同一个
-    /// `(场景, pc)` 且期间没写过任何变量」就**证明**了会永远转下去。
-    /// 这时返回 [`VmError::StalledLoop`]，把「数据层面的死点」和
-    /// 「VM 实现的 bug」区分开——而不是傻等 20 万条指令配额。
+    /// 现在的行为与原版一致：**一直转到脚本自己给出出口**。防「坏数据卡死」的
+    /// 保护仍然存在，但都留在**开发期/工具侧**，不改变游戏运行语义：
+    /// [`Limits::max_instr_per_step`]（单步配额）、[`Limits::max_call_depth`]、
+    /// [`Limits::max_actions`]，以及 `--sweep` 自己的推进次数上限。
     pub fn step(&mut self) -> Result<Action> {
         if self.state != RunState::Running {
             return Ok(Action::Exit);
@@ -455,10 +462,6 @@ impl Vm {
             });
         };
         let mut executed: u32 = 0;
-        // 本轮 step 内到过的 `(场景, pc)`；一旦有变量写入就清空
-        // （写变量之后是新状态，之前到过不代表会重演）。
-        let mut visited: std::collections::HashSet<(SceneKey, usize)> =
-            std::collections::HashSet::new();
 
         loop {
             if executed >= self.limits.max_instr_per_step {
@@ -473,21 +476,6 @@ impl Vm {
             }
             executed += 1;
             self.stats.instr += 1;
-
-            // 确定性 + 无状态变化 ⇒ 再回到这里必然重演
-            if let Some(key) = self.current.clone() {
-                if !visited.insert((key, self.pc)) {
-                    self.stats.stalled_loops += 1;
-                    return Err(VmError::StalledLoop {
-                        executed,
-                        scene: self
-                            .current
-                            .as_ref()
-                            .map_or_else(String::new, |k| k.qualified()),
-                        pc: self.pc,
-                    });
-                }
-            }
 
             let Some(instr) = self.peek_instr().cloned() else {
                 // 走到程序末尾，等价于引擎在最后一条之后把行指针推过 `}/`，
@@ -529,8 +517,6 @@ impl Vm {
                     };
                     self.vars.insert(var, v);
                     self.stats.assigns += 1;
-                    // 状态变了 ⇒ 之前到过的位置不再代表「必然重演」
-                    visited.clear();
                     self.pc += 1;
                 }
 

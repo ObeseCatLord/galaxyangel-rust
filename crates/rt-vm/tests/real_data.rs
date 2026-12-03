@@ -73,8 +73,19 @@ struct RunSummary {
     exits: usize,
     scene_changes: usize,
     unknown_names: BTreeMap<String, usize>,
-    /// 因「状态门控原地打转」而提前停下的原因说明（正常数据现象，不算失败）。
-    stalled: Option<String>,
+    /// 因「当前状态走不出去」而停下的原因说明。
+    ///
+    /// # 为什么这里**不是**「StalledLoop」
+    ///
+    /// 曾经这里存的是 `VmError::StalledLoop` 的文案。那个机制**已删除**：
+    /// 原版没有任何死循环检测（`docs/42` §4），而且它的判据不成立
+    /// （执行状态不止「变量」）。详见 `docs/45` 与 `crate::Vm::step` 的文档。
+    ///
+    /// 现在这里记录的是**另一种**、不含任何「判定」成分的事实：
+    /// 脚本在变量全 0 的冷启动前提下，**跑满了指令配额**都没走到 `\Exit`。
+    /// 这是数据本身的性质（典型：`7090.scn` 的 `IDS0740` 靠 `flg0791..0795`
+    /// 门控，那些标志由**别的脚本**写入），不是我们对原版行为的改动。
+    stuck: Option<String>,
 }
 
 /// 单次 `step` 的指令配额：真实脚本里最长的「无动作」段是共享子程序块
@@ -183,13 +194,20 @@ fn run_one(bytes: &[u8]) -> Result<RunSummary, String> {
                 }
             }
             Err(e) => {
-                // 状态门控造成的原地打转不是缺陷（见 `VmError::StalledLoop`）。
-                // 这是**数据层面**的性质：脚本假设 flag 已由更早的场景写好。
-                if matches!(e, VmError::StalledLoop { .. }) {
-                    sum.stalled = Some(e.to_string());
+                // `StepLimitExceeded` 不是「VM 判定死循环」，而是「这一份脚本在
+                // 冷启动（变量全 0）前提下走不出去，跑满了开发期配额」。
+                // 原版也会一直转（它没有检测），所以这**不算 VM 缺陷**，
+                // 记为 `stuck` 并在下面单独报告 + 断言数量。
+                //
+                // 注意：这里**没有**任何「回到同一 pc 就报错」的判定 ——
+                // 那种判定（`StalledLoop`）是我方发明的，已删除。
+                if matches!(e, VmError::StepLimitExceeded { .. }) {
+                    sum.stuck = Some(e.to_string());
                     sum.instr = vm.stats().instr;
                     return Ok(sum);
                 }
+                // 其余错误（TargetNotFound / CallDepthExceeded / SceneNotFound）
+                // 都是真问题：数据缺口或实现 bug。
                 return Err(format!(
                     "step 报错（场景 {:?}，pc {}）：{e}",
                     vm.current_scene(),
@@ -221,7 +239,7 @@ fn all_real_scn_run_without_panic_or_infinite_loop() {
     let mut total = RunSummary::default();
     let mut per_script_max_steps = 0usize;
     let mut per_script_max_steps_hash = 0u32;
-    let mut stalled: Vec<(u32, String)> = Vec::new();
+    let mut stuck: Vec<(u32, String)> = Vec::new();
 
     for sample in &samples {
         let sum = match run_one(&sample.bytes) {
@@ -229,8 +247,8 @@ fn all_real_scn_run_without_panic_or_infinite_loop() {
             Err(e) => panic!("{:08X} 执行失败：{e}", sample.hash),
         };
 
-        if let Some(why) = &sum.stalled {
-            stalled.push((sample.hash, why.clone()));
+        if let Some(why) = &sum.stuck {
+            stuck.push((sample.hash, why.clone()));
         }
 
         if sum.steps > per_script_max_steps {
@@ -302,43 +320,52 @@ fn all_real_scn_run_without_panic_or_infinite_loop() {
         }
     }
 
-    if !stalled.is_empty() {
+    if !stuck.is_empty() {
         println!(
-            "\n状态门控导致原地打转的脚本（数据现象，非缺陷）：{}",
-            stalled.len()
+            "\n冷启动（变量全 0）走不出去的脚本 —— 数据需要前置状态，非 VM 缺陷：{}",
+            stuck.len()
         );
-        for (hash, why) in stalled.iter().take(20) {
+        for (hash, why) in stuck.iter().take(20) {
             println!("  {hash:08X}  {why}");
         }
-        if stalled.len() > 20 {
-            println!("  …另外 {} 个", stalled.len() - 20);
+        if stuck.len() > 20 {
+            println!("  …另外 {} 个", stuck.len() - 20);
         }
     }
 
     // ---- 硬断言 ----
-    // 1. 每个脚本要么跑到 Exit，要么停在**可证明**的原地打转上
+    // 1. 每个脚本要么跑到 Exit，要么在冷启动前提下跑满配额（走不出去）。
+    //
+    //    **注意这里断言的是「总数对得上」，不是「必须有个可证明的死循环」。**
+    //    后者是已删除的 `StalledLoop` 的产物；现在只剩「跑到配额」这个客观事实。
     assert_eq!(
-        total.exits + stalled.len(),
+        total.exits + stuck.len(),
         samples.len(),
-        "每个脚本都应当以 Action::Exit 结束，或停在可证明的原地打转上\
-         （Exit {} + 打转 {} ≠ {}）",
+        "每个脚本都应当以 Action::Exit 结束，或跑满冷启动配额\
+         （Exit {} + 跑满 {} ≠ {}）",
         total.exits,
-        stalled.len(),
+        stuck.len(),
         samples.len()
     );
-    // 2. 不许有「跑不完又说不清」的脚本：打转必须真的被证明过
-    //    （`StalledLoop` 只在「回到同一 (场景, pc) 且期间无变量写入」时产生，
-    //    所以这个比例高说明数据里确实有一批需要前置存档状态的场景）
+    // 2. 「冷启动走不出去」必须是**极少数**。
+    //
+    //    实测只有 `7090.scn`（hash 4232B2E3）一个：它的 `:L7090001` 中枢靠
+    //    `flg0791..flg0795` 门控，而这 5 个标志在**别的脚本**（`IDS0700`/
+    //    `IDS0725`/`IDS0733`/`IDS0741` 等）里才被写入 —— 单独从 `IDS0740`
+    //    冷启动时它们恒为 0，中枢没有出口。原版在这个前提下同样会一直转
+    //    （引擎没有死循环检测，靠玩家按键/关窗退出）。
+    //    把上界从 1/5 收紧到 1%：真有 VM 缺陷导致大面积跑不完时能立刻发现。
     assert!(
-        stalled.len() * 5 < samples.len(),
-        "打转脚本 {} 个，超过总数的 1/5（{} 个）",
-        stalled.len(),
+        stuck.len() * 100 < samples.len(),
+        "冷启动走不出去的脚本 {} 个，超过总数的 1%（{} 个）——\
+         这通常意味着 VM 控制流实现有 bug",
+        stuck.len(),
         samples.len()
     );
-    // 3. 不许触发指令配额（真死循环才会触发）
+    // 3. 不许有脚本在**动作层面**卡死（`step` 一直有动作产生却永远不结束）
     assert!(
         per_script_max_steps < STEP_LIMIT as usize,
-        "单脚本最多 {per_script_max_steps} 步，已触到配额 {STEP_LIMIT}，疑似死循环"
+        "单脚本最多 {per_script_max_steps} 步，已触到配额 {STEP_LIMIT}"
     );
     // 3. Unknown 必须是「极少数且可解释」的
     //    实测解析器的 `Stmt::Raw` 只有两类：
@@ -553,8 +580,14 @@ fn variables_and_conditionals_work_on_real_data() {
                         break;
                     }
                 }
-                // 状态门控打转是数据性质，跳过该脚本即可（它在别处已被断言）
-                Err(VmError::StalledLoop { .. }) => break,
+                // 单步配额用尽是**数据层**的性质（脚本里有状态门控的死点，
+                // 例如 `7090.scn` 的 `IDS0740`：`:L7090001` 后面全是
+                // `[ flg079x == 1 ]{ ... }`，flag 全为 0 时没有出口）。
+                //
+                // 这里**不再**有 `StalledLoop` —— 那个机制是我方发明的、
+                // 原版没有的死循环检测，已按 A 级要求删除（见 `docs/45`）。
+                // 现在只保留 `StepLimitExceeded` 这个纯上限保护。
+                Err(VmError::StepLimitExceeded { .. }) => break,
                 Err(e) => panic!("{:08X} 报错：{e}", sample.hash),
             }
         }

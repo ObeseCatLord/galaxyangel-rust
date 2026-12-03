@@ -61,8 +61,6 @@ pub struct VmStats {
     pub scene_advances: usize,
     /// 跳转目标解析失败次数（会让 `step` 报错）。
     pub unresolved_targets: usize,
-    /// 检测到可证明的原地打转的次数（见 [`crate::VmError::StalledLoop`]）。
-    pub stalled_loops: usize,
     /// `step` 报错次数。
     pub errors: usize,
     /// 最后一个错误信息。
@@ -103,7 +101,6 @@ impl VmStats {
         self.program_end += other.program_end;
         self.scene_advances += other.scene_advances;
         self.unresolved_targets += other.unresolved_targets;
-        self.stalled_loops += other.stalled_loops;
         self.errors += other.errors;
         if other.last_error.is_some() {
             self.last_error = other.last_error.clone();
