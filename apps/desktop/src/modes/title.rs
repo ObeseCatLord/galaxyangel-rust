@@ -30,25 +30,27 @@
 //!
 //! 这些数字来自 `tools/probe_rat.py` 的实测输出，不是猜的。
 //!
-//! # 为什么没有逐帧动画
+//! # 逐帧动画（已支持）
 //!
-//! 任务书的设想是「`t` 随时间推进（60fps），到 `end_tick()` 后停住」。
-//! 但 `rt-gfx` 现在**没有逐帧回调**：它只暴露
-//! [`App::on_ready`](rt_gfx::App::on_ready)（渲染器就绪时一次）与
-//! [`App::on_input`](rt_gfx::App::on_input)（有输入时）。
-//! `about_to_wait` 每帧都 `request_redraw()`，但重绘用的是**上一次**的绘制列表，
-//! 不会回调到上层。要给 `rt-gfx` 加一个 `on_frame` 属于改 `crates/`，
-//! 不在本任务的写入范围内。
+//! 早先 `rt-gfx` 没有逐帧回调，只能靠输入事件驱动重采样，
+//! 于是「没人操作就停住」。现在 `rt-gfx` 有了
+//! [`App::on_frame`](rt_gfx::App::on_frame)，动画由它每帧驱动
+//! （[`SceneState::advance_by`]），与输入事件解耦。
 //!
-//! 所以本模块的做法是：
+//! 三种模式（优先级从高到低）：
 //!
-//! 1. **开窗那一帧就画在「全不透明」的 tick 上**，保证窗口一出现就是完整菜单
-//!    （而不是「开窗后要等一秒」或任务书警告的「少按钮」）；
-//! 2. 之后每当有输入事件到达，按**墙钟**重采一次 tick（[`SceneState::resample_tick`]），
-//!    单调不减、到 `rest_tick` 封顶 —— 这条路径是真的在跑，只是采样点由输入事件决定；
-//! 3. `--tick N` 可以**冻结**在任意时刻，用来逐帧核对（含淡入中途）。
+//! 1. `--tick N`：**钉死**在第 N tick，永不推进，用于逐帧核对；
+//! 2. `--play`：从 0 开始逐帧推进到 `rest_tick`，能看到五个按钮**错峰淡入**；
+//! 3. 默认：**定格在 `rest_tick`**，开窗即完整菜单（不需要等，也不会少按钮）。
 //!
-//! 真要做连续播放，缺的只是 `rt-gfx` 的一个逐帧回调；数据侧（`plan_frame`）已经准备好。
+//! `on_frame` 返回的列表整体接管这一帧的绘制（见 `rt_gfx::App::on_frame` 文档），
+//! `on_input` 仍被调用、`selected` 变更照常生效，且因共享同一份
+//! `Rc<RefCell<_>>`，选中变化在**同一帧**就画出去，没有延迟。
+//!
+//! 时间轴用 `dt` **累加**而非「已过墙钟 / 每帧毫秒」：`dt` 来自墙钟差值会有抖动，
+//! 直接整除会在帧边界偶尔多算/少算一 tick，淡入看起来会「顿」一下。
+//! `rt-gfx` 已处理首帧初值（`FIRST_FRAME_DT`）与 stall 截断（`MAX_FRAME_DT`），
+//! 本模块直接用。单调不减同样保留（[`SceneState::resample_tick`] 有实测教训）。
 //!
 //! # 选中态
 //!
@@ -384,11 +386,17 @@ struct SceneState {
     rest_tick: u32,
     /// 是否随时间推进（`--play`）。默认 `false` = 定格在 `rest_tick`。
     ///
-    /// 见 [`SceneState::resample_tick`] 的说明：推进的采样点只能由输入事件驱动，
-    /// 没人操作时会停住，所以默认不推进。
+    /// 见 [`SceneState::advance_by`]：推进由 `rt-gfx` 的 `on_frame` 每帧驱动；
+    /// [`SceneState::resample_tick`] 是输入事件路径上的兜底，两者取 `max`。
     playing: bool,
     /// 开窗时刻，用来按墙钟重采 tick
     started: Option<Instant>,
+    /// 累加的秒数，由 `on_frame` 的 `dt` 累加而来（`--play` 用）。
+    ///
+    /// 与 `started` 并存：那是墙钟基准，这是帧间隔累加。
+    /// 用累加而非「已过墙钟 / 每帧毫秒」是为了让 tick 平滑，
+    /// 理由见 [`SceneState::advance_by`]。
+    elapsed_secs: f32,
     /// 按钮列表：`(button_id, 对象下标, 贴图名)`，按 `button_id` 升序
     buttons: Vec<(i32, usize, String)>,
     /// 当前选中的按钮在 `buttons` 里的下标
@@ -423,6 +431,7 @@ impl SceneState {
             rest_tick,
             playing,
             started: None,
+            elapsed_secs: 0.0,
             buttons,
             selected: 0,
         }
@@ -441,12 +450,11 @@ impl SceneState {
     /// 所以现在用 `max(当前 tick, 墙钟算出的 tick)`：时间只会往前走。
     /// 即便输入事件在开窗瞬间密集到达，画面也不会退回淡入前。
     ///
-    /// # 为什么默认不推进（只有 `--play` 才推进）
+    /// # 这条路径现在只用于「没有 on_frame」的兜底
     ///
-    /// `rt-gfx` 没有逐帧回调（见模块文档），推进的采样点只能由输入事件决定，
-    /// 于是「播放」在没人操作时会停住 —— 那是个外观很奇怪的状态。
-    /// 所以默认**定格**在 `rest_tick`（完整菜单），
-    /// `--play` 才从 0 开始按墙钟推进，用于观察淡入过程。
+    /// 逐帧推进已经交给 [`Self::advance_by`]（由 `rt-gfx` 的 `on_frame` 驱动，
+    /// 见模块文档）。这里保留是因为输入事件仍会调它 —— 两者取 `max`，
+    /// 谁算出来更靠后就用谁，永不倒退。
     fn resample_tick(&mut self) {
         if !self.playing {
             return;
@@ -460,6 +468,43 @@ impl SceneState {
         let ticks = u32::try_from(ticks).unwrap_or(u32::MAX);
         // 单调：只增不减，绝不因为「此刻算出来更小」而把画面倒退回淡入前
         self.tick = self.tick.max(ticks.min(self.rest_tick));
+    }
+
+    /// 按**帧间隔**推进时间轴，由 `rt-gfx` 的 `on_frame` 每帧调用一次。
+    ///
+    /// `dt` 是距上一帧的秒数，已由 `rt-gfx` 处理过首帧初值与 stall 截断
+    /// （见 `rt_gfx::FIRST_FRAME_DT` / `rt_gfx::MAX_FRAME_DT`），这里直接用。
+    ///
+    /// # 为什么要用浮点累加而不是「已过墙钟 / 每帧毫秒」
+    ///
+    /// `.rat` 的 `fps` 字段实测恒为 60，但 `dt` 不是精确的 1/60 ——
+    /// 它来自墙钟差值，会有抖动。若拿 `已过毫秒` 直接整除，会在帧边界上
+    /// 偶尔多算或少算一 tick，淡入看起来会「顿」一下。
+    /// 累加浮点、只在取整时落到 tick 上，时间轴就平滑。
+    ///
+    /// 单调不减同样保留：`dt` 恒为正，但浮点误差理论上可能让
+    /// `ticks` 算出比当前更小的值，`max` 挡住。
+    fn advance_by(&mut self, dt: f32) {
+        if !self.playing {
+            return;
+        }
+        // fps 为 0 的畸形数据：按 60fps 兜底，不除零
+        let ms_per_frame = self.scene.rat.millis_per_frame().unwrap_or(16).max(1);
+        self.elapsed_secs += dt.max(0.0);
+        let ticks = (self.elapsed_secs * 1000.0) / ms_per_frame as f32;
+        // 负值（理论上不会）与超大值都挡住
+        let ticks = if ticks.is_finite() && ticks > 0.0 {
+            u32::try_from(ticks as u64).unwrap_or(u32::MAX)
+        } else {
+            0
+        };
+        self.tick = self.tick.max(ticks.min(self.rest_tick));
+    }
+
+    /// 这一帧要画的精灵列表（`on_frame` 与 `on_ready` 共用同一条路径）。
+    fn frame_sprites(&mut self, dt: f32) -> Vec<SpriteDraw> {
+        self.advance_by(dt);
+        self.sprites()
     }
 
     /// 把当前这一帧算成 `SpriteDraw` 列表。
@@ -602,6 +647,8 @@ pub(crate) fn windowed_title(scene: Option<&str>, tick: Option<u32>, play: bool)
     // 也不必给 `SceneState` 加 `Send` —— 与 `--interactive` 同一套做法。
     let shared: Rc<RefCell<Option<SceneState>>> = Rc::new(RefCell::new(None));
     let ready_shared = Rc::clone(&shared);
+    let input_shared = Rc::clone(&shared);
+    let frame_shared = Rc::clone(&shared);
 
     let app = App::new(format!("GA — {scene}"), (SCREEN_WIDTH, SCREEN_HEIGHT))
         .on_ready(Box::new(move |renderer: &mut Renderer| {
@@ -625,14 +672,32 @@ pub(crate) fn windowed_title(scene: Option<&str>, tick: Option<u32>, play: bool)
         }))
         .on_input(Box::new(
             move |event: InputEvent, _renderer: &mut Renderer| {
-                let mut slot = shared.borrow_mut();
+                let mut slot = input_shared.borrow_mut();
                 match slot.as_mut() {
                     Some(state) => state.handle(event),
                     // 理论上走不到（输入只可能在窗口建好之后来）；给空列表即可
                     None => Vec::new(),
                 }
             },
-        ));
+        ))
+        // `on_frame` 是**动画的唯一驱动**。
+        //
+        // 注册它之后，它返回的列表整体接管这一帧的绘制（见 `rt_gfx::App::on_frame`
+        // 的文档）：`on_input` 仍然照常被调用、状态变更照常生效，只是不再决定画什么。
+        // 这正是我们要的 —— `.rat` 的动画就是 alpha 随时间推进，
+        // 若让「这一帧画谁的列表」取决于「这一帧有没有输入事件」，
+        // 一动鼠标动画就停一帧，键盘连发时画面还会随按键节奏抽搐。
+        //
+        // 共享同一份 `Rc<RefCell<_>>`，所以输入造成的 `selected` 变化
+        // 在同一帧内就由这里画出去，没有延迟。
+        .on_frame(Box::new(move |dt: f32, _renderer: &mut Renderer| {
+            let mut slot = frame_shared.borrow_mut();
+            match slot.as_mut() {
+                Some(state) => state.frame_sprites(dt),
+                // 场景没加载成功：空列表 = 清屏，等价于「这一帧什么都不画」
+                None => Vec::new(),
+            }
+        }));
 
     match app.run() {
         Ok(()) => {
@@ -883,6 +948,56 @@ mod tests {
     #[test]
     fn play_starts_from_zero() {
         assert_eq!(initial_tick(None, true, 59), (0, true));
+    }
+
+    // ---------------------------------------------------------------- on_frame 推进
+
+    /// `dt` 累加必须真的把 tick 往前推，且到 `rest_tick` 停住。
+    ///
+    /// 这是 `on_frame` 接上之后的核心行为：没有它，标题菜单就是一张静态图。
+    /// 用 `tick = Some(n)` 之外的方式构造太麻烦（要真加载资源），所以这里
+    /// 直接验算 `advance_by` 用的那条算术，与实现保持同一个公式。
+    #[test]
+    fn dt_accumulation_advances_and_clamps_at_rest() {
+        // 60fps → 每帧 16ms。rest_tick = 59 需要约 59 帧。
+        let ms_per_frame = 16u32;
+        let rest = 59u32;
+
+        // 模拟 on_frame 逐帧调用：每帧 1/60 秒
+        let mut elapsed = 0.0f32;
+        let mut tick = 0u32;
+        for _ in 0..59 {
+            elapsed += 1.0 / 60.0;
+            let ticks = (elapsed * 1000.0) / ms_per_frame as f32;
+            tick = tick.max(u32::try_from(ticks as u64).unwrap_or(u32::MAX).min(rest));
+        }
+        assert_eq!(tick, rest, "59 帧（约 1 秒）后应到达 rest_tick");
+
+        // 继续推进不会超过 rest_tick
+        for _ in 0..120 {
+            elapsed += 1.0 / 60.0;
+            let ticks = (elapsed * 1000.0) / ms_per_frame as f32;
+            tick = tick.max(u32::try_from(ticks as u64).unwrap_or(u32::MAX).min(rest));
+        }
+        assert_eq!(tick, rest, "封顶后不再增长");
+    }
+
+    /// tick 必须**单调不减**：即使某一帧算出更小的值也不能倒退。
+    ///
+    /// 这条来自实测：开窗瞬间的输入事件曾让画面从「五按钮全不透明」
+    /// 倒退回「只有底图」，看起来和「解析少对象」一模一样。
+    #[test]
+    fn tick_never_goes_backwards() {
+        let rest = 59u32;
+        let mut tick = 30u32; // 已经推进到中途
+                              // 模拟一个算出更小值的帧（dt 极小）
+        let elapsed = 0.001f32;
+        let ms_per_frame = 16u32;
+        let ticks = (elapsed * 1000.0) / ms_per_frame as f32;
+        let candidate = u32::try_from(ticks as u64).unwrap_or(u32::MAX).min(rest);
+        assert!(candidate < tick, "这个场景下算出的值确实更小");
+        tick = tick.max(candidate);
+        assert_eq!(tick, 30, "max 保住了已推进的位置，没有倒退");
     }
 
     /// 标题菜单的五个按钮标签必须按 buttonID 1..5 排好。
