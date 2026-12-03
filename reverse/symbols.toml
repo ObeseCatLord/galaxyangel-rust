@@ -4,7 +4,7 @@
 # 不要手改；改用工具写入：
 #   python tools/rev_add.py    --va 0x... --name ... --summary ...
 #   python tools/rev_update.py --va 0x... --field ... --value ...
-# 共 29 个 symbol + 5 个 data
+# 共 35 个 symbol + 5 个 data
 #   python tools/rev_retire.py --va 0x... --reason ...
 # 查询：python tools/rev_query.py 0x... | --grep 关键词 | --list
 
@@ -317,6 +317,20 @@ _strnicmp 前缀匹配，大小写不敏感。
 '''
 
 [[symbol]]
+va = 0x41F460
+module = 'GA_chs_window.exe'
+name = 'Scenario_SceneChg'
+kind = 'function'
+summary = '\\\\SceneChg 指令处理器：sub_41F410(this,7) 读满 7 个参数到 this+11836..11860；若 args[1] >= 500（事件 CG）则用 div(args[1]-500,32) 定位并置位 game[776]+80 起的 512 位回览解锁位图'
+confidence = 'confirmed'
+verified_by = 'rev-bg'
+verified_at = '2026-12-03'
+evidence = ['IDA 反汇编 0x41F460；调用点仅 sub_420A00 case 0；div 的商须 <0x10 才写（对应 16 个 dword = 512 位）']
+notes = '''
+这解释了 BG 键 >=500 全是 pjc 事件 CG、<500 全是 pjbk 背景的分界
+'''
+
+[[symbol]]
 va = 0x41F650
 module = 'GA_chs_window.exe'
 name = 'Scenario_EscapeFontColor'
@@ -410,6 +424,20 @@ notes = '''
 '''
 
 [[symbol]]
+va = 0x422080
+module = 'GA_chs_window.exe'
+name = 'Adv_SyncScenarioArgs'
+kind = 'function'
+summary = '把场景对象 this+11836 起 10 个 dword 同步到 ADV 状态结构 a2+184 起；因 ADV 对象基址差 348，落点即 adv+532..+571，于是 \\\\SceneChg 的 args[0..6] 依次成为 adv+532/536/540/544/548/552/556。同函数还同步 ID/文件名/模式位/17 个文本槽'
+confidence = 'confirmed'
+verified_by = 'rev-bg'
+verified_at = '2026-12-03'
+evidence = ['IDA 反汇编 0x422080：qmemcpy 式 10 次 dword 拷贝 this+11836 -> a2+184；调用点 0x42768D 传入 this+348']
+notes = '''
+这是把 \\SceneChg 7 参数接到绘制函数的关键一跳
+'''
+
+[[symbol]]
 va = 0x422700
 module = 'GA_chs_window.exe'
 name = 'AdvScene_CreateWindows(classB)'
@@ -453,6 +481,20 @@ notes = '''
 '''
 
 [[symbol]]
+va = 0x424070
+module = 'GA_chs_window.exe'
+name = 'Adv_SceneChg_DrawBg'
+kind = 'function'
+summary = '\\\\SceneChg 的 BG 绘制：读 Bg.tbl:BG 段，wsprintf %03d 拼 key，PATH+文件名拼全路径，CGMan::OpenGObj 后 Move(x,y)；再 OpenSection PLACE/PLACE_NO_CHANGE 挂场景名条；按 this+532 过渡种类分流（1/2=600ms 全屏淡入, 3=置空白标志, 其余=直切）'
+confidence = 'confirmed'
+verified_by = 'rev-bg'
+verified_at = '2026-12-03'
+evidence = ['IDA 反汇编 0x424070 全文；this+536 经 %03d 查 Bg.tbl:BG；1306/1306 次 \\\\SceneChg 的 arg2 补零后命中 BG 段']
+notes = '''
+BG 全为 TBM 640x480，位于 gadat030.pak。此路径与 .rat 无关
+'''
+
+[[symbol]]
 va = 0x426540
 module = 'GA_chs_window.exe'
 name = 'Adv_ToggleAuto'
@@ -464,6 +506,48 @@ verified_at = '2026-12-03T13:17:32+0900'
 evidence = ['docs/31-输入映射.md §4.2']
 notes = '''
 0x423BE9 mov edi,[ecx+2E8h] 读 GameData+744；setz dl 取反；0x423BF7 call sub_426540。写回在 0x42662F。Esc 分支 0x423C4A 调 sub_426540(0) 强制关闭。sub_427B70 里 (Ctrl||自动模式) 会立即完成入场动画。
+'''
+
+[[symbol]]
+va = 0x4266F0
+module = 'GA_chs_window.exe'
+name = 'Adv_SceneChg_DrawFace'
+kind = 'function'
+summary = '立绘绘制：遍历 3 个槽位，读 Face.tbl:FACE 段 %03d 键，OpenGObj 后 GetRect 归一化到 (0,0)，再 Move 到 x+{-160,0,160}；用 SetPriority(base+{3,1,5}) 排序，a3 为真走 SetEffect(1,dur) 淡入否则 Show(1)；双缓冲 this+61596 切换'
+confidence = 'confirmed'
+verified_by = 'rev-bg'
+verified_at = '2026-12-03'
+evidence = ['IDA 反汇编 0x4266F0 全文，v33[]={-160,0,160}，v34[]={3,1,5}，v31=sub_427AA0(this,0x64)=100ms']
+notes = '''
+调用点 0x424377(sub_424070 传 this+224,flag=0) 与 0x4277BB(sub_427660 case17,flag=1)
+'''
+
+[[symbol]]
+va = 0x427AA0
+module = 'GA_chs_window.exe'
+name = 'Adv_ClampFadeDuration'
+kind = 'function'
+summary = '淡入淡出时长闸门：读 game+776+8（配置第 3 个 dword），若为 0 返回 1（瞬时）；若按住 Ctrl 返回 1；若请求值 <=1 返回 1；否则原样返回请求毫秒数'
+confidence = 'confirmed'
+verified_by = 'rev-bg'
+verified_at = '2026-12-03'
+evidence = ['IDA 反汇编 0x427AA0 全文；qmemcpy 自 *(this+4)+776，判 v4[2]==0 与 GetAsyncKeyState(17)']
+notes = '''
+调用点传入 600/0x258=600/20*5*bgid/100*fadekind/0x64=100
+'''
+
+[[symbol]]
+va = 0x429C40
+module = 'GA_chs_window.exe'
+name = 'Adv_CreateFadeQuad'
+kind = 'function'
+summary = '全屏淡入淡出遮罩：CGMan::CreatePrimeObj(4顶点, TRIANGLESTRIP, 颜色) + SetPriority(0xFFFF 最顶) + 顶点取自 GetClientRect 全客户区 + SetSaturation(0) + SetEffect((a2!=0)+1, 时长)。a2=0 用色表 a4: 1白 2红 3蓝 4绿 5品红 6黄 7青 默认黑'
+confidence = 'confirmed'
+verified_by = 'rev-bg'
+verified_at = '2026-12-03'
+evidence = ['IDA 反汇编 0x429C40 全文']
+notes = '''
+a3=0 时强制改 1。旧 quad 由 this+61780 保存并在新 quad 建好后 CloseGObj
 '''
 
 [[symbol]]
