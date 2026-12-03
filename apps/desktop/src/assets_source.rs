@@ -140,6 +140,21 @@ impl Assets {
     pub fn size(&self, key: &AssetKey) -> Option<u64> {
         self.sources.iter().find_map(|s| s.size(key).ok())
     }
+
+    /// 读出 `ga_base.tbl` 并解析成资源索引。
+    ///
+    /// # 为什么走 Assets 而不是直接开容器
+    ///
+    /// `ga_base.tbl` 是**资源索引表本身**，将来做 mod 时它必须能被替换
+    /// （mod 想加新资源就得改这张表）。所以它也必须经过 `AssetSource` 链。
+    #[allow(
+        dead_code,
+        reason = "各模式迁移到「从表查路径」时会用；现在只有测试调用"
+    )]
+    pub fn resource_index(&self) -> Result<crate::resource_index::ResourceIndex, String> {
+        let bytes = self.read_path("ga_base.tbl")?;
+        crate::resource_index::ResourceIndex::parse(&bytes)
+    }
 }
 
 #[cfg(test)]
@@ -182,5 +197,34 @@ mod tests {
             return;
         };
         assert!(a.read_path("definitely_not_here_xyz.bin").is_err());
+    }
+
+    /// 端到端：`Assets` → `ga_base.tbl` → 资源索引 → 查到真实路径。
+    ///
+    /// 这是「资源系统走原版索引」的最小验证。
+    #[test]
+    fn resource_index_is_reachable_through_assets() {
+        let dir = fmt_hub::data_dir();
+        if !dir.is_dir() {
+            return;
+        }
+        let Ok(a) = Assets::open_default() else {
+            return;
+        };
+        let Ok(idx) = a.resource_index() else {
+            panic!("ga_base.tbl 应能通过 Assets 读到并解析");
+        };
+        // 脚本容器
+        let sce = idx.scenario_root().expect("BASE.SCENARIO 应存在");
+        assert_eq!(sce.pak(), Some("gadat001.pak"));
+        // ADV 窗口表（32 位那套）
+        let adv = idx.adv_table().expect("TEX32.ADV 应存在");
+        assert_eq!(adv.entry(), Some("Adv.tbl"));
+        // 标题菜单表（负责人想做的菜单要用它）
+        let title = idx.title_table().expect("TEX32.TITLE 应存在");
+        assert_eq!(title.entry(), Some("title.tbl"));
+        // 菜单表
+        let menu = idx.menu_table().expect("TEX32.MENU 应存在");
+        assert_eq!(menu.entry(), Some("Menu.tbl"));
     }
 }
