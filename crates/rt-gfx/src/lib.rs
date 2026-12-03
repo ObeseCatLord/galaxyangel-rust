@@ -27,6 +27,16 @@
 //! [`InputEvent`] 是与 winit 解耦的语义事件层。上层（`apps/desktop`）通过
 //! [`App::on_input`] 接收它，**不需要依赖 winit**。鼠标坐标在进入上层之前
 //! 就已经换算成 640×480 的游戏坐标（[`to_game_coords`] / [`Viewport::to_game`]）。
+//!
+//! # 时间
+//!
+//! [`App::on_frame`] 是**每帧**都会调用的回调，参数 `dt` 是距上一帧的秒数
+//! （首帧固定 1/60 秒、之后截断到 0.1 秒，见 [`window::FIRST_FRAME_DT`] /
+//! [`window::MAX_FRAME_DT`]）。它是 `.rat` 淡入淡出这类「只靠 alpha 变化」
+//! 的动画唯一能跑起来的途径 —— 输入回调只在有输入时触发，动画会停住。
+//!
+//! 两种回调同时注册时**画面归 `on_frame`**（每帧只有一个绘制权威），
+//! 取舍理由写在 [`App::on_frame`] 上。
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -37,7 +47,7 @@ pub mod window;
 
 pub use input::{to_game_coords, InputEvent, Viewport};
 pub use renderer::{RenderError, Renderer, TextureId, Vertex};
-pub use window::{App, InputFn, SetupFn, SpriteDraw};
+pub use window::{App, FrameFn, InputFn, SetupFn, SpriteDraw};
 
 /// 原版画面的逻辑分辨率（`docs/11` §6 的矩形都对得上 640×480）。
 pub const SCREEN_WIDTH: u32 = 640;
