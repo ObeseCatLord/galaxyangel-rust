@@ -1,0 +1,375 @@
+//! 合成核心的单元测试。
+//!
+//! 全部用手工拼出来的 RAT 字节（`build()`），**不依赖真实数据** ——
+//! 真实数据回归在 `tests/real_data.rs`。这样几何分支可以精确构造，
+//! 也不会因为没有游戏资源而跳过。
+
+use fmt_rat::Rat;
+
+use super::{plan_frame, plan_quads, scaled_side};
+use crate::{Rect, TextureTable};
+
+/// 一个手工构造对象记录的全部可变字段。
+///
+/// 用具名结构体而不是 8 元组：调用点全是 `Obj { pt: (229, 255), .. }` 这种，
+/// 读起来不用数逗号，也不会把 `pt` 和 `stretch` 传反。
+#[derive(Clone, Copy)]
+struct Obj<'a> {
+    name: &'a str,
+    parent: i32,
+    master: i32,
+    /// 关键帧上的屏幕左上角
+    pt: (i32, i32),
+    /// 关键帧上的缩放百分比
+    stretch: (i32, i32),
+    diffuse: u32,
+}
+
+impl<'a> Obj<'a> {
+    /// 最常见的情况：无父无 master、100% 缩放、满 alpha、位置 (0,0)。
+    fn plain(name: &'a str) -> Self {
+        Self {
+            name,
+            parent: -1,
+            master: -1,
+            pt: (0, 0),
+            stretch: (100, 100),
+            diffuse: 0xFFFF_FFFF,
+        }
+    }
+
+    /// 指定位置。
+    fn at(mut self, x: i32, y: i32) -> Self {
+        self.pt = (x, y);
+        self
+    }
+
+    /// 指定缩放百分比。
+    fn scale(mut self, sx: i32, sy: i32) -> Self {
+        self.stretch = (sx, sy);
+        self
+    }
+
+    /// 指定 diffuse。
+    fn diffuse(mut self, d: u32) -> Self {
+        self.diffuse = d;
+        self
+    }
+
+    /// 指定复制源。
+    fn master(mut self, m: i32) -> Self {
+        self.master = m;
+        self
+    }
+
+    /// 指定分组父对象。
+    fn parent(mut self, p: i32) -> Self {
+        self.parent = p;
+        self
+    }
+}
+
+/// 拼一张最小的 RAT：每个对象**只有 1 个关键帧**（pos=0），
+/// 所以采样结果就是原值，几何一目了然。
+fn build(objs: &[Obj<'_>]) -> Rat {
+    let mut b = Vec::new();
+    b.extend_from_slice(b"RAT ");
+    b.extend_from_slice(&60u16.to_le_bytes()); // fps
+    b.extend_from_slice(&0u16.to_le_bytes()); // state16
+    b.extend_from_slice(&100u32.to_le_bytes()); // frame
+    b.extend_from_slice(&10u16.to_le_bytes()); // fade_in
+    b.extend_from_slice(&20u16.to_le_bytes()); // fade_out
+    b.extend_from_slice(&0x8202u32.to_le_bytes()); // priority
+    b.extend_from_slice(&(objs.len() as u32).to_le_bytes());
+
+    // 对象记录表
+    for o in objs {
+        let mut rec = [0u8; 32];
+        let bytes = o.name.as_bytes();
+        let n = bytes.len().min(31);
+        rec[..n].copy_from_slice(&bytes[..n]);
+        b.extend_from_slice(&rec);
+        b.extend_from_slice(&o.parent.to_le_bytes());
+        b.extend_from_slice(&o.master.to_le_bytes());
+        b.extend_from_slice(&0x3000u32.to_le_bytes()); // state
+        b.extend_from_slice(&(-1i32).to_le_bytes()); // buttonID
+        // center 故意填一个「绝不可能等于 w/2」的值，用来证明它不参与几何
+        b.extend_from_slice(&(7i32).to_le_bytes());
+        b.extend_from_slice(&(9i32).to_le_bytes());
+    }
+    // 关键帧轨道（每对象 1 帧）
+    for (i, o) in objs.iter().enumerate() {
+        b.extend_from_slice(&(i as u32).to_le_bytes()); // owner
+        b.extend_from_slice(&1u32.to_le_bytes()); // keyCount
+        let mut key = [0u8; 40];
+        key[0..4].copy_from_slice(&0i32.to_le_bytes()); // pos = 0
+        key[4..8].copy_from_slice(&o.diffuse.to_le_bytes());
+        // yaw/pitch/roll 留 0（本层忽略它们）
+        key[20..24].copy_from_slice(&o.stretch.0.to_le_bytes());
+        key[24..28].copy_from_slice(&o.stretch.1.to_le_bytes());
+        key[28..32].copy_from_slice(&(-1i32).to_le_bytes()); // soundID
+        key[32..36].copy_from_slice(&o.pt.0.to_le_bytes());
+        key[36..40].copy_from_slice(&o.pt.1.to_le_bytes());
+        b.extend_from_slice(&key);
+    }
+    Rat::parse(&b).expect("手工构造的 RAT 必须合法")
+}
+
+fn table(pairs: &[(&str, u32, u32)]) -> TextureTable {
+    let mut t = TextureTable::new();
+    for (n, w, h) in pairs {
+        t.insert(n, *w, *h);
+    }
+    t
+}
+
+// ---------------------------------------------------------------- 缩放
+
+#[test]
+fn scaled_side_is_integer_percent_and_floors_like_the_reference() {
+    assert_eq!(scaled_side(640, 100), 640);
+    assert_eq!(scaled_side(600, 108), 648);
+    assert_eq!(scaled_side(182, 150), 273);
+    // 132 * 20 / 100 = 26.4 → 26（与 probe_rat.py 的整除一致，不四舍五入）
+    assert_eq!(scaled_side(132, 20), 26);
+    assert_eq!(scaled_side(640, 1), 6); // 6.4 → 6
+}
+
+#[test]
+fn zero_or_negative_percent_means_zero_size_not_one() {
+    // stretchY=0 是真实的 0 倍缩放（docs/28 §5.3），不是「未设置」
+    assert_eq!(scaled_side(480, 0), 0);
+    // 畸形负数不当成「反向」，直接 0
+    assert_eq!(scaled_side(480, -50), 0);
+    // 底边长为 0 时不需要再乘
+    assert_eq!(scaled_side(0, 300), 0);
+}
+
+#[test]
+fn scaled_side_does_not_overflow_on_absurd_inputs() {
+    // 被改坏的数据不能让这里 panic 或回绕
+    assert_eq!(scaled_side(u32::MAX, i32::MAX), u32::MAX);
+}
+
+// ---------------------------------------------------------------- 几何
+
+#[test]
+fn dest_is_pt_xy_with_percentage_scaled_texture_size() {
+    let rat = build(&[Obj::plain("a.t32").at(229, 255).scale(108, 100)]);
+    let q = plan_quads(&rat, 0, |_| Some((600, 132)));
+    assert_eq!(q.len(), 1);
+    assert_eq!(
+        q[0].dest,
+        Rect::new(229, 255, 648, 132),
+        "600×108% = 648，132×100% = 132"
+    );
+    assert_eq!(q[0].alpha, 255);
+    assert!(q[0].visible);
+}
+
+#[test]
+fn center_xy_never_affects_the_target_rect() {
+    // build() 把所有对象的 center 都写成 (7, 9) —— 绝不可能等于 w/2。
+    // 若实现里偷偷用 center 算位置，这条会立刻炸。
+    let rat = build(&[Obj::plain("a.t32").at(100, 200)]);
+    assert_eq!((rat.objects()[0].center_x, rat.objects()[0].center_y), (7, 9));
+    let q = plan_quads(&rat, 0, |_| Some((640, 480)));
+    assert_eq!(q[0].dest, Rect::new(100, 200, 640, 480));
+}
+
+#[test]
+fn negative_positions_are_kept_i32_not_clamped() {
+    // 对象被推到屏幕外是真实情况（宽 600 的对象放在 x=17 时右侧早已出屏）
+    let rat = build(&[Obj::plain("a.t32").at(-40, -30)]);
+    let q = plan_quads(&rat, 0, |_| Some((64, 64)));
+    assert_eq!((q[0].dest.x, q[0].dest.y), (-40, -30));
+    assert_eq!(q[0].dest.right(), 24);
+    assert!(q[0].visible, "出屏一半仍要画，裁剪是渲染层的事");
+    assert!(q[0].dest.intersects_screen(640, 480), "但仍和屏幕有重叠");
+}
+
+// ---------------------------------------------------------------- 可见性
+
+#[test]
+fn alpha_zero_is_invisible_but_still_listed() {
+    let rat = build(&[
+        Obj::plain("a.t32").diffuse(0x00FF_FFFF),
+        Obj::plain("b.t32"),
+    ]);
+    let q = plan_quads(&rat, 0, |_| Some((10, 10)));
+    assert_eq!(q.len(), 2, "不可见对象必须留在列表里，便于调试");
+    assert!(!q[0].visible);
+    assert_eq!(q[0].alpha, 0);
+    assert!(q[1].visible);
+    assert_eq!(q[1].alpha, 255);
+}
+
+#[test]
+fn a_flattened_object_has_zero_area_and_is_invisible() {
+    // stretchY=0：面积 0 所以不画，但 alpha 仍是 255 —— 两种「不画」要分得开
+    let rat = build(&[Obj::plain("a.t32").at(229, 134).scale(150, 0)]);
+    let q = plan_quads(&rat, 0, |_| Some((182, 181)));
+    assert_eq!(q[0].alpha, 255, "alpha 是 255");
+    assert_eq!(q[0].dest.h, 0, "但高是 0");
+    assert!(!q[0].visible, "面积 0 时 visible 必须是 false");
+    assert!(q[0].dest.is_empty());
+}
+
+#[test]
+fn missing_texture_size_yields_an_invisible_zero_rect_not_a_panic() {
+    let rat = build(&[Obj::plain("pteff01.prm").at(10, 10)]);
+    // .prm 不是贴图：调用方拿不到尺寸，这里传 None
+    let q = plan_quads(&rat, 0, |_| None);
+    assert_eq!(q.len(), 1, "仍要留一条，否则『少对象』和『淡出』分不清");
+    // 位置是已知的（来自关键帧），只有**尺寸**未知 —— 所以是「在 (10,10) 画一个 0×0」，
+    // 不是「在 (0,0)」。保留位置让调试器能指出「这张图本该出现在哪儿」。
+    assert_eq!(q[0].dest, Rect::new(10, 10, 0, 0));
+    assert!(q[0].dest.is_empty());
+    assert!(!q[0].visible);
+}
+
+// ---------------------------------------------------------------- tint
+
+#[test]
+fn tint_keeps_rgb_and_drops_alpha() {
+    let rat = build(&[Obj::plain("a.t32").diffuse(0x80FF_0000)]);
+    let q = plan_quads(&rat, 0, |_| Some((8, 8)));
+    assert_eq!(q[0].alpha, 0x80);
+    assert_eq!(q[0].tint, 0x00FF_0000, "alpha 不重复存进 tint");
+}
+
+// ---------------------------------------------------------------- 顺序
+
+#[test]
+fn quads_follow_object_array_order_never_sorted() {
+    // 三个对象，名字故意按「和 z 序相反」的顺序给：
+    // 若实现偷偷按名字/priority/buttonID 排过序，这条会炸。
+    let rat = build(&[
+        Obj::plain("z_top.t32"),
+        Obj::plain("m_mid.t32"),
+        Obj::plain("a_bottom.t32"),
+    ]);
+    let q = plan_quads(&rat, 0, |_| Some((10, 10)));
+    let order: Vec<usize> = q.iter().map(|x| x.source_object).collect();
+    assert_eq!(order, [0, 1, 2], "必须原样按数组顺序");
+    let names: Vec<&str> = q
+        .iter()
+        .map(|x| rat.objects()[x.source_object].name.as_str())
+        .collect();
+    assert_eq!(names, ["z_top.t32", "m_mid.t32", "a_bottom.t32"]);
+}
+
+#[test]
+fn parent_grouping_does_not_reorder_or_inherit_anything() {
+    // 子对象 lParent=0，但它排在父对象**后面**、且几何完全独立。
+    // 「分组 = 把子对象挪到父对象紧后面」或「子对象继承父的变换」都会让这条炸。
+    let rat = build(&[
+        Obj::plain("parent.tbm"),
+        Obj::plain("other.t32").at(50, 50),
+        Obj::plain("child.t32").parent(0).at(300, 400),
+    ]);
+    let q = plan_quads(&rat, 0, |_| Some((20, 20)));
+    assert_eq!(q[2].source_object, 2, "子对象仍在第 3 个位置");
+    assert_eq!(
+        q[2].dest,
+        Rect::new(300, 400, 20, 20),
+        "子对象用**自己的** pt，不叠加父对象的 (0,0)"
+    );
+}
+
+// ---------------------------------------------------------------- lMaster
+
+#[test]
+fn master_copies_share_one_texture_slot() {
+    // obj1/2 是 obj0 的副本：三个 quad 都指向同一个贴图下标
+    let rat = build(&[
+        Obj::plain("pkchap01.tbm"),
+        Obj::plain("pkchap01.tbm").master(0).at(10, 0),
+        Obj::plain("pkchap01.tbm").master(0).at(20, 0),
+    ]);
+    let q = plan_quads(&rat, 0, |_| Some((640, 90)));
+    assert_eq!(q.len(), 3);
+    assert!(q.iter().all(|x| x.texture == 0), "副本必须复用真身的贴图槽");
+    // 但位置各用各的关键帧
+    assert_eq!(q[1].dest.x, 10);
+    assert_eq!(q[2].dest.x, 20);
+}
+
+// ---------------------------------------------------------------- plan_frame
+
+#[test]
+fn plan_frame_texture_list_is_frame_independent_and_stable() {
+    let rat = build(&[
+        Obj::plain("a.t32"),
+        Obj::plain("b.t32").diffuse(0x00FF_FFFF), // 这一帧不可见
+    ]);
+    let tb = table(&[("a.t32", 10, 10), ("b.t32", 20, 20)]);
+    let p0 = plan_frame(&rat, 0, &tb);
+    let p99 = plan_frame(&rat, 99, &tb);
+    assert_eq!(p0.textures, ["a.t32", "b.t32"]);
+    assert_eq!(
+        p0.textures, p99.textures,
+        "贴图表不能随时刻变化，否则下标会指错图"
+    );
+    // 不可见的 b.t32 仍然在表里（它只是这一帧不画）
+    assert_eq!(p0.quads.len(), 2);
+    assert_eq!(p0.visible_quads().count(), 1);
+}
+
+#[test]
+fn plan_frame_uses_the_caller_table_for_sizes() {
+    let rat = build(&[Obj::plain("pteff03.t32").at(17, 88).scale(108, 100)]);
+    let tb = table(&[("pteff03.t32", 600, 132)]);
+    let p = plan_frame(&rat, 0, &tb);
+    assert_eq!(p.quads[0].dest, Rect::new(17, 88, 648, 132));
+    assert_eq!(p.quads[0].texture, 0);
+    assert_eq!(p.textures[p.quads[0].texture], "pteff03.t32");
+}
+
+#[test]
+fn plan_frame_is_case_insensitive_about_the_table() {
+    let rat = build(&[Obj::plain("Pkchap01.tbm")]);
+    let tb = table(&[("pkchap01.tbm", 640, 90)]);
+    let p = plan_frame(&rat, 0, &tb);
+    assert_eq!(p.quads[0].dest, Rect::new(0, 0, 640, 90));
+}
+
+#[test]
+fn plan_frame_with_an_empty_table_still_lists_every_texture() {
+    let rat = build(&[Obj::plain("a.t32")]);
+    let p = plan_frame(&rat, 0, &TextureTable::new());
+    assert_eq!(p.textures, ["a.t32"]);
+    assert_eq!(p.quads.len(), 1);
+    assert!(!p.quads[0].visible, "没有尺寸就画不出来");
+    assert_eq!(p.quads[0].dest, Rect::zero());
+}
+
+#[test]
+fn plan_frame_on_an_empty_rat_is_an_empty_plan() {
+    let rat = build(&[]);
+    let p = plan_frame(&rat, 0, &TextureTable::new());
+    assert!(p.textures.is_empty());
+    assert!(p.quads.is_empty());
+    assert_eq!(p.references_to("anything"), 0);
+}
+
+#[test]
+fn references_to_counts_quads_per_texture() {
+    let rat = build(&[
+        Obj::plain("a.t32"),
+        Obj::plain("a.t32").master(0).at(1, 0),
+        Obj::plain("b.t32").at(2, 0),
+    ]);
+    let tb = table(&[("a.t32", 4, 4), ("b.t32", 4, 4)]);
+    let p = plan_frame(&rat, 0, &tb);
+    assert_eq!(p.references_to("a.t32"), 2);
+    assert_eq!(p.references_to("b.t32"), 1);
+    assert_eq!(p.references_to("c.t32"), 0);
+}
+
+#[test]
+fn quad_area_is_the_pixel_count_of_the_target_rect() {
+    let rat = build(&[Obj::plain("a.t32")]);
+    let q = plan_quads(&rat, 0, |_| Some((640, 480)));
+    assert_eq!(q[0].area(), 640 * 480);
+}

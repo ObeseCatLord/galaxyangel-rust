@@ -68,10 +68,20 @@ pub struct SpriteDraw {
     /// 这让"一张 T32 里有多个部件"的情况可以只显示其中一块
     /// （见 `docs/22-UI分层细化.md`）。
     pub uv: [f32; 4],
+    /// 透明度 `0..=255`。`255` = 完全不透明（默认），`0` = 完全不可见。
+    ///
+    /// # 为什么是 `u8` 而不是 `f32`
+    ///
+    /// 这个字段的源头是 `.rat` 关键帧的 `diffuse`（`0xAARRGGBB`，A 就是 u8），
+    /// 中间不做任何表示转换，换算只发生在 [`Renderer::draw_uv_alpha`] 里。
+    /// 用 `f32` 会让「255 是不是等于 1.0」变成一个各调用点自己决定的问题。
+    ///
+    /// 默认 255 保证了改造前的所有调用点（只写 `new` / `clipped`）行为不变。
+    pub alpha: u8,
 }
 
 impl SpriteDraw {
-    /// 按贴图 + 位置构造（画整张，尺寸取贴图自身）。
+    /// 按贴图 + 位置构造（画整张，尺寸取贴图自身，完全不透明）。
     pub fn new(texture: TextureId, x: f32, y: f32) -> Self {
         Self {
             texture,
@@ -79,6 +89,7 @@ impl SpriteDraw {
             y,
             size: None,
             uv: [0.0, 0.0, 1.0, 1.0],
+            alpha: u8::MAX,
         }
     }
 
@@ -109,7 +120,18 @@ impl SpriteDraw {
             y,
             size: Some((dst_size.0 as f32, dst_size.1 as f32)),
             uv: [u0, v0, u1, v1],
+            alpha: u8::MAX,
         }
+    }
+
+    /// 设置透明度（builder 风格，可链式调用）。
+    ///
+    /// 单独一个方法而不是往 `new` 加参数：现有的 5 处调用点（`ui_layout`、
+    /// `plain`、`adv`、`interactive`）一行都不用改，`.rat` 侧则写成
+    /// `SpriteDraw::new(t, x, y).with_alpha(k.alpha)`，读起来就是「再多一个属性」。
+    pub fn with_alpha(mut self, alpha: u8) -> Self {
+        self.alpha = alpha;
+        self
     }
 }
 
@@ -412,9 +434,16 @@ impl ApplicationHandler for App {
                         },
                     };
                     let (wx, wy) = self.viewport.to_window(sprite.x, sprite.y);
-                    // 用 `draw_uv` 而不是 `draw`，这样 `SpriteDraw::clipped`
-                    // 设置的 UV 子区域才会生效（全图时 uv 就是 0..1，等价）
-                    renderer.draw_uv(sprite.texture, wx, wy, gw * sx, gh * sy, sprite.uv);
+                    // 用 `draw_uv_alpha` 而不是 `draw`，这样 `SpriteDraw::clipped`
+                    // 设置的 UV 子区域才会生效（全图时 uv 就是 0..1，等价），
+                    // 且 `SpriteDraw::with_alpha` 设的透明度才会落到顶点上
+                    // （alpha 255 时换算系数精确是 1.0，与改造前逐位相同）。
+                    renderer.draw_uv_alpha(
+                        sprite.texture,
+                        crate::renderer::Rect::new(wx, wy, gw * sx, gh * sy),
+                        sprite.uv,
+                        sprite.alpha,
+                    );
                 }
                 renderer.end_frame();
             }
@@ -428,5 +457,82 @@ impl ApplicationHandler for App {
         if let Some(window) = self.window.as_ref() {
             window.request_redraw();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 老 API `SpriteDraw::new` 必须产出「完全不透明」—— 回归保护。
+    ///
+    /// 加这个字段之前没有「透明」这个概念，等价于 alpha 永远是满的。
+    /// 现有 5 个调用点全靠默认值，默认值错了整个 UI 会一起变透明。
+    #[test]
+    fn new_sprite_is_opaque() {
+        let s = SpriteDraw::new(TextureId(3), 12.0, 34.0);
+        assert_eq!(s.alpha, u8::MAX);
+        assert_eq!(s.alpha, 255);
+        assert_eq!(s.uv, [0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(s.size, None);
+        assert_eq!((s.x, s.y), (12.0, 34.0));
+    }
+
+    /// `clipped` 也一样默认不透明（`BS_WIN` 等裁剪窗口不该变淡）。
+    #[test]
+    fn clipped_sprite_is_opaque() {
+        let s = SpriteDraw::clipped(
+            TextureId(1),
+            61.0,
+            7.0,
+            (133, 15),
+            (390, 0, 133, 15),
+            (640, 360),
+        );
+        assert_eq!(s.alpha, 255);
+        assert_eq!(s.size, Some((133.0, 15.0)));
+        // UV 仍然按 src/texture_size 算，没被 alpha 影响
+        assert!((s.uv[0] - 390.0 / 640.0).abs() < 1e-6);
+        assert!((s.uv[3] - 15.0 / 360.0).abs() < 1e-6);
+    }
+
+    /// `with_alpha` 只改 alpha，其余字段原样保留（链式、可重复设）。
+    #[test]
+    fn with_alpha_preserves_other_fields() {
+        let base = SpriteDraw::new(TextureId(9), 100.0, 200.0);
+        let faded = base.with_alpha(0);
+        assert_eq!(faded.alpha, 0);
+        assert_eq!(faded.texture, base.texture);
+        assert_eq!((faded.x, faded.y), (base.x, base.y));
+        assert_eq!(faded.size, base.size);
+        assert_eq!(faded.uv, base.uv);
+
+        // 再链一次覆盖前值
+        assert_eq!(faded.with_alpha(128).alpha, 128);
+    }
+
+    /// `with_alpha(255)` 与不调用 `with_alpha` 完全等价 —— 老画面零漂移的保证。
+    #[test]
+    fn with_alpha_255_is_identity() {
+        let plain = SpriteDraw::new(TextureId(2), 1.0, 2.0);
+        let explicit = SpriteDraw::new(TextureId(2), 1.0, 2.0).with_alpha(u8::MAX);
+        // Debug 比较覆盖所有字段，比逐字段断言更不容易漏
+        assert_eq!(format!("{plain:?}"), format!("{explicit:?}"));
+    }
+
+    /// `.rat` 的 `diffuse` A=0 语义是「当前不可见」（docs/28 §5.4）。
+    /// 这条把那个语义钉在 API 上：A=0 就该是 alpha 0，不是「不画」。
+    #[test]
+    fn rat_invisible_diffuse_maps_to_zero_alpha() {
+        // diffuse = 0x00FFFFFF → A = 0x00
+        let a = 0x00FF_FFFFu32 >> 24;
+        assert_eq!(a, 0);
+        let s = SpriteDraw::new(TextureId(5), 0.0, 0.0).with_alpha(a as u8);
+        assert_eq!(s.alpha, 0);
+
+        // diffuse = 0xFFFFFFFF → A = 0xFF
+        let a = 0xFFFF_FFFFu32 >> 24;
+        assert_eq!(a, 255);
+        assert_eq!(SpriteDraw::new(TextureId(5), 0.0, 0.0).with_alpha(a as u8).alpha, 255);
     }
 }

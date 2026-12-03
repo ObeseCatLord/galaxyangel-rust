@@ -1,0 +1,21 @@
+[package]
+name = "rt-rat-scene"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "RAT 场景合成层：把 .rat 描述表 + 贴图尺寸变成一帧的四边形绘制计划（纯计算，零外部依赖）"
+
+[dependencies]
+# 唯一的生产依赖：本层只是给 fmt-rat 的「对象表 + 轨道」加上渲染语义，
+# 不解析任何字节、不碰容器、不碰像素。
+fmt-rat.workspace = true
+
+[dev-dependencies]
+# 仅测试用：真实数据回归要从容器里取 RAT 与贴图载荷（tests/real_data.rs）。
+# 生产代码不依赖它们 —— 贴图尺寸是调用方以 (u32, u32) 传进来的。
+fmt-hub.workspace = true
+# 仅测试用：文件名 → 容器 hash。
+nametable.workspace = true
+# 仅测试用：从真实贴图头里取宽高，验证「尺寸 = 贴图宽 × stretch%」。
+fmt-image.workspace = true

@@ -1378,6 +1378,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rt-rat-scene"
+version = "0.1.0"
+dependencies = [
+ "fmt-hub",
+ "fmt-image",
+ "fmt-rat",
+ "nametable",
+]
+
+[[package]]
 name = "rt-vm"
 version = "0.1.0"
 dependencies = [

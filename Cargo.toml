@@ -7,6 +7,7 @@ members = [
     "crates/fmt-tbl",
     "crates/fmt-image",
     "crates/fmt-rat",
+    "crates/rt-rat-scene",
     "crates/scn-parser",
     "crates/fmt-font",
     "crates/rt-vm",
@@ -26,6 +27,7 @@ fmt-hub = { path = "crates/fmt-hub" }
 fmt-tbl = { path = "crates/fmt-tbl" }
 fmt-image = { path = "crates/fmt-image" }
 fmt-rat = { path = "crates/fmt-rat" }
+rt-rat-scene = { path = "crates/rt-rat-scene" }
 scn-parser = { path = "crates/scn-parser" }
 fmt-font = { path = "crates/fmt-font" }
 rt-vm = { path = "crates/rt-vm" }

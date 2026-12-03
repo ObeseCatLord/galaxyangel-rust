@@ -72,7 +72,18 @@ struct GpuTexture {
     _sampler: wgpu::Sampler,
 }
 
-/// 一个 sprite 顶点：屏幕像素位置 + 归一化 UV。
+/// 一个 sprite 顶点：屏幕像素位置 + 归一化 UV + 乘算颜色。
+///
+/// # 为什么必须有颜色通道
+///
+/// `.rat` 场景动画**几乎全部是 alpha 在跑**：38393 对相邻关键帧里 RGB 从未
+/// 变化，其中 21794 对**只有 A 在变**（见 `docs/28-rat格式.md` §5.4）。
+/// 顶点只有 `pos + uv` 时，透明度只能来自贴图自身的 alpha，
+/// 于是「同一张贴图在不同时刻半透明」根本无法表达 —— 标题菜单的五个按钮
+/// 只能同时出现，错峰淡入做不出来。
+///
+/// 颜色是**乘算**的（片元着色器里 `texture * vertex_color`），所以
+/// `[1, 1, 1, 1]`（[`NO_TINT`]）就是「原样显示」，与改造前逐位相同。
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub struct Vertex {
@@ -80,11 +91,103 @@ pub struct Vertex {
     pub pos: [f32; 2],
     /// 纹理坐标（0..1）
     pub uv: [f32; 2],
+    /// 乘算颜色 `[r, g, b, a]`，0..=1。默认 `[1, 1, 1, 1]`（原样显示）。
+    ///
+    /// alpha 走 `0..=1` 而不是 `0..=255`：它要和贴图采样值直接相乘，
+    /// 定点转浮点只在 [`alpha_to_factor`] 里做一次。
+    pub color: [f32; 4],
+}
+
+/// 「不着色、不透明」：乘算颜色白，等于改造前的行为。
+///
+/// 单独立一个常量而不是各处写 `[1.0; 4]`，是为了让「原样显示」这个意图
+/// 在调用点一眼可见，也免得将来改约定时漏掉某处。
+pub const NO_TINT: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
+
+/// 0..=255 的 alpha 字节 → 0.0..=1.0 的乘算系数。
+///
+/// 除以 [`u8::MAX`] 而不是 256：这样 `255` 精确得到 `1.0`，
+/// 乘上去是 IEEE 精确恒等 —— 「不透明」这条路径才不会引入哪怕 1 LSB 的偏差
+/// （这是「不破坏现有行为」的硬要求）。
+pub fn alpha_to_factor(alpha: u8) -> f32 {
+    f32::from(alpha) / f32::from(u8::MAX)
+}
+
+/// 屏幕上要画的目标矩形，单位是屏幕像素（左上角原点、Y 向下）。
+///
+/// 单独成结构体而不是散成 4 个 `f32` 参数：`x/y/w/h` 挨在一起时
+/// 调用点写错顺序（`w, h` 写成 `h, w`）编译器完全看不出来，
+/// 而这是 sprite 绘制里最常见的低级错误。
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Rect {
+    /// 左上角 X
+    pub x: f32,
+    /// 左上角 Y
+    pub y: f32,
+    /// 宽
+    pub w: f32,
+    /// 高
+    pub h: f32,
+}
+
+impl Rect {
+    /// 按左上角 + 尺寸构造。
+    pub const fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    /// 右下角坐标（不含）。
+    pub fn max(&self) -> (f32, f32) {
+        (self.x + self.w, self.y + self.h)
+    }
 }
 
 impl Vertex {
-    const ATTRS: [wgpu::VertexAttribute; 2] =
-        wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2];
+    const ATTRS: [wgpu::VertexAttribute; 3] =
+        wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x4];
+
+    /// 把一个屏幕矩形拆成两个三角形（6 个顶点），6 个顶点同色。
+    ///
+    /// 单拎出来是为了能单测：`draw_quad` 需要真的 GPU 设备才能跑，
+    /// 而「顶点颜色对不对」是纯算术，不该被设备挡住。
+    pub(crate) fn quad(dest: Rect, uv: [f32; 4], color: [f32; 4]) -> [Vertex; 6] {
+        let [u0, v0, u1, v1] = uv;
+        let (x, y) = (dest.x, dest.y);
+        let (x1, y1) = dest.max();
+        // 两个三角形成一个矩形
+        [
+            Vertex {
+                pos: [x, y],
+                uv: [u0, v0],
+                color,
+            },
+            Vertex {
+                pos: [x1, y],
+                uv: [u1, v0],
+                color,
+            },
+            Vertex {
+                pos: [x1, y1],
+                uv: [u1, v1],
+                color,
+            },
+            Vertex {
+                pos: [x, y],
+                uv: [u0, v0],
+                color,
+            },
+            Vertex {
+                pos: [x1, y1],
+                uv: [u1, v1],
+                color,
+            },
+            Vertex {
+                pos: [x, y1],
+                uv: [u0, v1],
+                color,
+            },
+        ]
+    }
 }
 
 /// 每帧共享的全局 uniform（目前只有屏幕尺寸）。
@@ -431,43 +534,36 @@ impl Renderer {
     /// 用 [`SpriteDraw::clipped`](crate::SpriteDraw::clipped) 生成 UV。
     /// 这让"一张 T32 里有多个逻辑部件"时能只显示其中一块
     /// （见 `docs/22-UI分层细化.md`）。
+    ///
+    /// 这是**原样显示**：不透明、不着色。要透明度用 [`Self::draw_uv_alpha`]，
+    /// 要乘算颜色用 [`Self::draw_uv_tinted`]。
     pub fn draw_uv(&mut self, id: TextureId, x: f32, y: f32, w: f32, h: f32, uv: [f32; 4]) {
+        self.draw_uv_tinted(id, Rect::new(x, y, w, h), uv, NO_TINT);
+    }
+
+    /// 画贴图的一部分，并乘一个 0..=255 的透明度。
+    ///
+    /// `alpha == 255` 与 [`Self::draw_uv`] 逐位等价（[`alpha_to_factor`] 精确保 1.0），
+    /// `alpha == 0` 完全不可见。这是 `.rat` 的 `diffuse` A 通道落到屏幕上的入口。
+    pub fn draw_uv_alpha(&mut self, id: TextureId, dest: Rect, uv: [f32; 4], alpha: u8) {
+        self.draw_uv_tinted(id, dest, uv, [1.0, 1.0, 1.0, alpha_to_factor(alpha)]);
+    }
+
+    /// 画贴图的一部分，并乘一个 RGBA 颜色（各项 0..=1）。
+    ///
+    /// 颜色是**乘算**而非覆盖：`255` 白的贴图乘 `[1,0,0,1]` 得到红，
+    /// 贴图自身的 alpha 仍然保留。未来的选中态高亮、整体淡出都走这里。
+    pub fn draw_uv_tinted(&mut self, id: TextureId, dest: Rect, uv: [f32; 4], tint: [f32; 4]) {
         if self.frame.is_none() || id.0 as usize >= self.textures.len() {
             return;
         }
 
-        let [u0, v0, u1, v1] = uv;
         let base = self.vertices.len() as u32;
-        let (x1, y1) = (x + w, y + h);
-        // 两个三角形成一个矩形
-        self.vertices.extend_from_slice(&[
-            Vertex {
-                pos: [x, y],
-                uv: [u0, v0],
-            },
-            Vertex {
-                pos: [x1, y],
-                uv: [u1, v0],
-            },
-            Vertex {
-                pos: [x1, y1],
-                uv: [u1, v1],
-            },
-            Vertex {
-                pos: [x, y],
-                uv: [u0, v0],
-            },
-            Vertex {
-                pos: [x1, y1],
-                uv: [u1, v1],
-            },
-            Vertex {
-                pos: [x, y1],
-                uv: [u0, v1],
-            },
-        ]);
+        let quad = Vertex::quad(dest, uv, tint);
+        self.vertices.extend_from_slice(&quad);
 
-        // 与上一个批次同纹理就合并，减少 draw call
+        // 与上一个批次同纹理就合并，减少 draw call。
+        // 注意**不能**因为 tint 不同就断批次：tint 在顶点里，不是批次状态。
         match self.batches.last_mut() {
             Some(last) if last.texture == id => last.range.end = base + 6,
             _ => self.batches.push(Batch {
@@ -582,7 +678,7 @@ impl Renderer {
     }
 }
 
-/// 建 sprite 管线：顶点两属性、alpha 混合、无 depth。
+/// 建 sprite 管线：顶点三属性、alpha 混合、无 depth。
 fn build_pipeline(
     device: &wgpu::Device,
     globals_layout: &wgpu::BindGroupLayout,
@@ -631,19 +727,15 @@ fn build_pipeline(
             compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format,
-                // 标准非预乘 alpha 混合：src_alpha / one_minus_src_alpha
-                blend: Some(wgpu::BlendState {
-                    color: wgpu::BlendComponent {
-                        src_factor: wgpu::BlendFactor::SrcAlpha,
-                        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                        operation: wgpu::BlendOperation::Add,
-                    },
-                    alpha: wgpu::BlendComponent {
-                        src_factor: wgpu::BlendFactor::One,
-                        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                        operation: wgpu::BlendOperation::Add,
-                    },
-                }),
+                // 标准非预乘 alpha 混合：src_alpha / one_minus_src_alpha。
+                //
+                // 改造前这里手写的就是这两个 `BlendComponent`，逐字段等于
+                // `wgpu::BlendState::ALPHA_BLENDING`（见 vendor/wgpu-types
+                // `lib.rs:2157`）：color 是 SrcAlpha/OneMinusSrcAlpha/Add，
+                // alpha 是 `BlendComponent::OVER` = One/OneMinusSrcAlpha/Add。
+                // 换成具名常量纯粹是让「我们本来就在混合」这件事显式化，
+                // **没有改变任何混合行为** —— 老画面不会因为这次改动变样。
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
         }),
@@ -652,7 +744,11 @@ fn build_pipeline(
     })
 }
 
-/// sprite 着色器：像素坐标 → NDC，纹理直接采样。
+/// sprite 着色器：像素坐标 → NDC，纹理直接采样，再乘顶点颜色。
+///
+/// 顶点颜色是 `.rat` 的 `diffuse` 落到屏幕上的唯一通道（见 [`Vertex::color`]）。
+/// 输出用**非预乘** alpha，与管线上的 `BlendState::ALPHA_BLENDING` 配对：
+/// 那边按 `SrcAlpha / OneMinusSrcAlpha` 混，这里就不能预乘，否则会暗一圈。
 const SHADER: &str = r#"
 struct Globals {
     screen: vec2<f32>,
@@ -666,10 +762,15 @@ struct Globals {
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) uv: vec2<f32>,
+    @location(1) color: vec4<f32>,
 };
 
 @vertex
-fn vs_main(@location(0) pos: vec2<f32>, @location(1) uv: vec2<f32>) -> VsOut {
+fn vs_main(
+    @location(0) pos: vec2<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) color: vec4<f32>,
+) -> VsOut {
     var out: VsOut;
     // 左上原点、Y 向下 → NDC
     let ndc = vec2<f32>(
@@ -678,12 +779,14 @@ fn vs_main(@location(0) pos: vec2<f32>, @location(1) uv: vec2<f32>) -> VsOut {
     );
     out.clip = vec4<f32>(ndc, 0.0, 1.0);
     out.uv = uv;
+    out.color = color;
     return out;
 }
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    return textureSample(sprite, samp, in.uv);
+    // 乘算：白 (=1,1,1,1) 时结果与改造前逐位相同
+    return textureSample(sprite, samp, in.uv) * in.color;
 }
 "#;
 
@@ -691,11 +794,17 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 mod tests {
     use super::*;
 
-    /// 顶点布局必须是紧凑的 16 字节（2 个 f32 × 2），与 WGSL 对齐。
+    /// 顶点布局必须是紧凑的 32 字节（2+2+4 个 f32 = 8 个 f32），与 WGSL 对齐。
+    ///
+    /// 这个数字**同时**是 `array_stride` 的来源（`build_pipeline` 用
+    /// `size_of::<Vertex>()`）。改布局忘了改这里，GPU 会按错的步长取顶点，
+    /// 表现为画面撕裂/错位而不是 panic —— 所以必须由测试钉死。
     #[test]
-    fn vertex_is_packed() {
-        assert_eq!(std::mem::size_of::<Vertex>(), 16);
+    fn vertex_is_packed_32_bytes() {
+        assert_eq!(std::mem::size_of::<Vertex>(), 32);
         assert_eq!(std::mem::align_of::<Vertex>(), 4);
+        // 8 个 f32，不多不少
+        assert_eq!(std::mem::size_of::<Vertex>(), 8 * std::mem::size_of::<f32>());
     }
 
     /// uniform 必须是 16 字节，满足 uniform 缓冲最小对齐。
@@ -715,9 +824,199 @@ mod tests {
     #[test]
     fn vertex_attr_offsets() {
         let attrs = Vertex::ATTRS;
-        assert_eq!(attrs[0].offset, 0);
-        assert_eq!(attrs[1].offset, 8);
+        assert_eq!(attrs.len(), 3, "颜色通道加上了，属性必须是 3 个");
+        assert_eq!(attrs[0].offset, 0); // pos
+        assert_eq!(attrs[1].offset, 8); // uv
+        assert_eq!(attrs[2].offset, 16); // color
         assert_eq!(attrs[0].shader_location, 0);
         assert_eq!(attrs[1].shader_location, 1);
+        assert_eq!(attrs[2].shader_location, 2);
+    }
+
+    /// 属性格式必须与本地字段宽度一致：`Float32x2`(8) + `Float32x2`(8) + `Float32x4`(16)。
+    #[test]
+    fn vertex_attr_formats_match_fields() {
+        let attrs = Vertex::ATTRS;
+        assert_eq!(attrs[0].format, wgpu::VertexFormat::Float32x2);
+        assert_eq!(attrs[1].format, wgpu::VertexFormat::Float32x2);
+        assert_eq!(attrs[2].format, wgpu::VertexFormat::Float32x4);
+        // 最后一个属性的末尾正好是 struct 的末尾，没有空洞
+        assert_eq!(attrs[2].offset + 16, std::mem::size_of::<Vertex>() as u64);
+    }
+
+    /// `alpha_to_factor(255)` 必须精确是 `1.0`，否则「不透明」会掉 1 LSB。
+    #[test]
+    fn alpha_full_is_exactly_one() {
+        assert_eq!(alpha_to_factor(255), 1.0);
+        assert_eq!(alpha_to_factor(0), 0.0);
+    }
+
+    /// 逐顶点 alpha → 顶点颜色的 a 分量（纯算术，不需要 GPU）。
+    #[test]
+    fn quad_alpha_zero_is_fully_transparent() {
+        let color = [1.0, 1.0, 1.0, alpha_to_factor(0)];
+        let q = Vertex::quad(
+            Rect::new(10.0, 20.0, 30.0, 40.0),
+            [0.0, 0.0, 1.0, 1.0],
+            color,
+        );
+        assert_eq!(q.len(), 6, "一个矩形 = 两个三角 = 6 个顶点");
+        for v in q {
+            assert_eq!(v.color[3], 0.0, "alpha=0 时每个顶点的 a 都必须是 0");
+            // RGB 不动，只有 A 参与淡出 —— 这正是 .rat 的形态
+            assert_eq!(&v.color[..3], &[1.0, 1.0, 1.0]);
+        }
+    }
+
+    /// `with_alpha(128)` 的 a 约等于 0.502（128/255）。
+    #[test]
+    fn quad_alpha_128_is_about_half() {
+        let a = alpha_to_factor(128);
+        assert!((a - 0.502).abs() < 0.001, "实际是 {a}");
+        let q = Vertex::quad(
+            Rect::new(0.0, 0.0, 1.0, 1.0),
+            [0.0, 0.0, 1.0, 1.0],
+            [1.0, 1.0, 1.0, a],
+        );
+        for v in q {
+            assert!((v.color[3] - a).abs() < f32::EPSILON);
+        }
+    }
+
+    /// 不透明度 255 产出的顶点颜色必须是纯白 —— 老 API 的回归保护。
+    #[test]
+    fn quad_tint_is_white_by_default() {
+        assert_eq!(NO_TINT, [1.0, 1.0, 1.0, 1.0]);
+        let q = Vertex::quad(
+            Rect::new(0.0, 0.0, 4.0, 5.0),
+            [0.0, 0.0, 1.0, 1.0],
+            NO_TINT,
+        );
+        for v in q {
+            assert_eq!(v.color, NO_TINT);
+        }
+    }
+
+    /// 顶点几何必须还是两个三角形、且位置/UV 与改造前一致。
+    ///
+    /// 颜色通道是**新增**的，不该挪动任何一个 pos/uv。
+    #[test]
+    fn quad_geometry_unchanged() {
+        let q = Vertex::quad(
+            Rect::new(10.0, 20.0, 30.0, 40.0),
+            [0.25, 0.5, 1.0, 0.75],
+            NO_TINT,
+        );
+        assert_eq!(q[0].pos, [10.0, 20.0]);
+        assert_eq!(q[0].uv, [0.25, 0.5]);
+        assert_eq!(q[1].pos, [40.0, 20.0]);
+        assert_eq!(q[1].uv, [1.0, 0.5]);
+        assert_eq!(q[2].pos, [40.0, 60.0]);
+        assert_eq!(q[2].uv, [1.0, 0.75]);
+        // 第二个三角与第一个共享对角
+        assert_eq!(q[3].pos, [10.0, 20.0]);
+        assert_eq!(q[4].pos, [40.0, 60.0]);
+        assert_eq!(q[5].pos, [10.0, 60.0]);
+        assert_eq!(q[5].uv, [0.25, 0.75]);
+    }
+
+    /// 释放 `Vertex` 时它必须是 `Pod` —— 直接 `bytemuck::cast_slice` 上去，
+    /// 中间夹了 padding 就会被 bytemuck 拒编或读错。
+    #[test]
+    fn vertex_casts_to_bytes_without_padding() {
+        let q = Vertex::quad(
+            Rect::new(1.0, 2.0, 3.0, 4.0),
+            [0.0, 0.0, 1.0, 1.0],
+            NO_TINT,
+        );
+        let bytes: &[u8] = bytemuck::cast_slice(&q);
+        assert_eq!(bytes.len(), 6 * 32);
+    }
+
+    /// `Rect` 的右下角必须是左上角 + 尺寸（`quad` 全靠它算第二个角）。
+    #[test]
+    fn rect_max_is_origin_plus_size() {
+        let r = Rect::new(10.0, 20.0, 30.0, 40.0);
+        assert_eq!(r.max(), (40.0, 60.0));
+        // 负尺寸（镜像/翻转）也要算对，不做 clamp
+        let r = Rect::new(40.0, 60.0, -30.0, -40.0);
+        assert_eq!(r.max(), (10.0, 20.0));
+    }
+
+    /// WGSL 必须能过 naga 的解析 + 校验。
+    ///
+    /// 没有 GPU 时 `Renderer::new` 根本跑不起来，着色器写错了要到开窗口
+    /// 那一刻才炸（而且 naga 的报错在 wgpu 里被包一层，很难读）。
+    /// naga 是纯 CPU 的，这里直接把真源码过一遍，把错误挡在单元测试里。
+    #[test]
+    fn shader_compiles_and_validates() {
+        let module = wgpu::naga::front::wgsl::parse_str(SHADER)
+            .unwrap_or_else(|e| panic!("WGSL 解析失败:\n{}", e.emit_to_string(SHADER)));
+        wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("WGSL 校验失败: {e:?}"));
+    }
+
+    /// 着色器的顶点输入必须与 `Vertex::ATTRS` 一一对应。
+    ///
+    /// 这是「三处同步」里最容易漏的一处：`ATTRS` 改了、WGSL 的
+    /// `@location` 没改，就会变成管线校验报错（或者更糟：读错通道）。
+    #[test]
+    fn shader_vertex_inputs_match_attrs() {
+        let module = wgpu::naga::front::wgsl::parse_str(SHADER).expect("WGSL 解析失败");
+        let vs = module
+            .entry_points
+            .iter()
+            .find(|e| e.name == "vs_main")
+            .expect("缺少 vs_main");
+
+        let mut found: Vec<(u32, wgpu::naga::VectorSize, wgpu::naga::Scalar)> = Vec::new();
+        for arg in &vs.function.arguments {
+            let Some(wgpu::naga::Binding::Location { location, .. }) = arg.binding else {
+                panic!("顶点入参必须有 @location");
+            };
+            let wgpu::naga::TypeInner::Vector { size, scalar } =
+                module.types[arg.ty].inner
+            else {
+                panic!("顶点入参必须是向量");
+            };
+            found.push((location, size, scalar));
+        }
+        found.sort_by_key(|(l, _, _)| *l);
+
+        assert_eq!(found.len(), Vertex::ATTRS.len(), "着色器入参个数必须等于属性个数");
+        for (i, (loc, size, scalar)) in found.iter().enumerate() {
+            assert_eq!(*loc, Vertex::ATTRS[i].shader_location, "第 {i} 个 location");
+            let want = Vertex::ATTRS[i].format;
+            let ok = match want {
+                wgpu::VertexFormat::Float32x2 => {
+                    *size == wgpu::naga::VectorSize::Bi && *scalar == wgpu::naga::Scalar::F32
+                }
+                wgpu::VertexFormat::Float32x4 => {
+                    *size == wgpu::naga::VectorSize::Quad && *scalar == wgpu::naga::Scalar::F32
+                }
+                other => panic!("没见过的顶点格式 {other:?}"),
+            };
+            assert!(ok, "location {loc} 的 WGSL 类型与 {want:?} 不符");
+        }
+    }
+
+    /// 片元输出必须是 4 分量：透明度要靠第 4 个分量参与混合。
+    #[test]
+    fn shader_fragment_outputs_rgba() {
+        let module = wgpu::naga::front::wgsl::parse_str(SHADER).expect("WGSL 解析失败");
+        let fs = module
+            .entry_points
+            .iter()
+            .find(|e| e.name == "fs_main")
+            .expect("缺少 fs_main");
+        let result = fs.function.result.as_ref().expect("片元必须有返回值");
+        let wgpu::naga::TypeInner::Vector { size, .. } = module.types[result.ty].inner else {
+            panic!("片元返回值必须是向量");
+        };
+        assert_eq!(size, wgpu::naga::VectorSize::Quad, "必须是 vec4<f32>");
     }
 }
