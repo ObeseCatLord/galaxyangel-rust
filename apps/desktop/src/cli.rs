@@ -1,6 +1,6 @@
 //! 命令行解析 —— **整个程序里唯一读 `std::env::args()` 的地方**。
 //!
-//! 7 个入口互斥，优先级（先命中先返回）：
+//! 八个入口互斥，优先级（先命中先返回）：
 //!
 //! | 交换式 | 动作 | 入口函数 |
 //! |---|---|---|
@@ -8,8 +8,13 @@
 //! | `--headless`（±`--ui`） | [`Action::Headless`] | [`crate::modes::headless::headless`] |
 //! | `--dump-window KEY` | [`Action::DumpWindow`] | [`crate::modes::dump::dump_window`] |
 //! | `--adv`（±`--script` / `--mode`） | [`Action::Adv`] | [`crate::modes::adv::windowed_adv`] |
+//! | `--interactive`（±`--hide`） | [`Action::Interactive`] | [`crate::modes::interactive::windowed_interactive`] |
 //! | `--ui` | [`Action::Ui`] | [`crate::modes::ui::windowed_ui`] |
 //! | （无参数） | [`Action::Default`] | [`crate::modes::plain::windowed`] |
+//!
+//! `--interactive` 必须排在 `--ui` **之前**判断：`ui` 这个 bool 只要求
+//! 「`--ui` 出现过」，所以 `--interactive --ui` 这种组合得先被
+//! `--interactive` 拦下，否则用户点名的模式会被静默换成静态版。
 //!
 //! # 本模块负责
 //!
@@ -44,6 +49,8 @@ pub(crate) enum Action {
     DumpWindow(String),
     /// `--adv`（可带 `--script` / `--mode`）：真脚本 + 真台词。
     Adv,
+    /// `--interactive`：开窗画 10 个窗口，键鼠可改画面（输入系统验收）。
+    Interactive,
     /// `--ui`：开窗画 10 个窗口。
     Ui,
     /// 无参数：开窗只画 `pawwin.t32`。
@@ -118,6 +125,10 @@ impl Cli {
         } else if args.iter().any(|a| a == "--adv") {
             // `--adv`：跑真脚本，显示真台词（M3 整合模式）
             Action::Adv
+        } else if args.iter().any(|a| a == "--interactive") {
+            // `--interactive`：输入系统演示，必须排在 `--ui` 之前，
+            // 否则 `--interactive --ui` 会被 `--ui` 抢走（`--ui` 只要出现就为 true）
+            Action::Interactive
         } else if ui {
             Action::Ui
         } else {
@@ -160,8 +171,11 @@ pub(crate) fn print_help() {
     println!("                 story   = 对话框 + 立绘框");
     println!("                 shipwalk = 再加地点/时间 HUD（舰内游走）");
     println!("                 battle / cutscene = 窗口集尚未逆向，目前不显示任何常驻窗口");
+    println!("  --interactive  开窗画 10 个窗口，键鼠可切换显隐（输入系统演示）");
+    println!("                 方向键选题、空格切换、左键点选、右键/Esc 复位；");
+    println!("                 本模式 Esc 不退出，关窗按钮退出");
     println!("  -h, --help     显示本帮助");
     println!();
-    println!("窗口模式下按 Esc 退出。");
+    println!("窗口模式下按 Esc 退出（--interactive 除外，见上）。");
     println!("资源目录默认 D:\\ga\\Dat，可用环境变量 GA_DAT_DIR 覆盖。");
 }

@@ -17,15 +17,27 @@
 //!
 //! 全部用**屏幕像素坐标**，原点左上、Y 向下 —— 与原版 D3D8 的 2D 习惯一致。
 //! NDC 转换只在着色器里发生一次。
+//!
+//! 这里说的「屏幕像素」是**游戏坐标（640×480）**：[`App`] 每帧用
+//! [`Viewport`] 把它换算成窗口物理像素再交给 [`Renderer`]。
+//! 窗口恰好 640×480 时换算退化成恒等，与改造前完全一致。
+//!
+//! # 输入
+//!
+//! [`InputEvent`] 是与 winit 解耦的语义事件层。上层（`apps/desktop`）通过
+//! [`App::on_input`] 接收它，**不需要依赖 winit**。鼠标坐标在进入上层之前
+//! 就已经换算成 640×480 的游戏坐标（[`to_game_coords`] / [`Viewport::to_game`]）。
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod input;
 pub mod renderer;
 pub mod window;
 
+pub use input::{to_game_coords, InputEvent, Viewport};
 pub use renderer::{RenderError, Renderer, TextureId, Vertex};
-pub use window::{App, SetupFn, SpriteDraw};
+pub use window::{App, InputFn, SetupFn, SpriteDraw};
 
 /// 原版画面的逻辑分辨率（`docs/11` §6 的矩形都对得上 640×480）。
 pub const SCREEN_WIDTH: u32 = 640;

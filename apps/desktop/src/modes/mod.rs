@@ -1,4 +1,4 @@
-//! 七个互斥入口的实现，一个子模块一个。
+//! 八个互斥入口的实现，一个子模块一个。
 //!
 //! ```text
 //! cli::Action           动作                本目录里的入口
@@ -7,6 +7,7 @@
 //! Headless              --headless [--ui]   headless::headless
 //! DumpWindow            --dump-window KEY   dump::dump_window
 //! Adv                   --adv               adv::windowed_adv
+//! Interactive           --interactive       interactive::windowed_interactive
 //! Ui                    --ui                ui::windowed_ui
 //! Default               (无参数)            plain::windowed
 //! ```
@@ -16,6 +17,9 @@
 //! main.rs 曾经 933 行、7 个模式挤在一起，加第 8 个模式（`docs/21` 规划的
 //! Battle / Cutscene）就要破 1200 行。现在每个模式的实现与它自己的注释、
 //! 失败提示、验收串都待在自己文件里，加模式不再动别人的代码。
+//!
+//! `interactive` 就是按这个约定加的第 8 个入口：新文件 + 在 `cli.rs` 里注册，
+//! 没有改动其它任何模式。
 //!
 //! # 本模块负责
 //!
@@ -33,6 +37,7 @@
 pub(crate) mod adv;
 pub(crate) mod dump;
 pub(crate) mod headless;
+pub(crate) mod interactive;
 pub(crate) mod plain;
 pub(crate) mod ui;
 

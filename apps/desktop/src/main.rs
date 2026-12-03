@@ -14,6 +14,7 @@
 //! | `--headless`（±`--ui`） | [`modes::headless::headless`] |
 //! | `--dump-window KEY` | [`modes::dump::dump_window`] |
 //! | `--adv`（±`--script` / `--mode`） | [`modes::adv::windowed_adv`] |
+//! | `--interactive`（±`--hide`） | [`modes::interactive::windowed_interactive`] |
 //! | `--ui`（±`--hide` / `--by-priority`） | [`modes::ui::windowed_ui`] |
 //! | （无参数） | [`modes::plain::windowed`] |
 //!
@@ -62,6 +63,7 @@ fn main() -> ExitCode {
         Action::Headless => modes::headless::headless(cli.ui, cli.order),
         Action::DumpWindow(key) => modes::dump::dump_window(&key),
         Action::Adv => modes::adv::windowed_adv(cli.script.as_deref(), cli.mode),
+        Action::Interactive => modes::interactive::windowed_interactive(&cli.hide, cli.order),
         Action::Ui => modes::ui::windowed_ui(&cli.hide, cli.order),
         Action::Default => modes::plain::windowed(),
     }
