@@ -188,7 +188,12 @@ fn run_script(name: &str, pak: u32, script: scn_parser::Script) -> Report {
                 // 才能跳出。固定选 0 会永远出不来。
                 let pick = choice_n % items.len();
                 choice_n += 1;
-                driver.choose(pick);
+                // `choose` 现在返回 `Result`（见 `adv_driver::AdvDriver::choose`
+                // 的注释）。sweep 里下标必然合法（`pick < items.len()`），
+                // 所以这里只记录不处理 —— 真要出错会体现在下一轮 advance 上。
+                if let Err(e) = driver.choose(pick) {
+                    eprintln!("sweep: 选项回填失败（第 {pick} 项）：{e}");
+                }
             }
             Ok(Advance::End) => {
                 finished = true;

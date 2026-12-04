@@ -1,9 +1,10 @@
 //! GA 初代 桌面壳 —— 只做**分派**：解析命令行（`cli.rs`），再交给 `modes/` 里对应的模式。
 //!
 //! ```text
-//! cargo run --offline -p desktop                 # 默认：开窗画 pawwin.t32
+//! cargo run --offline -p desktop                 # 默认：开窗画初始画面
 //! cargo run --offline -p desktop -- --help        # 全部开关
-//! cargo run --offline -p desktop -- --headless    # 不开窗，只验资源链路
+//! cargo run --offline -p desktop -- --adv         # 剧情模式（M3 整合）
+//! cargo run --offline -p desktop -- --debug title --tick 59   # 调试（需 debug-tools）
 //! ```
 //!
 //! # 开关 → 入口
@@ -11,18 +12,13 @@
 //! | 开关 | 入口 |
 //! |---|---|
 //! | `-h` / `--help` | [`cli::print_help`] |
-//! | `--headless`（±`--ui`） | [`modes::headless::headless`] |
-//! | `--dump-window KEY` | [`modes::dump::dump_window`] |
 //! | `--adv`（±`--script` / `--mode`） | [`modes::adv::windowed_adv`] |
-//! | `--interactive`（±`--hide`） | [`modes::interactive::windowed_interactive`] |
-//! | `--title` / `--scene`（±`--tick` / `--play`） | [`modes::title::windowed_title`] |
-//! | `--route N` | [`modes::title::print_route`]（不开窗，只查路由表） |
-//! | `--play-audio NAME`（±`--audio-*`） | [`modes::play::play_audio`]（不开窗，真出声） |
-//! | `--ui`（±`--hide` / `--by-priority`） | [`modes::ui::windowed_ui`] |
+//! | `--debug <子命令>` | [`modes::debug::run`]（**仅 debug-tools**） |
 //! | （无参数） | [`modes::plain::windowed`] |
 //!
-//! `--headless` 必须始终可用：无 GPU / 无桌面会话 / CI 都靠它验证
-//! 「容器 → 解码 → 尺寸」这条链没坏。
+//! 调试功能整块在 `debug-tools` feature 后面，所以本文件的 `Debug` 分派处只有
+//! **一处** `#[cfg]`。新增调试子命令不需要动这里 —— 分派在
+//! `modes/debug/mod.rs` 的 `run()` 里，那里是调试功能唯一的一处分派表。
 //!
 //! # 分工（`docs/14-模块职责边界.md` §2）
 //!
@@ -32,6 +28,15 @@
 //! * 窗口与 GPU → `rt-gfx`
 //!
 //! 本文件**只做分派**：不解析命令行（`cli.rs`），不实现任何模式（`modes/`）。
+
+// 发布构建（`--no-default-features`）里 `modes/{debug,title,sweep,dump,play,
+// headless,ui,interactive,router}` 整块不编译，于是 `assets::AlphaStats`、
+// `audio::play`、`ui_layout::priority_order` 这类只服务调试入口的辅助项就没有
+// 调用者了 —— 那 27 条 `never used` 是**预期状态**，不是代码腐烂。
+//
+// 只对发布形态放行，开发构建（默认带 debug-tools）仍然逐条检查死代码，
+// 所以真正的腐烂还是会报出来。放行写在这里而不是各模块：改动点只有一处。
+#![cfg_attr(not(feature = "debug-tools"), allow(dead_code))]
 
 mod adv_driver;
 mod adv_text;
@@ -61,35 +66,33 @@ fn main() -> ExitCode {
         }
     };
 
+    // 显示设置必须在**任何开窗入口**之前生效：它们改的是窗口层/渲染器的
+    // 进程级初值（`--fullscreen` → 建窗属性，`--logical-size` → 逻辑分辨率），
+    // 一旦某个模式已经 `App::run()`，这两个值就不再被读取了。
+    //
+    // 放在动作分派之前而不是各模式里：这样 `--debug <任一子命令>` 也能带这两个
+    // 开关（与统一入口之前的 `--ui --fullscreen` 等组合行为一致）。
+    if cli.fullscreen {
+        rt_gfx::window::set_start_fullscreen(true);
+    }
+    if let Some((w, h)) = cli.logical_size {
+        if !rt_gfx::set_logical_size(w, h) {
+            eprintln!("--logical-size {w}x{h} 无效（宽高都必须大于 0）");
+            return ExitCode::FAILURE;
+        }
+        println!("逻辑分辨率: {w}x{h}（默认 640x480）");
+    }
+
     match cli.action {
         Action::Help => {
             cli::print_help();
             ExitCode::SUCCESS
         }
-        Action::Headless => modes::headless::headless(cli.ui, cli.order),
-        Action::DumpWindow(key) => modes::dump::dump_window(&key),
         Action::Adv => modes::adv::windowed_adv(cli.script.as_deref(), cli.mode),
-        Action::Interactive => modes::interactive::windowed_interactive(&cli.hide, cli.order),
-        Action::Title => {
-            modes::title::windowed_title(cli.scene.as_deref(), cli.tick, cli.play, cli.route)
-        }
-        Action::Ui => modes::ui::windowed_ui(&cli.hide, cli.order),
-        Action::Sweep => modes::sweep::sweep(cli.sweep_limit, cli.verbose),
-        Action::PlayAudio => {
-            // `unreachable` 断言在 parse 里已经保证过（`PlayAudio` 只会在
-            // `--play-audio` 出现时被选中），这里给一个安全的兜底而不是 `unwrap()`。
-            let Some(name) = cli.audio.as_deref() else {
-                eprintln!("--play-audio 需要一个资源名，例如 --play-audio title.wav");
-                return ExitCode::FAILURE;
-            };
-            modes::play::play_audio(
-                name,
-                cli.audio_gain,
-                cli.audio_fade_ms,
-                cli.audio_loop,
-                cli.audio_secs,
-            )
-        }
+        // 整个文件**唯一**的调试分派处：具体子命令怎么跑由 `modes::debug::run`
+        // 决定，所以新增调试功能不需要在这一层加 cfg。
+        #[cfg(feature = "debug-tools")]
+        Action::Debug(cmd) => modes::debug::run(cmd),
         Action::Default => modes::plain::windowed(),
     }
 }

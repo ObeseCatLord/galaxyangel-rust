@@ -1,0 +1,439 @@
+//! `--debug <子命令>`：**所有调试功能唯一的入口**。
+//!
+//! ```text
+//! cargo run --offline -p desktop -- --debug title --scene ptbtn00.rat --tick 59
+//! cargo run --offline -p desktop -- --debug dump-window TALK_WIN
+//! cargo run --offline -p desktop -- --debug windows --by-priority
+//! cargo run --offline -p desktop -- --debug sweep --limit 10 --verbose
+//! cargo run --offline -p desktop -- --debug play-audio title.wav
+//! cargo run --offline -p desktop -- --debug headless --ui
+//! cargo run --offline -p desktop -- --debug route 3
+//! ```
+//!
+//! # 为什么要一个统一入口
+//!
+//! 统一之前 `cli.rs` 有 25 个平铺开关，其中 15 个是纯调试用的（场景预览、窗口导出、
+//! sweep、单曲播放、headless…）。它们混在游戏开关里，`--help` 要读很久才知道哪个是
+//! 玩家用的；而发布构建又必须一个都不带。收进 `--debug <子命令>` 之后：
+//!
+//! * 玩家要用的开关只剩 4 个：`--adv` / `--mode` / `--fullscreen` / `--logical-size`
+//! * 调试功能整块受 `debug-tools` feature 控制，发布构建（`--no-default-features`）
+//!   在**编译期**剔除，`--help` 里连调试节都不会出现
+//! * 加新调试功能只改本目录，`cli.rs` / `main.rs` 一行都不用动
+//!
+//! # 加一个调试子命令要改哪里（就这几处）
+//!
+//! 1. [`SUBCOMMANDS`] 加一行（名字 + 别名 + 参数摘要 + 逐行说明）——
+//!    帮助文本与「未知子命令」的报错清单都从这张表生成，不存在第二份清单
+//! 2. [`DebugCmd`] 加一个变体（**参数随变体走**，不散成 `Cli` 的字段）
+//! 3. [`DebugCmd::parse`] 里加一条 `match` arm
+//! 4. [`run`] 里加一条 `match` arm
+//! 5. 新文件写该子命令的参数解析与实现
+//!
+//! 1~4 都在本文件，5 只是一个新文件。`cli.rs`、`main.rs` 不用动：
+//! `main.rs` 只有**一处** `#[cfg(feature = "debug-tools")]` 的 `Action::Debug` 分派。
+//!
+//! # 旧（平铺开关）→ 新（子命令）对照
+//!
+//! | 旧（平铺开关） | 新 |
+//! |---|---|
+//! | `--title` / `--scene NAME`（± `--tick` / `--play`） | `--debug title` |
+//! | `--route N` | `--debug route N` |
+//! | `--dump-window KEY` | `--debug dump-window KEY` |
+//! | `--ui`（± `--hide` / `--by-priority`） | `--debug windows`（别名 `ui`） |
+//! | `--headless`（± `--ui` / `--by-priority`） | `--debug headless` |
+//! | `--interactive`（± `--hide` / `--by-priority`） | `--debug interactive` |
+//! | `--sweep`（± `--limit` / `--verbose`） | `--debug sweep` |
+//! | `--play-audio NAME`（± `--audio-*`） | `--debug play-audio NAME` |
+//!
+//! 行为一一对应：每个子命令的 `run` 都是**直接调用迁移前那个函数**，
+//! 本目录只多了一层「参数搬运」，没有一处业务逻辑被改写。
+//!
+//! # 本模块负责
+//!
+//! * 子命令表（[`SUBCOMMANDS`]）、解析分派（[`DebugCmd::parse`]）、执行分派（[`run`]）
+//! * `--debug` 在 `--help` 里的那一节（[`print_help_section`]）
+//! * 各子命令共用的参数小工具（[`value`] / [`values`] / [`present`] /
+//!   [`order`] / [`check_no_unknown`]）
+//!
+//! # 本模块不负责
+//!
+//! * 各模式的实际实现（仍在 `modes::title` / `modes::sweep` / … 里，一个都没搬）
+//! * 全局显示开关（`--fullscreen` / `--logical-size`，由 `cli.rs` 统一解析）
+//! * `--adv` 等游戏入口（不是调试功能，不在这里）
+
+mod dump_window;
+mod headless;
+mod interactive;
+mod play_audio;
+mod route;
+mod sweep;
+mod title;
+mod windows;
+
+#[cfg(test)]
+mod tests;
+
+use std::process::ExitCode;
+
+use crate::ui_layout::DrawOrder;
+
+// ---------------------------------------------------------------------------
+// 子命令表：**唯一**的一处
+// ---------------------------------------------------------------------------
+
+/// 一个调试子命令的元数据。
+///
+/// 帮助节与「未知子命令」报错都从 [`SUBCOMMANDS`] 生成，所以这张表既是
+/// 「有哪些子命令」的唯一清单，也是给人看的那份文档。
+pub(crate) struct Subcommand {
+    /// 子命令名（`--debug <name>`）。
+    pub(crate) name: &'static str,
+    /// 等价别名（为了兼容任务书里两种写法都出现过的情况）。
+    pub(crate) aliases: &'static [&'static str],
+    /// 名字后面还能跟什么（写给人看的摘要；真解析在各自的 `parse` 里）。
+    pub(crate) args: &'static str,
+    /// 逐行详细说明，帮助里原样打印。
+    pub(crate) lines: &'static [&'static str],
+}
+
+/// **唯一**的子命令表。
+///
+/// 加一个调试功能：这里加一行，再加 [`DebugCmd`] 变体、`parse` arm、`run` arm
+/// 和一个新文件。除此之外没有别处要改。
+pub(crate) const SUBCOMMANDS: &[Subcommand] = &[
+    Subcommand {
+        name: "title",
+        aliases: &[],
+        args: "[--scene NAME] [--tick N] [--play]",
+        lines: &[
+            "开窗画真画面：一张 .rat 场景（默认标题菜单 ptscr00.rat）",
+            "  --scene NAME 画任意 .rat，例：pqscr00.rat（暂停菜单）、poscr01.rat（设置）",
+            "  --tick N     冻结在该 tick（.rat 是错峰淡入：ptscr00 在 t=0 只有底图，",
+            "               t=59 才是五按钮全不透明 —— 逐帧核对时用它钉住时刻）",
+            "  --play       从 t=0 开始按墙钟推进（看淡入过程）；默认定格在完整画面",
+        ],
+    },
+    Subcommand {
+        name: "route",
+        aliases: &[],
+        args: "N",
+        lines: &[
+            "不开窗，只打印标题菜单按第 N 个按钮（1..5）会去哪：场景类型 + 表段键 + 目标 .rat",
+            "  与 --debug title 里按回车走同一张路由表（modes::router），所以结果逐字节相同",
+            "  1=新游戏 2=读档 3=设置 4=鉴赏 5=退出确认（不是退出程序）",
+        ],
+    },
+    Subcommand {
+        name: "windows",
+        aliases: &["ui"],
+        args: "[--hide KEY]... [--by-priority]",
+        lines: &[
+            "开窗，按 docs/11 §6.2 绘制全部 10 个 ADV 窗口",
+            "  --hide KEY     隐藏某个窗口（可重复），例如 --hide BS_WIN",
+            "  --by-priority  按 T32 头的 priority 排序绘制（会互相遮挡，仅作对照）",
+        ],
+    },
+    Subcommand {
+        name: "headless",
+        aliases: &[],
+        args: "[--ui] [--by-priority]",
+        lines: &[
+            "不开窗，加载 pawwin.t32 并打印尺寸与像素统计",
+            "  --ui           改为加载全部 10 个窗口并打印实际矩形（含断言核对）",
+            "  --by-priority  同上；按 T32 头的 priority 排（仅作对照）",
+        ],
+    },
+    Subcommand {
+        name: "interactive",
+        aliases: &[],
+        args: "[--hide KEY]... [--by-priority]",
+        lines: &[
+            "开窗画 10 个窗口，键鼠可切换显隐（输入系统演示）",
+            "  方向键选题、空格切换、左键点选、右键/Esc 复位；本模式 Esc 不退出，关窗按钮退出",
+            "  --hide KEY     初始隐藏某个窗口（可重复）",
+            "  --by-priority  按 T32 头的 priority 排序绘制（仅作对照）",
+        ],
+    },
+    Subcommand {
+        name: "dump-window",
+        aliases: &[],
+        args: "KEY",
+        lines: &[
+            "不开窗，把单个 UI 窗口导出成 PNG（写到 target/window_dump/KEY.png）",
+        ],
+    },
+    Subcommand {
+        name: "sweep",
+        aliases: &[],
+        args: "[--limit N] [--verbose]",
+        lines: &[
+            "不开窗，批量跑所有含台词的脚本，统计剧情模式完成度",
+            "  --limit N    只跑前 N 个脚本（None = 全部）",
+            "  --verbose    每个脚本打印一行结果",
+        ],
+    },
+    Subcommand {
+        name: "play-audio",
+        aliases: &[],
+        args: "NAME [--audio-gain N] [--audio-fade-ms N] [--audio-loop] [--audio-secs F]",
+        lines: &[
+            "不开窗，把容器里的 wav 真正播出来（waveOut，单声道 16-bit）",
+            "  例：--debug play-audio title.wav（标题 BGM，100.1 秒 / 44100 Hz）",
+            "  解码走 IMA ADPCM 流式路径，不整块解进内存",
+            "  --audio-gain N     原版增益语义（数值越大越响，0 = 满，内部取负成 -N 厘贝）",
+            "  --audio-fade-ms N  sin() 淡入 N 毫秒（原版标题 BGM 是 3000）",
+            "  --audio-loop       循环播放（原版 BGM 的 PlayWave flags bit0）",
+            "  --audio-secs F     只播 F 秒后退出（验收用，例：--audio-secs 10）",
+        ],
+    },
+];
+
+/// 解析后的调试命令。**参数随变体走**，不再散成 `Cli` 的一堆 `Option` 字段。
+///
+/// 这也是「调试参数不会再混进游戏参数」的编译期保证：发布构建里这个枚举
+/// 根本不存在，`Cli` 里也就没有 `scene` / `tick` / `audio_gain` 这些字段。
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum DebugCmd {
+    /// `--debug title [--scene NAME] [--tick N] [--play]`（旧 `--title` / `--scene`）。
+    Title {
+        scene: Option<String>,
+        tick: Option<u32>,
+        play: bool,
+    },
+    /// `--debug route N`（旧 `--route N`）。
+    Route(i32),
+    /// `--debug windows`（旧 `--ui`）。
+    Windows {
+        hide: Vec<String>,
+        order: DrawOrder,
+    },
+    /// `--debug headless [--ui]`（旧 `--headless`）。
+    Headless {
+        ui: bool,
+        order: DrawOrder,
+    },
+    /// `--debug interactive`（旧 `--interactive`）。
+    Interactive {
+        hide: Vec<String>,
+        order: DrawOrder,
+    },
+    /// `--debug dump-window KEY`（旧 `--dump-window KEY`）。
+    DumpWindow(String),
+    /// `--debug sweep [--limit N] [--verbose]`（旧 `--sweep`）。
+    Sweep {
+        limit: Option<usize>,
+        verbose: bool,
+    },
+    /// `--debug play-audio NAME`（旧 `--play-audio NAME`）。
+    PlayAudio {
+        name: String,
+        gain: Option<i32>,
+        fade_ms: Option<u32>,
+        looping: bool,
+        secs: Option<f64>,
+    },
+}
+
+impl DebugCmd {
+    /// **唯一**的子命令分派处。`args` 是 `--debug` 之后的全部 token
+    /// （不含 `--debug` 本身）。
+    ///
+    /// 子命令必须紧跟在 `--debug` 后面：写成 `--debug --by-priority windows`
+    /// 会报「未知子命令 --by-priority」并把可用清单列出来。
+    pub(crate) fn parse(args: &[String]) -> Result<Self, String> {
+        // 全局显示开关允许出现在任意位置（旧 CLI 的行为），先摘掉交给 cli.rs。
+        let args = strip_globals(args);
+        let Some((name, rest)) = args.split_first() else {
+            return Err(usage_error("缺少调试子命令"));
+        };
+        match name.as_str() {
+            "title" => title::parse(rest),
+            "route" => route::parse(rest),
+            // `ui` 是 `windows` 的别名：两种写法在任务书里都出现过，
+            // 它们指向**同一个**实现（不是两份），所以维护上仍是一处。
+            "windows" | "ui" => windows::parse(rest),
+            "headless" => headless::parse(rest),
+            "interactive" => interactive::parse(rest),
+            "dump-window" => dump_window::parse(rest),
+            "sweep" => sweep::parse(rest),
+            "play-audio" => play_audio::parse(rest),
+            other => Err(usage_error(&format!("未知的调试子命令 {other:?}"))),
+        }
+    }
+}
+
+/// 执行一条调试命令。
+///
+/// 每条 arm 都只是把参数交给 `modes::` 里**迁移前就在用的那个函数** ——
+/// 这里不做任何业务判断，所以行为与统一入口之前逐字节一致。
+pub(crate) fn run(cmd: DebugCmd) -> ExitCode {
+    match cmd {
+        DebugCmd::Title { scene, tick, play } => title::run(scene, tick, play),
+        DebugCmd::Route(button) => route::run(button),
+        DebugCmd::Windows { hide, order } => windows::run(&hide, order),
+        DebugCmd::Headless { ui, order } => headless::run(ui, order),
+        DebugCmd::Interactive { hide, order } => interactive::run(&hide, order),
+        DebugCmd::DumpWindow(key) => dump_window::run(&key),
+        DebugCmd::Sweep { limit, verbose } => sweep::run(limit, verbose),
+        DebugCmd::PlayAudio {
+            name,
+            gain,
+            fade_ms,
+            looping,
+            secs,
+        } => play_audio::run(&name, gain, fade_ms, looping, secs),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 帮助
+// ---------------------------------------------------------------------------
+
+/// `--debug` 在 `--help` 里的那一节。
+///
+/// 由 [`SUBCOMMANDS`] **生成**，不手写第二份清单 —— 加了子命令而忘记写帮助
+/// 这件事在这里不可能发生。发布构建里整个模块不参与编译，所以那一节也不存在。
+pub(crate) fn print_help_section() {
+    println!();
+    println!("调试（调试用，发布构建不包含；开发构建默认已编入）：");
+    println!("  --debug <子命令> [选项]");
+    println!("                 统一入口，子命令互斥；写错子命令会打印可用清单。");
+    for sub in SUBCOMMANDS {
+        let alias = if sub.aliases.is_empty() {
+            String::new()
+        } else {
+            format!("（别名 {}）", sub.aliases.join(" / "))
+        };
+        println!("    {:<12} {}{alias}", sub.name, sub.args);
+        for line in sub.lines {
+            println!("                 {line}");
+        }
+    }
+    println!("  发布构建（--no-default-features）里既没有这一节，也没有 --debug。");
+}
+
+// ---------------------------------------------------------------------------
+// 各子命令共用的参数小工具
+// ---------------------------------------------------------------------------
+
+/// 允许出现在子命令后面的**全局显示开关**。
+///
+/// 旧 CLI 里 `--fullscreen` / `--logical-size` 与任何入口都能混用
+/// （`--ui --fullscreen`、`--title --fullscreen` 都成立），新入口必须保持这一点：
+/// `--debug windows --fullscreen` 仍然是「开窗画 10 个窗口 + 全屏」。
+/// 真正的解析在 `cli.rs`，这里只把这两个 token 摘掉。
+const GLOBAL_FLAGS: &[&str] = &["--fullscreen"];
+const GLOBAL_VALUE_FLAGS: &[&str] = &["--logical-size"];
+
+/// 摘掉全局显示开关（连同 `--logical-size` 的值）。
+fn strip_globals(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < args.len() {
+        let token = args[i].as_str();
+        if GLOBAL_FLAGS.contains(&token) {
+            i += 1;
+            continue;
+        }
+        if GLOBAL_VALUE_FLAGS.contains(&token) {
+            // 连同它的值一起跳过；值缺失时 cli.rs 会报错，这里不重复报。
+            i += 2;
+            continue;
+        }
+        out.push(args[i].clone());
+        i += 1;
+    }
+    out
+}
+
+/// 取 `--flag VALUE` 的第一个值（`None` = 这个开关没出现）。
+///
+/// 重复给同一个开关时取**第一次**（与旧 CLI 的 `position()` 语义相同）。
+pub(super) fn value(args: &[String], flag: &str) -> Result<Option<String>, String> {
+    let Some(idx) = args.iter().position(|a| a == flag) else {
+        return Ok(None);
+    };
+    match args.get(idx + 1) {
+        Some(v) => Ok(Some(v.clone())),
+        None => Err(format!("{flag} 后面需要一个值")),
+    }
+}
+
+/// 取可重复的 `--flag VALUE`（全部值，按出现顺序）。
+pub(super) fn values(args: &[String], flag: &str) -> Vec<String> {
+    // 与旧 CLI 的 --hide 实现逐字符等价（结尾缺值的那次会因 zip 短一截而忽略）。
+    args.iter()
+        .zip(args.iter().skip(1))
+        .filter(|(a, _)| a.as_str() == flag)
+        .map(|(_, v)| v.clone())
+        .collect()
+}
+
+/// `--flag` 是否出现。
+pub(super) fn present(args: &[String], flag: &str) -> bool {
+    args.iter().any(|a| a == flag)
+}
+
+/// 绘制顺序：默认按 `docs/16` §2 的固定层次，给了 `--by-priority` 才按 T32 头排。
+pub(super) fn order(args: &[String]) -> DrawOrder {
+    if present(args, "--by-priority") {
+        DrawOrder::Priority
+    } else {
+        DrawOrder::Layered
+    }
+}
+
+/// 子命令只接受自己声明过的开关，其余 token 一律报错。
+///
+/// 为什么不静默忽略：`--debug sweep --limit 10 --verbos`（少一个 e）在旧 CLI 里
+/// 会被悄悄当成「不加 --verbose」，输出看起来完全正常，人只会怀疑统计数据不对。
+/// 统一入口既然要「写错就报可用清单」，同一个原则就要贯穿到开关级别。
+///
+/// `positional` 是这个子命令允许的位置参数个数（`dump-window KEY` / `route N`
+/// / `play-audio NAME` 各一个，其余为 0）。
+pub(super) fn check_no_unknown(
+    sub: &str,
+    args: &[String],
+    value_flags: &[&str],
+    bare_flags: &[&str],
+    positional: usize,
+) -> Result<(), String> {
+    let mut positionals_left = positional;
+    let mut i = 0;
+    while i < args.len() {
+        let token = args[i].as_str();
+        if value_flags.contains(&token) {
+            // 连同值一起跳过。值缺失由 `value` / `values` 负责报错。
+            i += 2;
+            continue;
+        }
+        if bare_flags.contains(&token) {
+            i += 1;
+            continue;
+        }
+        if !token.starts_with('-') && positionals_left > 0 {
+            positionals_left -= 1;
+            i += 1;
+            continue;
+        }
+        return Err(format!(
+            "--debug {sub}: 未识别的参数 {token:?}（可用选项见 desktop --help 的调试节）"
+        ));
+    }
+    Ok(())
+}
+
+/// 「缺少子命令 / 未知子命令」时的报错：**列出可用清单**，不要静默失败。
+fn usage_error(headline: &str) -> String {
+    let mut msg = format!("{headline}\n\n可用的调试子命令（desktop --debug <子命令> [选项]）：\n");
+    for sub in SUBCOMMANDS {
+        msg.push_str(&format!("  {:<12} {}", sub.name, sub.args));
+        if !sub.aliases.is_empty() {
+            msg.push_str(&format!("（别名 {}）", sub.aliases.join(" / ")));
+        }
+        msg.push('\n');
+    }
+    msg.push_str("\n每个子命令的详细说明见 `desktop --help` 的调试节。");
+    msg
+}

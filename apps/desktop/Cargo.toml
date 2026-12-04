@@ -11,6 +11,32 @@ description = "桌面壳：headless 资源验证 + winit/wgpu 窗口显示"
 name = "desktop"
 path = "src/main.rs"
 
+[features]
+# ⚠ 默认**带**调试功能：开发构建（`cargo run/build/test -p desktop`）不需要加参数
+# 就能用 `--debug`。发布构建显式关掉：
+#
+#     cargo build -p desktop --no-default-features
+#
+# 这样「发布版不带调试代码」是一条需要**主动执行**的动作，而不是一个容易忘的
+# 开关 —— 反过来（默认空、发布时带 debug-tools）会让一次手滑就把调试入口发出去。
+default = ["debug-tools"]
+# 调试功能（场景预览、窗口导出、sweep、单曲播放…）。
+# 发布构建 **不要** 带这个 feature。
+#
+# 打开后才有 `--debug <子命令>`：场景预览（title）、窗口导出（dump-window）、
+# 10 窗口对照（windows / headless）、键鼠演示（interactive）、批量脚本统计
+# （sweep）、单曲播放（play-audio）、路由表查询（route）。
+#
+# 关掉时：
+# * `modes/debug/`、`modes/{title,sweep,dump,play,headless,ui,interactive,router}/`
+#   整块不参与编译（见 `src/modes/mod.rs` 的 cfg 声明）
+# * `--debug` 变成未知开关，会明确报错提示「本构建不含调试功能」
+# * `--help` 里没有调试那一节；`cli::Cli` 里也没有任何调试字段
+#
+# 用空列表而不是 `dep:` 之类的写法：这些调试入口不引入任何新依赖，
+# 只是把本 crate 里已存在的代码整块 cfg 掉，所以空列表就够。
+debug-tools = []
+
 [dependencies]
 # 资源链路：容器 → 名字哈希 → IIDX 表 → 贴图解码。四层都是现成的，这里只做编排。
 fmt-hub.workspace = true

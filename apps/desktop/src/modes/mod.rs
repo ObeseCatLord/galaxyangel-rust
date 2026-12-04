@@ -40,14 +40,34 @@
 //! * 容器/表/贴图/字体/GPU 的任何实际解析（各 `crates/*` 负责，见 `docs/14` §2）
 
 pub(crate) mod adv;
-pub(crate) mod dump;
-pub(crate) mod headless;
-pub(crate) mod interactive;
-pub(crate) mod play;
 pub(crate) mod plain;
+
+// 调试专用入口。整块受 `debug-tools` feature 控制：
+//
+// 发布构建（`--no-default-features`）里这些模块**一行都不编译**，所以
+// 「发布版是不是还带着调试代码」不是靠自觉，而是编译器保证的
+// （残留的引用会直接变成 unresolved 错误，见 main.rs 的分派处）。
+//
+// `router` 也在里面：它只被 `modes::title`（标题场景的路由表）和
+// `--debug route` 用，没有调试入口就没有调用者。把标题画面保留在发布版
+// 属于另一个任务，那时它会和 router 一起移出来 —— 这次改造不动这个边界。
+#[cfg(feature = "debug-tools")]
+pub(crate) mod debug;
+#[cfg(feature = "debug-tools")]
+pub(crate) mod dump;
+#[cfg(feature = "debug-tools")]
+pub(crate) mod headless;
+#[cfg(feature = "debug-tools")]
+pub(crate) mod interactive;
+#[cfg(feature = "debug-tools")]
+pub(crate) mod play;
+#[cfg(feature = "debug-tools")]
 pub(crate) mod router;
+#[cfg(feature = "debug-tools")]
 pub(crate) mod sweep;
+#[cfg(feature = "debug-tools")]
 pub(crate) mod title;
+#[cfg(feature = "debug-tools")]
 pub(crate) mod ui;
 
 use crate::assets::LoadError;

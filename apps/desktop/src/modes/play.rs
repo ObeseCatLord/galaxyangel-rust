@@ -187,6 +187,183 @@ fn verdict(code: u32) -> &'static str {
     }
 }
 
+// ---------------------------------------------------------------- ADV 音频
+
+/// `--play-adv-sound`：**按脚本编号**验证 ADV 音频（真出声）。
+///
+/// ```text
+/// # 跟真实脚本一样：\Bgm(0,35,...) + \Se(0,0,0,10) + \Voice(GAE01002)
+/// cargo run --offline -p desktop -- --play-adv-sound 35,10,GAE01002 --audio-secs 3
+/// cargo run --offline -p desktop -- --play-adv-sound 39 --audio-secs 5
+/// ```
+///
+/// # 为什么要有这个入口（而不是只靠 `--adv`）
+///
+/// `--adv` 开窗跑完整脚本，把「有没有声音」混在 GPU/窗口/文本一堆变量里；
+/// 而且它**一次要放几分钟的 BGM**，验收时根本等不完。
+///
+/// 这个模式只做一件事：拿编号 → 查 `adv_sound.tbl` → 起通道 → 播 N 秒 →
+/// 打出每路的实测数字。它证明的是**编号到声音这一段**，
+/// 而「脚本真的会发出这些编号」由 `--adv` 那边的动作分发保证 ——
+/// 两段分开验证，出问题时能立刻定位是哪一段。
+///
+/// # 编号从哪来
+///
+/// 全部是真实脚本里抓到的值（`--sweep` 扫 243 个 `.scn` 的统计结果）：
+/// BGM 编号 0..44、SE 编号 6/10..151/200..212/300..305/900。
+/// 默认那三个就是随便挑的一条真实组合，不是编的。
+pub(crate) fn play_adv_sound(items: &str, secs: Option<f64>, gain: Option<i32>) -> ExitCode {
+    use crate::audio::adv_audio::{AdvSound, ChannelSet, Gains};
+
+    println!("=== GA 桌面壳 · ADV 音频编号验证 ===");
+    println!("资源目录: {}", fmt_hub::data_dir().display());
+
+    let mut set = match ChannelSet::open() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("打开 adv_sound.tbl 失败：{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Some(g) = gain {
+        // 三路一起覆盖：命令行只给一个数时，意图显然是「整体音量」。
+        set = set.with_gains(Gains {
+            bgm: g,
+            voice: g,
+            se: g,
+        });
+    }
+    let (nbgm, nse) = set.table_sizes();
+    println!(
+        "adv_sound.tbl: ADV_BGM {} 条 / ADV_SE {} 条",
+        nbgm, nse
+    );
+
+    if items.trim().is_empty() {
+        eprintln!("用法：--play-adv-sound BGM号,SE号,语音名  （逗号分隔，可只给一个）");
+        return ExitCode::FAILURE;
+    }
+
+    // 先只**解析**，把「这个编号映射到哪个文件」打出来 ——
+    // 这一步不发声，却已经能证明查表正确（编号 35 → BGM_A16.wav）。
+    println!();
+    println!("--- 编号解析（不发声音）---");
+    for item in items.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(id) = item.parse::<u32>() {
+            // 同一段编号既可能是 BGM 也可能是 SE，两个都报，让读者看到上下文。
+            println!(
+                "编号 {id:<4} → BGM: {:?}",
+                set.resolve_bgm_for_report(id)
+            );
+            println!("            → SE : {:?}", set.resolve_se_for_report(id));
+        } else {
+            println!("语音名 {item:<12} → {item}.wav（裸名补扩展名）");
+        }
+    }
+
+    println!();
+    println!("--- 起播 ---");
+    let mut started = 0usize;
+    for item in items.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(id) = item.parse::<u32>() {
+            // 编号 <=44 的按 BGM 起，其余按 SE —— 这是**验收便利**，
+            // 不是游戏规则：两段的编号空间在这里被人为分开，因为命令行
+            // 只给了一个数。真实脚本里 `\Bgm` 与 `\Se` 是不同动作，
+            // 各自带着自己的编号，不靠大小区分。
+            let is_bgm = id <= 44;
+            if is_bgm {
+                match set.resolve_bgm_for_report(id) {
+                    AdvSound::StopBgm => println!("BGM {id} → 停 BGM（id 0）"),
+                    AdvSound::Bgm { .. } => {
+                        set.play_bgm(id);
+                        println!("BGM {id} 已起播（循环）");
+                        started += 1;
+                    }
+                    other => println!("BGM {id} 跳过：{other:?}"),
+                }
+            } else {
+                set.play_se(id);
+                println!("SE {id} 已起播（单次）");
+                started += 1;
+            }
+        } else {
+            set.play_voice(item);
+            println!("语音 {item} 已起播");
+            started += 1;
+        }
+    }
+    if started == 0 {
+        eprintln!("一个都没起播，检查编号。");
+        return ExitCode::FAILURE;
+    }
+
+    // 等 N 秒（默认 3），期间让 SE 自然播完、BGM 一直循环。
+    let wait = secs.unwrap_or(3.0).max(0.1);
+    println!("播放 {wait:.2} 秒（BGM 循环，SE/语音单次）...");
+    std::thread::sleep(std::time::Duration::from_secs_f64(wait));
+
+    // 让循环 BGM 跑够一整遍：短曲子会在 N 秒内进入第二遍，
+    // `passes > 1` 就是「循环真的生效」的硬证据。
+    set.shutdown();
+
+    println!();
+    println!("--- 通道状态（收尾后）---");
+    println!("BGM  : {:?}", set.bgm_label());
+    println!("语音 : {:?}", set.voice_label());
+    println!("SE   : {:?}", set.se_labels());
+    let (s, f) = set.counts();
+    println!("起播路数: {s} | 正常收尾路数: {f}");
+    println!("停 BGM 次数（id 0）: {}", set.bgm_stops);
+    println!(
+        "累计播出帧数: {}",
+        set.frames_total.load(std::sync::atomic::Ordering::Relaxed)
+    );
+
+    println!();
+    println!("--- 每路实测报告 ---");
+    if set.reports.is_empty() {
+        println!("（没有报告：所有通道都在 shutdown 时被强制停止，或起播失败）");
+    }
+    for (label, r) in &set.reports {
+        println!("{label}:");
+        println!(
+            "  采样率 {} Hz | 帧数 {} | 缓冲 {} | 字节 {} | 遍数 {}",
+            r.sample_rate, r.frames, r.buffers, r.bytes, r.passes
+        );
+        println!(
+            "  音频时长 {:.3}s | 墙钟 {:.3}s | 池 {} 字节",
+            r.audio_secs(),
+            r.wall_secs,
+            r.pool_bytes
+        );
+        if let Some(c) = r.call_report {
+            println!(
+                "  waveOut: open={} write_ok={} write_fail={} reset={} close={}",
+                c.open, c.write_ok, c.write_fail, c.reset, c.close
+            );
+        }
+    }
+
+    if !set.failures.is_empty() {
+        println!();
+        println!("--- 失败 ---");
+        for f in &set.failures {
+            println!("  {f}");
+        }
+    }
+    if !set.missing.is_empty() {
+        println!();
+        println!("--- 表里查不到的编号 ---");
+        for ((sec, id), n) in &set.missing {
+            println!("  {sec} 编号 {id} 缺 {n} 次");
+        }
+    }
+
+    println!();
+    println!("完成。");
+    ExitCode::SUCCESS
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
