@@ -515,10 +515,12 @@ pub fn key_to_input(
         KeyCode::KeyA => is_repeatable(InputEvent::ToggleAuto),
 
         // ---- backlog 翻页 ----
-        // [A] PageUp 开 backlog 且内翻上一条（`0x423A4D`→`0x423AFF`）
-        KeyCode::PageUp => is_repeatable(InputEvent::BacklogPrev),
-        // [A] PageDown 翻下一条（`0x423B6C`→`sub_425A70`）
-        KeyCode::PageDown => is_repeatable(InputEvent::BacklogNext),
+        //
+        // ★ PageUp/PageDown **不在这里** —— 它们已在函数开头提前返回
+        // （因为要同时响应 KEYDOWN 和 KEYUP 两个边沿，走不通下面这条
+        //  「只有 Released 才发」的规则）。
+        // 这里保留 unreachable 分支只为穷尽性，正常不会命中。
+        KeyCode::PageUp | KeyCode::PageDown => None,
 
         KeyCode::Escape => is_repeatable(InputEvent::Cancel),
 
