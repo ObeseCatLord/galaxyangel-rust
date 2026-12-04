@@ -128,17 +128,17 @@ pub const BEHAVIORS: &[Behavior] = &[
     // 一、物理键 → InputEvent（`crates/rt-gfx/src/input.rs`）
     // =====================================================================
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:429",
+        location: "crates/rt-gfx/src/input.rs:454",
         what: "Ctrl（左右任一，按住）→ InputEvent::SkipHeld(true)",
         evidence: Evidence::MachineCode { doc: "31-输入映射.md", line: 160, addr: "Ctrl" },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:430",
+        location: "crates/rt-gfx/src/input.rs:455",
         what: "Ctrl 松开 → InputEvent::SkipHeld(false)",
         evidence: Evidence::MachineCode { doc: "31-输入映射.md", line: 160, addr: "Ctrl" },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:455",
+        location: "crates/rt-gfx/src/input.rs:527",
         what: "方向键 ↑ → InputEvent::Up",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
@@ -147,7 +147,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:456",
+        location: "crates/rt-gfx/src/input.rs:528",
         what: "方向键 ↓ → InputEvent::Down",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
@@ -156,7 +156,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:457",
+        location: "crates/rt-gfx/src/input.rs:529",
         what: "方向键 ← → InputEvent::Left",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
@@ -165,7 +165,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:458",
+        location: "crates/rt-gfx/src/input.rs:530",
         what: "方向键 → → InputEvent::Right",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
@@ -174,7 +174,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:466",
+        location: "crates/rt-gfx/src/input.rs:538",
         what: "回车 / 小键盘回车 → InputEvent::Confirm",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
@@ -183,7 +183,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:469",
+        location: "crates/rt-gfx/src/input.rs:541",
         // `docs/70` 把门控查清了：空格在 `[+0x130]` 为 5/6/8 时走二级 VK 表
         // （`0x423A47` → `0x423A01`），为 7 时走 `0x4239FC` 的**专属空格分支**，
         // 两条都调 `0x42B010`。
@@ -200,7 +200,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:473",
+        location: "crates/rt-gfx/src/input.rs:545",
         what: "A → InputEvent::ToggleAuto（自动播页开关）",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
@@ -209,7 +209,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:477",
+        location: "crates/rt-gfx/src/input.rs:493",
         what: "PageUp → InputEvent::BacklogPrev（开 backlog / 上一条）",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
@@ -218,7 +218,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:479",
+        location: "crates/rt-gfx/src/input.rs:493",
         what: "PageDown → InputEvent::BacklogNext（backlog 下一条）",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
@@ -227,7 +227,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:481",
+        location: "crates/rt-gfx/src/input.rs:555",
         what: "Esc → InputEvent::Cancel（Esc 本身只发 Cancel，不在这一层决定退出）",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
@@ -236,7 +236,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:485",
+        location: "crates/rt-gfx/src/input.rs:559",
         what: "W / S / D 故意不映射（落到 `_ => None`），与原版一致",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
@@ -245,7 +245,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:485",
+        location: "crates/rt-gfx/src/input.rs:559",
         what: "Backspace 故意不映射（落到 `_ => None`），与原版一致",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
@@ -254,7 +254,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:548",
+        location: "crates/rt-gfx/src/input.rs:622",
         what: "鼠标左键按下 → 进入 `Click` 分支（先取光标位置与视口坐标）",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
@@ -263,7 +263,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:553",
+        location: "crates/rt-gfx/src/input.rs:627",
         what: "鼠标左键 -> InputEvent::Click{x,y}（落在黑边上不产生事件）",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
@@ -272,7 +272,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:557",
+        location: "crates/rt-gfx/src/input.rs:631",
         what: "鼠标右键 → **空操作**（`None`，不产生任何 InputEvent）",
         // 这条曾经是 `MouseButton::Right => Some(InputEvent::Cancel)` —— 编造的。
         // 用户指出后被 `docs/63` 的机器码推翻，代码已改成 `None`。
@@ -968,6 +968,65 @@ pub const ADV_A_GROUP_BUTTONS: &[(&str, &str, u32)] = &[
     ("pabtn01", "56-ADV按钮系统.md", 41),
 ];
 
+/// ★ PageUp / PageDown 的**边沿选择**行（`docs/74` §5.1 结论的落地点）。
+///
+/// # 为什么单独登记这两行
+///
+/// 这两个键是**唯一**同时挂在 KEYDOWN 与 KEYUP 上的 VK
+/// （`0x423D10` 全文只有 `cmp eax,0x21` 和随后的 `dec eax` 判 `0x22`；
+/// `0x4239D0` 里也各有分支）。所以它们必须在
+/// 「只有 Released 才发」那条规则**之前**返回 —— 那个 `if` 就是决策点本身。
+///
+/// 原来的写法是走 `match` 分支（受 Released 规则约束），**会吞掉 KEYDOWN 那一半**，
+/// 表现为「按住 PageUp 打开 backlog 但不翻页」。
+pub const PAGE_KEY_EDGE_SITES: &[Behavior] = &[
+    Behavior {
+        location: "crates/rt-gfx/src/input.rs:493",
+        what: "PageUp/PageDown 在「只认 KEYUP」规则之前提前返回（两键共用同一个 if）",
+        evidence: Evidence::MachineCode {
+            doc: "74-按键触发时机核查.md",
+            line: 360,
+            addr: "0x423D4D",
+        },
+    },
+    Behavior {
+        location: "crates/rt-gfx/src/input.rs:499",
+        what: "PageUp 的 BacklogPrev 事件构造行（KEYDOWN 唯一出口）",
+        evidence: Evidence::MachineCode {
+            doc: "74-按键触发时机核查.md",
+            line: 360,
+            addr: "0x423D4D",
+        },
+    },
+    Behavior {
+        location: "crates/rt-gfx/src/input.rs:501",
+        what: "PageDown 的 BacklogNext 事件构造行（KEYDOWN 唯一出口）",
+        evidence: Evidence::MachineCode {
+            doc: "74-按键触发时机核查.md",
+            line: 360,
+            addr: "0x423D4D",
+        },
+    },    Behavior {
+        location: "crates/rt-gfx/src/input.rs:498",
+        what: "PageUp 的返回分支（`if matches!(code, PageUp)` 内层）",
+        evidence: Evidence::MachineCode {
+            doc: "74-按键触发时机核查.md",
+            line: 342,
+            addr: "0x423D4D",
+        },
+    },
+    Behavior {
+        location: "crates/rt-gfx/src/input.rs:553",
+        what: "`match` 里的 PageUp | PageDown 兜底分支（提前返回后必然走不到，仅保穷尽性）",
+        evidence: Evidence::Unverified {
+            reason: "这是**死代码**：两个键已在函数开头的 if 里提前返回，match 永远收不到它们。\
+                     保留分支只是为了让 match 穷尽、不留编译错误；\
+                     语义上它不产生任何行为。之所以登记而不放进 NON_BEHAVIOR_SITES，\
+                     是因为扫描器会命中这一行，且它涉及按键语义 —— \
+                     万一日后有人删掉提前返回，这一行就会**变成活的**，必须有人复核。",
+        },
+    },
+];
 /// A 组按钮的**点击 → 动作**映射：全部未验证。
 ///
 /// # ⚠ 这三条的 `location` 是「**本该有实现但还没有**」的位置
@@ -1095,7 +1154,7 @@ pub const DOC_CONFLICTS: &[DocConflict] = &[DocConflict {
 /// 所以再加一道：**HEAD 变了，台账就必须由人确认一次**。确认的动作就是
 /// 把 `LEDGER_BASELINE_COMMIT` 改成新 commit —— 改动本身出现在 diff 里，
 /// 审阅的人一眼就能看到「哦，他核对过了」。
-pub const LEDGER_BASELINE_COMMIT: &str = "bd6145e";
+pub const LEDGER_BASELINE_COMMIT: &str = "e2366ca";
 
 /// 仓库根目录（`apps/desktop` 往上两级）。
 fn repo_root() -> PathBuf {
@@ -1452,7 +1511,7 @@ fn every_a_group_button_has_a_click_ledger_entry() {
 fn registered_sites() -> BTreeSet<(String, u32)> {
     BEHAVIORS
         .iter()
-        .chain(ADV_A_GROUP_CLICK_ACTIONS)
+        .chain(ADV_A_GROUP_CLICK_ACTIONS).chain(PAGE_KEY_EDGE_SITES)
         .map(|b| {
             let (f, l) = split_location(b.location);
             (f.to_string(), l)
@@ -1610,7 +1669,7 @@ fn ledger_baseline_commit_has_a_ledger() {
 #[test]
 fn behavior_locations_are_real() {
     let mut bad = Vec::new();
-    let mut all: Vec<&Behavior> = BEHAVIORS.iter().chain(ADV_A_GROUP_CLICK_ACTIONS).collect();
+    let mut all: Vec<&Behavior> = BEHAVIORS.iter().chain(ADV_A_GROUP_CLICK_ACTIONS).chain(PAGE_KEY_EDGE_SITES).collect();
     for b in all.drain(..) {
         let (file, line) = split_location(b.location);
         let lines = read_lines_at_head(file);
@@ -1677,7 +1736,7 @@ fn evidence_citations_are_real() {
         }
     };
 
-    for b in BEHAVIORS.iter().chain(ADV_A_GROUP_CLICK_ACTIONS) {
+    for b in BEHAVIORS.iter().chain(ADV_A_GROUP_CLICK_ACTIONS).chain(PAGE_KEY_EDGE_SITES) {
         match b.evidence {
             Evidence::MachineCode { doc, line, addr } => check(doc, line, b.what, Some(addr)),
             Evidence::Resource { doc, line } => check(doc, line, b.what, None),
@@ -1702,7 +1761,7 @@ fn evidence_citations_are_real() {
 #[test]
 fn unverified_entries_explain_themselves() {
     let mut bad = Vec::new();
-    for b in BEHAVIORS.iter().chain(ADV_A_GROUP_CLICK_ACTIONS) {
+    for b in BEHAVIORS.iter().chain(ADV_A_GROUP_CLICK_ACTIONS).chain(PAGE_KEY_EDGE_SITES) {
         if let Evidence::Unverified { reason } = b.evidence {
             let n = reason.chars().count();
             if n < MIN_UNVERIFIED_REASON_LEN {
@@ -1725,7 +1784,7 @@ fn unverified_entries_explain_themselves() {
 #[test]
 fn entries_are_not_placeholders() {
     let mut bad = Vec::new();
-    for b in BEHAVIORS.iter().chain(ADV_A_GROUP_CLICK_ACTIONS) {
+    for b in BEHAVIORS.iter().chain(ADV_A_GROUP_CLICK_ACTIONS).chain(PAGE_KEY_EDGE_SITES) {
         if b.what.chars().count() < 6 {
             bad.push(format!("{} 的 what 太短：{:?}", b.location, b.what));
         }
@@ -1747,7 +1806,7 @@ fn entries_are_not_placeholders() {
 fn registry_has_no_duplicate_entries() {
     let mut seen = BTreeSet::new();
     let mut dup = Vec::new();
-    for b in BEHAVIORS.iter().chain(ADV_A_GROUP_CLICK_ACTIONS) {
+    for b in BEHAVIORS.iter().chain(ADV_A_GROUP_CLICK_ACTIONS).chain(PAGE_KEY_EDGE_SITES) {
         if !seen.insert((b.location, b.what)) {
             dup.push(format!("{}  {}", b.location, b.what));
         }
@@ -2132,7 +2191,7 @@ fn right_click_must_not_be_cancel() {
 #[test]
 fn known_fabrications_are_not_marked_proven() {
     let mut bad = Vec::new();
-    for b in BEHAVIORS.iter().chain(ADV_A_GROUP_CLICK_ACTIONS) {
+    for b in BEHAVIORS.iter().chain(ADV_A_GROUP_CLICK_ACTIONS).chain(PAGE_KEY_EDGE_SITES) {
         // 任何「右键 + Cancel」组合都必须是没有证据的
         if b.what.contains("右键") && b.what.contains("Cancel") && b.evidence.proven() {
             bad.push(format!(
@@ -2374,7 +2433,7 @@ fn symbol_extractor_is_not_greedy() {
 /// 打印人类可读的汇总。`cargo test -- --nocapture` 可见。
 #[test]
 fn print_behavior_summary() {
-    let all: Vec<&Behavior> = BEHAVIORS.iter().chain(ADV_A_GROUP_CLICK_ACTIONS).collect();
+    let all: Vec<&Behavior> = BEHAVIORS.iter().chain(ADV_A_GROUP_CLICK_ACTIONS).chain(PAGE_KEY_EDGE_SITES).collect();
     let proven: Vec<&&Behavior> = all.iter().filter(|b| b.evidence.proven()).collect();
     let unverified: Vec<&&Behavior> = all.iter().filter(|b| !b.evidence.proven()).collect();
     let total = all.len();
