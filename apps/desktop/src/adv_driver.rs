@@ -30,7 +30,95 @@ use crate::modes::adv::effects::Command as EffectCommand;
 use crate::modes::adv::rat_layer::{Command as RatCommand, ParseError as RatParseError};
 
 /// 一屏对白最多几行（原版 `BODY_LINE_COUNT = 3`）。
+///
+/// ⚠ **这不是唯一的上限** —— `@0(` 旁白用 17 行，见 [`DialogueLayout`]。
+/// 保留这个名字是因为 `@1(` 仍是绝对多数（17717 块 vs 29 块）。
 pub const MAX_LINES: usize = layout::BODY_LINE_COUNT;
+
+/// 旁白（`@0(`）的版式参数 —— 全部来自 `docs/72` §3.2 的机器码。
+///
+/// # 与 3 行版式的区别（全部实测，不是推断）
+///
+/// | 项 | 3 行 `TALK_WIN` | 17 行（旁白） |
+/// |---|---|---|
+/// | x | 144 (`0x90`) | **96** (`0x60`) |
+/// | y | 384 / 408 / 432 | **100** (`0x64`) 起，步长 24 |
+/// | 行数 | 3 | **17** |
+/// | 名字条 | 有（`ResetText` @`0x4245F9`） | **无**（整段 0 次引用） |
+/// | `SetFont` | 有 @`0x4245E1` | 无 |
+///
+/// # 名字条为什么没有
+///
+/// 不是「我们偷懒没画」—— exe 里 17 行那一段**整段 0x6E 字节里没有任何
+/// `ResetText` 调用**（`docs/72` §3.2 逐字节 dump 验证）。
+/// `@0` 样本前面跟的 `\Face(000,0,0,0)` 是零号脸，也印证旁白没有说话人。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DialogueLayout {
+    /// 一屏保留几行。
+    pub line_cap: usize,
+    /// 正文左边界（像素）。
+    pub x: u32,
+    /// 第一行的 y（像素）；后续行 `y + 24 * i`。
+    pub y0: u32,
+    /// 行距。
+    pub line_height: u32,
+    /// 是否画说话人名字条。
+    pub name_bar: bool,
+}
+
+impl DialogueLayout {
+    /// `@1(` 普通台词：3 行 `TALK_WIN`。
+    ///
+    /// 数值直接取自 `fmt_font::layout` 里那组已被 `docs/66` 逐项核实的常量。
+    pub const TALK: Self = Self {
+        line_cap: layout::BODY_LINE_COUNT,
+        x: layout::BODY_X,
+        y0: layout::BODY_Y,
+        line_height: layout::BODY_LINE_HEIGHT,
+        name_bar: true,
+    };
+
+    /// `@0(` 旁白：17 行。数值来自 `docs/72` §3.2 的反汇编。
+    ///
+    /// ```text
+    /// 00422D69  mov  esi, 0x64        ; 第 1 行 y = 100
+    /// 00422D6E  lea  edi,[ebp+0x2614] ; 17 行句柄数组
+    /// 00422D7A  push 0x60             ; x = 96
+    /// ```
+    pub const NARRATION: Self = Self {
+        line_cap: 17,
+        x: 96,
+        y0: 100,
+        line_height: 24,
+        name_bar: false,
+    };
+
+    /// 按块头类型码选版式。
+    ///
+    /// `kind` 是 `@` 与 `(` 之间的原文（`"0"` / `"1"` / …）。
+    ///
+    /// # 为什么默认落到 `TALK`
+    ///
+    /// 全库实测 `@` 只有三种开块形态（`docs/73`）：
+    /// `@1(` 17717 / `@(ss` 253（走 `ChoiceBlock`，不经这里）/ `@0(` 29。
+    /// 所以「不是 0 就是 1」在这批数据上成立。
+    ///
+    /// 万一将来出现别的数字（exe 里 `@2(`/`@3(` 是 0 次），
+    /// 落到 `TALK` 是**保守**选择：3 行版式是最常见的那种，
+    /// 画错也只会少显示几行，不会把正常台词画到屏幕外。
+    pub fn for_kind(kind: &str) -> Self {
+        if kind == "0" {
+            Self::NARRATION
+        } else {
+            Self::TALK
+        }
+    }
+
+    /// 第 `i` 行（0 起）的 y 坐标。
+    pub const fn line_y(&self, i: usize) -> u32 {
+        self.y0 + self.line_height * (i as u32)
+    }
+}
 
 /// 推进一屏对白的结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -271,6 +359,22 @@ pub struct AdvState {
     /// 而不是隐没在「反正画出来一样」里。
     /// 空串 = 还没遇到过对白块。
     pub dialogue_kind: String,
+    /// 最近一次 `\Exit(n)` 的 `n`（director 类型选择子）。
+    ///
+    /// # 为什么要有这个字段
+    ///
+    /// `\Exit(n)` **不终止脚本**（`docs/78` §4），它只是登记「下一个场景用
+    /// 哪套画面层重建」。以前驱动层把它当成「脚本结束」，`n` 被完全丢弃。
+    ///
+    /// 现在至少把 `n` **记下来**，让这个信息在状态里可见，
+    /// 而不是无声消失 —— 将来接章节推进时直接读这里。
+    ///
+    /// ⚠ **本章节推进未实现**：`n` 目前只记录、不消费。
+    /// `n` 到 director type 的映射见 `docs/78` §1.2 的表，
+    /// 但「换 director 之后画面怎么变」**未确认**，所以不猜。
+    ///
+    /// `None` = 还没遇到过 `\Exit`。
+    pub last_exit_n: Option<u8>,
     /// 当前立绘编号（`\Face(a,...)` 的 `a`）。
     pub face_id: Option<u32>,
     /// 立绘三槽当前该显示谁（`\Face` 的 arg2/arg3/arg4，`\SceneChg` 的 arg5/6/7）。
@@ -646,8 +750,14 @@ impl AdvDriver {
                     if let Some(n) = speaker {
                         self.state.speaker = Some(n);
                     }
+                    // ★ 按块类型选行数上限（`docs/72` §3）
+                    //
+                    // `@0(` 是旁白，用 17 行版式（x=96, y=100 起、步长 24）；
+                    // `@1(` 是普通台词，用 3 行版式（x=144, y=384/408/432）。
+                    // 这个上限就是 exe 里 `[adv+0x2598] == 0` 的那个分支。
+                    let cap = DialogueLayout::for_kind(&kind).line_cap;
                     self.state.dialogue_kind = kind.clone();
-                    self.state.lines = self.layout_lines(&lines);
+                    self.state.lines = self.layout_lines_with_cap(&lines, cap);
                     self.state.waiting = true;
                     return Ok(Advance::NextLine);
                 }
@@ -672,7 +782,35 @@ impl AdvDriver {
                     self.state.portrait_slots = slots.map(|v| (v != 0).then_some(v));
                     self.side_effects += 1;
                 }
-                Action::Exit => {
+                Action::Exit { n } => {
+                    // `\Exit(n)` 是**脚本里的一条指令**，它**不终止脚本**
+                    // （`docs/78` §4：`sub_420460` 跑完就返回，没有任何 halt；
+                    // 全库 107 处 `\exit(` 里 21 处后面还有指令）。
+                    //
+                    // 所以这里**不能**像以前那样 `finished = true` + `Advance::End`。
+                    // 以前那个写法会把「脚本还想往下走」错当成「脚本结束了」——
+                    // 正是 `Action::Exit` / `Action::Finished` 必须分开的原因。
+                    //
+                    // # 会不会把后面的对白一次吞掉
+                    //
+                    // **不会**，已由 `exit_does_not_swallow_the_dialogue_after_it`
+                    // 钉住：本分支 `continue` 之后循环继续取指，但只要下一条是
+                    // `Action::Dialogue` 就立刻 `return Advance::NextLine`，
+                    // 所以 `\exit` 只消耗自身，后面的对白是**下一屏**。
+                    //
+                    // # `n` 怎么用
+                    //
+                    // `n` 是 director 类型选择子（`docs/78` §8），决定
+                    // 「下一个场景用哪套画面层重建」。**本章节推进尚未实现**，
+                    // 所以只记录 + 打一行调试输出 —— 不猜它的表现层效果。
+                    self.state.last_exit_n = Some(n);
+                    self.side_effects += 1;
+                    // 可观测性：等真有场景触发时，能立刻知道是哪个 n，
+                    // 而不是靠回头翻脚本猜。
+                    println!("  [退出] \\Exit({n}) → {}", exit_n_meaning(n));
+                    // 不 return：继续取指，脚本照常往下走。
+                }
+                Action::Finished => {
                     self.state.finished = true;
                     self.state.waiting = false;
                     return Ok(Advance::End);
@@ -1045,7 +1183,12 @@ impl AdvDriver {
         &self.jumps
     }
 
-    /// 把一个 Latin-1 字节串解成 UTF-8，并按原版规则换行。
+    /// 最近一次 `\Exit(n)` 的 `n`（`None` = 还没遇到过）。
+    ///
+    /// 语义见 [`AdvState::last_exit_n`]。**只读**，驱动层不消费它。
+    pub fn last_exit_n(&self) -> Option<u8> {
+        self.state.last_exit_n
+    }    /// 把一个 Latin-1 字节串解成 UTF-8，并按原版规则换行。
     ///
     /// # 为什么用 `text_to_bytes` 而不是 `as_bytes()`
     ///
@@ -1054,6 +1197,30 @@ impl AdvDriver {
     /// 原始字节了 —— 症状是台词显示成 `脰脮脫脷`（GBK 字节被当 UTF-8 又转了一次）。
     /// `text_to_bytes` 才是正确的逆运算：把 `char` U+00D6 还原回单字节 0xD6。
     fn layout_lines(&self, raw: &[String]) -> Vec<String> {
+        self.layout_lines_with_cap(raw, MAX_LINES)
+    }
+
+    /// 同 [`Self::layout_lines`]，但换行后只保留前 `cap` 行。
+    ///
+    /// # 为什么要参数化（`docs/72` §3）
+    ///
+    /// 原版有两种版式，取决于块头类型码：
+    ///
+    /// | 块型 | x | y 起点 | 行数 | 名字条 |
+    /// |---|---:|---:|---:|---|
+    /// | `@1(` 普通台词 | 144 | 384 | **3** | 有 |
+    /// | `@0(` 旁白 | 96 | 100 | **17** | 无 |
+    ///
+    /// 开关是 exe 里的 `[adv+0xB1C]`（`@1(`→1、`@0(`→0），读档后变成
+    /// `[adv+0x2598]`：`!= 0` 走 3 行、`== 0` 走 17 行。
+    ///
+    /// 之前这里硬编码 `MAX_LINES`，导致 `@0` 的第 4 行起全部被吞 ——
+    /// 实测 `@0` 共 209 行，只显示 84 行，**125 行旁白玩家永远看不到（59.8%）**。
+    ///
+    /// ⚠ **只改上限，不改换行规则**：`wrap_to_strings` 用的还是原版的
+    /// 46 字节阈值（`layout::LINE_BYTES`），与块类型无关 —— `docs/72` §3
+    /// 明确 `@1(` 和 `@0(` 的 `[adv+0xB14]` **都是 0x2E(46)**。
+    fn layout_lines_with_cap(&self, raw: &[String], cap: usize) -> Vec<String> {
         let mut out = Vec::new();
         for line in raw {
             let bytes = match scn_parser::text_to_bytes(line) {
@@ -1064,9 +1231,9 @@ impl AdvDriver {
                 }
             };
             let (text, _offsets) = gbk::decode_script_text(&bytes);
-            // 按原版 46 字节规则换行；结果可能超过 3 行，只取前 3 行（一屏）
+            // 按原版 46 字节规则换行；结果可能超过 cap 行，只取前 cap 行（一屏）
             for wrapped in layout::wrap_to_strings(&text, layout::LINE_BYTES) {
-                if out.len() >= MAX_LINES {
+                if out.len() >= cap {
                     return out;
                 }
                 out.push(wrapped);
@@ -1082,6 +1249,36 @@ impl AdvDriver {
             None => raw.as_bytes().to_vec(),
         };
         gbk::decode_script_text(&bytes).0
+    }
+}
+
+/// 把 `\Exit(n)` 的 `n` 翻成人话，**只用于调试输出**。
+///
+/// # 这张表来自 `docs/78` §8，不是猜的
+///
+/// | `n` | 全库次数 | director type | 语义 | 证据强度 |
+/// |---|---:|---|---|---|
+/// | 1 | 26 | 5 | 时间推进 + 记下一场景 | 映射确证；画面语义未确认 |
+/// | 2 | 25 | 2 | 跨场景移交（`IDS31xx`）| 映射确证；画面语义未确认 |
+/// | 3 | **0**（数据里没有）| 1（默认分支）| — | 代码存在，数据 0 次 |
+/// | 4 | 2 | 8 | 影片收尾 → 回标题 | 映射确证；语义强推断 |
+/// | 5 | 54 | 6 | 章节推进 | 映射确证；画面语义未确认 |
+///
+/// # ⚠ 这只是「翻译」，不是「实现」
+///
+/// 本移植**没有实现 director 切换**。这个函数只让日志可读，
+/// 让「这里发生了 `\Exit(5)`」在控制台可见 —— 方便将来真有场景触发时
+/// 立刻知道是哪个 `n`，而不是靠回头翻脚本猜。
+///
+/// **不要**把这里的文字当成「我们已经支持章节推进了」。
+pub fn exit_n_meaning(n: u8) -> &'static str {
+    match n {
+        1 => "时间推进 + 记下一场景（director 5）—— 未实现",
+        2 => "跨场景移交（director 2，IDS31xx）—— 未实现",
+        3 => "default 分支（director 1）—— 数据里 0 次",
+        4 => "影片收尾 → 回标题（director 8）—— 未实现",
+        5 => "章节推进（director 6）—— 未实现",
+        _ => "超出 1..=5，走 default 分支（director 1）—— 未实现",
     }
 }
 
@@ -1209,6 +1406,114 @@ mod tests {
         assert!(d.state().finished);
         // 结束后再推进仍然返回 End，不会重跑
         assert!(matches!(d.advance().unwrap(), Advance::End));
+    }
+
+    // ------------------------------------------------- `\Exit` 不终止脚本
+
+    /// **`\Exit(n)` 之后紧跟的对白会不会被一次吞掉？**
+    ///
+    /// # 这条测试在回答一个具体的设计问题
+    ///
+    /// `\Exit(n)` 在新语义下**不终止脚本**（`docs/78` §4），所以
+    /// `advance()` 遇到它之后会 `continue` 继续取指。问题是：
+    /// **它会不会一路跑到底，把后面的对白全部吞掉？**
+    ///
+    /// 若会，玩家的体验是「按一次回车，跳过一大段」——
+    /// 全库 21 处 `\exit` 后面还有指令（其中 `gadat001#150` 的
+    /// `\exit(5)` 后面是整段片尾）。
+    ///
+    /// # 预期：不会吞
+    ///
+    /// `advance()` 的循环在遇到 `Action::Dialogue` 时**立刻 return
+    /// `Advance::NextLine`**，不会继续取指。所以 `\exit` 之后紧跟的
+    /// 对白是**下一屏**，玩家需要再按一次回车才看到。
+    ///
+    /// 这条测试钉住的就是这个性质：**`\exit` 只消耗自身，不连带消费后面的对白。**
+    #[test]
+    fn exit_does_not_swallow_the_dialogue_after_it() {
+        // 两段对白中间夹一个 `\exit(5)`。
+        let src = concat!(
+            "IDS0001:{\n",
+            "@1(\nFIRST\n@@)\n",
+            "\\Exit(5)\n",
+            "@1(\nSECOND\n@@)\n",
+            "}/",
+        );
+        let script = scn_parser::parse(src).expect("应能解析");
+        let mut d = AdvDriver::new(script);
+        d.start_first().expect("应能启动");
+
+        // 第 1 次推进：拿到第一屏
+        let a1 = d.advance().expect("应能推进");
+        assert!(
+            matches!(a1, Advance::NextLine),
+            "第 1 次推进应当是台词，got {a1:?}"
+        );
+        assert!(
+            d.state().lines.iter().any(|l| l.contains("FIRST")),
+            "第 1 屏必须是『FIRST』，实际 {:?}",
+            d.state().lines
+        );
+        assert!(
+            d.state().last_exit_n.is_none(),
+            "还没走到 `\\Exit`，`last_exit_n` 不该有值"
+        );
+
+        // 第 2 次推进：`\Exit(5)` 被消耗，然后停在**SECOND**
+        let a2 = d.advance().expect("应能推进");
+        assert_eq!(
+            d.state().last_exit_n,
+            Some(5),
+            "`\\Exit(5)` 的 n 必须被记住"
+        );
+
+        // ★ 核心断言：不能被吞到脚本末尾
+        assert!(
+            matches!(a2, Advance::NextLine),
+            "`\\Exit` 之后应当停在下一屏对白，而不是一路跑到底；got {a2:?}"
+        );
+        assert!(
+            d.state().lines.iter().any(|l| l.contains("SECOND")),
+            "第 2 次推进必须显示『SECOND』。\
+             如果这里显示的是『FIRST』或空，说明 `\\Exit` 之后的取指没走对；\
+             如果返回 `Advance::End`，说明 `\\Exit` 被误当成终止 —— 实际 {:?}",
+            d.state().lines
+        );
+        assert!(
+            !d.state().finished,
+            "`\\Exit(5)` 不该把状态标成 finished（那是 `Action::Finished` 的事）"
+        );
+    }
+
+    /// `\Exit` 之后**紧跟**下一屏时，`n` 与对白在同一次 `advance()` 里发生。
+    ///
+    /// 上一条测的是「不被吞」。这条测**顺序**：
+    /// `last_exit_n` 必须在**同一轮**推进里被写进状态，
+    /// 而不是等下一次才生效 —— 否则调试输出会落后一屏，看日志时会误判。
+    #[test]
+    fn exit_n_is_recorded_in_the_same_advance_as_the_next_line() {
+        let src = concat!(
+            "IDS0001:{\n",
+            "@1(\nAAA\n@@)\n",
+            "\\Exit(1)\n",
+            "\\Wait(0)\n", // 插一条非对白指令，确认真的是「继续取指」而不是「下一轮才开始」
+            "@1(\nBBB\n@@)\n",
+            "}/",
+        );
+        let script = scn_parser::parse(src).expect("应能解析");
+        let mut d = AdvDriver::new(script);
+        d.start_first().expect("应能启动");
+
+        d.advance().expect("第 1 屏");
+        assert_eq!(d.state().last_exit_n, None, "第一屏时还没遇到 `\\Exit`");
+
+        let adv = d.advance().expect("第 2 屏");
+        assert!(matches!(adv, Advance::NextLine), "got {adv:?}");
+        assert_eq!(
+            d.state().last_exit_n,
+            Some(1),
+            "`\\Exit(1)` 必须与『BBB』在同一轮 advance 里写进状态"
+        );
     }
 
     #[test]
@@ -1760,5 +2065,302 @@ mod wait_tests {
             matches!(d.advance().expect("应能推进"), Advance::NextLine),
             "`\\Wait(0)` 应当直接跳过，不报 Wait"
         );
+    }
+}
+
+/// `DialogueLayout` 的版式参数与分行上限。
+///
+/// # 这个模块守护什么
+///
+/// `@0(` 旁白用 17 行、`@1(` 普通台词用 3 行。之前两处硬编码
+/// `BODY_LINE_COUNT = 3`，导致 `@0` 的第 4 行起全部被吞。
+///
+/// 实测数据（全库 313 个 `.scn`，17999 个 `@` 块）：
+///
+/// | 块型 | 块数 | 最多物理行 | 最多非空行 |
+/// |---|---:|---:|---:|
+/// | `@1(` | 17717 | 5 | 3 |
+/// | `@0(` | **29** | **13** | **9** |
+/// | `@(ss` | 253 | — | —（走 `ChoiceBlock`，不经这里）|
+///
+/// ⇒ `@0` 最多 13 物理行，17 行上限**够用且有余**；
+/// `@1` 最多 3 非空行，3 行上限**正好**。
+#[cfg(test)]
+mod dialogue_layout_tests {
+    use super::{DialogueLayout, MAX_LINES};
+
+    /// `@0` 必须选到 17 行版式。
+    #[test]
+    fn kind_zero_selects_narration() {
+        let dl = DialogueLayout::for_kind("0");
+        assert_eq!(dl, DialogueLayout::NARRATION);
+        assert_eq!(dl.line_cap, 17, "`@0(` 旁白必须保留 17 行");
+        assert_eq!(dl.x, 96, "17 行版式 x = 0x60 = 96");
+        assert_eq!(dl.y0, 100, "17 行版式首行 y = 0x64 = 100");
+        assert_eq!(dl.line_height, 24, "17 行版式步长 = 0x18 = 24");
+        assert!(!dl.name_bar, "`@0(` 旁白没有名字条（整段 0 次 ResetText）");
+    }
+
+    /// `@1` 和任何其他 kind 都必须仍然是 3 行版式 —— **回归保护，最重要的一条**。
+    ///
+    /// `@1` 占绝对多数（17717 / 17999 = 98.4%），把它改坏等于全游戏台词都没了。
+    #[test]
+    fn kind_one_and_unknown_stay_on_talk_layout() {
+        for kind in ["1", "", "2", "3", "x", "ss"] {
+            let dl = DialogueLayout::for_kind(kind);
+            assert_eq!(
+                dl,
+                DialogueLayout::TALK,
+                "kind {kind:?} 必须落到 TALK 版式（保守选择：画错也只会少显示几行）"
+            );
+            assert_eq!(dl.line_cap, MAX_LINES, "`@1` 的行数上限必须还是 3");
+            assert_eq!(dl.x, 144, "`@1` 的 x 必须还是 144（BODY_X）");
+            assert_eq!(dl.y0, 384, "`@1` 的首行 y 必须还是 384（BODY_Y）");
+            assert!(dl.name_bar, "`@1` 必须有名字条");
+        }
+    }
+
+    /// 17 行版式的 y 序列必须精确：100, 124, ..., 484。
+    ///
+    /// 机器码依据（`docs/72` §3.2）：
+    /// ```text
+    /// 00422D69  mov esi,0x64       ; y = 100
+    /// 00422DA0  add esi,0x18       ; y += 24
+    /// 00422DA6  cmp esi,0x1FC      ; y < 508 就继续
+    /// ```
+    /// `100 + 24*17 = 508` ⇒ 第 17 行 `y = 484` 是最后一行，
+    /// `484 + 24 = 508` 正好触及循环边界。这是**设计值**，不是巧合。
+    #[test]
+    fn narration_y_sequence_is_exact() {
+        let dl = DialogueLayout::NARRATION;
+        let ys: Vec<u32> = (0..dl.line_cap).map(|i| dl.line_y(i)).collect();
+        assert_eq!(
+            ys,
+            vec![
+                100, 124, 148, 172, 196, 220, 244, 268, 292, 316, 340, 364, 388, 412, 436, 460, 484
+            ],
+            "17 行的 y 序列必须是 100 + 24*i"
+        );
+        assert_eq!(ys.len(), 17);
+        assert_eq!(*ys.last().unwrap(), 484);
+    }
+
+    /// 第 17 行 `y = 484` **超出 640×480 画布 4 像素**，渲染时被跳过。
+    ///
+    /// # 这是诚实标注，不是「已确认与原版一致」
+    ///
+    /// `Canvas::blend`（`crates/fmt-font/src/render.rs:59`）有
+    /// `if ux >= self.width || uy >= self.height { return; }`，
+    /// 所以 `y=484 >= 480` ⇒ **整行画不出来**。
+    ///
+    /// ⚠ **原版是不是也看不到这一行：未确认。**
+    /// 原版是 DX8 viewport，裁剪行为可能与我们的 2D Canvas 不同。
+    /// `docs/72` 也没给出结论。
+    ///
+    /// **但数据层必须保留 17 行** —— 因为原版确实构造了 17 个对象
+    /// （`cmp esi,0x1FC` 算出来的），少建一个就是偏离。
+    /// 「数据结构对、渲染被裁」和「数据结构少一行」是两件事。
+    #[test]
+    fn seventeenth_line_falls_outside_the_canvas() {
+        let dl = DialogueLayout::NARRATION;
+        let last_y = dl.line_y(dl.line_cap - 1);
+        assert_eq!(last_y, 484);
+        assert!(
+            last_y >= fmt_gfx_screen_height(),
+            "第 17 行 y={last_y} 必须在画布高 {} 之外 —— 这不是 bug，是原版 17 行版式的固有结果",
+            fmt_gfx_screen_height()
+        );
+    }
+
+    /// 在 `y = 484`（第 17 行）往画布上画，必须是**静默跳过**：
+    /// 不 panic、不环绕、一个像素都不点亮。
+    ///
+    /// # 这条测的是「画布边界行为」，不是「版式参数」
+    ///
+    /// 上一版我从 `dl.line_y(dl.line_cap - 1)` 推 `y`，结果是**同时**测了
+    /// 两件事：版式参数对不对、画布边界怎么处理。做变异验证时（`line_cap`
+    /// 改 3）推出来 `y = 148` —— 在画布内，于是这条红，但**红的原因跟
+    /// 画布边界毫无关系**。那种「级联失败」会让人误以为边界逻辑坏了。
+    ///
+    /// 所以这里**写死 `484`**：这条测试只回答一个问题 ——
+    /// 「`Canvas::blend` 在 `y >= 480` 时会不会安全跳过」。
+    /// 「17 行的 y 序列对不对」由 `narration_y_sequence_is_exact` 单独负责。
+    #[test]
+    fn drawing_at_y_484_is_silently_skipped() {
+        use fmt_font::render::Canvas;
+
+        const CANVAS_H: u32 = 480;
+        const Y: i32 = 484; // 第 17 行的 y（100 + 24*16）
+
+        // 前提：这个 y 确实在画布外。如果哪天画布变高，这条测试要重新审视。
+        assert!(
+            Y >= CANVAS_H as i32,
+            "本测试的前提是 y={Y} 在 {CANVAS_H} 高的画布之外"
+        );
+
+        let mut canvas = Canvas::new(640, CANVAS_H);
+
+        // 画之前：整张画布必须全透明（基线）
+        assert!(
+            canvas.pixels.chunks_exact(4).all(|p| p[3] == 0),
+            "新建画布应当全透明"
+        );
+
+        // 整行描一遍：`blend` 不能 panic，也不能把像素写到别处去
+        for x in 0..640i32 {
+            canvas.blend(x, Y, [255, 255, 255], 255);
+        }
+
+        // 画之后：**整张画布**仍然全透明。
+        //
+        // 比的是「整张画布」而不只是那一行 —— 如果 `blend` 把 y=484 环绕成
+        // y=4（取模）或饱和成 y=479，像素会出现在**别的行**上，
+        // 只查 y=484 是查不出来的（那行本来就在画布外，永远读不到）。
+        let lit: Vec<(usize, [u8; 4])> = canvas
+            .pixels
+            .chunks_exact(4)
+            .enumerate()
+            .filter(|(_, p)| p[3] > 0)
+            .map(|(i, p)| (i / 4, [p[0], p[1], p[2], p[3]]))
+            .collect();
+        assert!(
+            lit.is_empty(),
+            "y={Y} 在画布外，`blend` 必须静默跳过；实际点亮了 {} 个像素，前 3 个在 {:?}",
+            lit.len(),
+            &lit.iter().take(3).collect::<Vec<_>>()
+        );
+    }
+
+    const fn fmt_gfx_screen_height() -> u32 {
+        // 直接写数值而不是引用 `rt_gfx::SCREEN_HEIGHT`：这个测试要表达的是
+        // 「484 >= 480」这个算术事实，引用常量反而看不出问题。
+        480
+    }
+}
+
+/// `\Exit(n)` 的可观测性：`n` 必须能被看到，而不是无声消失。
+///
+/// # 为什么需要这个模块
+///
+/// `\Exit(n)` **不终止脚本**（`docs/78` §4），所以它很容易被当成
+/// 「什么都不发生」的指令而在日志里看不出来。但 `n` 承载着
+/// **下一场景怎么重建**的信息（`docs/78` §8）：
+///
+/// | `n` | 全库次数 | 语义 |
+/// |---|---:|---|
+/// | 1 | 26 | 时间推进 + 记下一场景 |
+/// | 2 | 25 | 跨场景移交（`IDS31xx`）|
+/// | 3 | **0** | 数据里不存在 |
+/// | 4 | 2 | 影片收尾 → 回标题 |
+/// | 5 | 54 | 章节推进 |
+///
+/// 本章节推进未实现，所以这里**只保证可观测**：
+/// 等真有场景触发时，我们从日志就能看出是哪个 `n`，而不是回头翻脚本猜。
+#[cfg(test)]
+mod exit_observability_tests {
+    use super::{exit_n_meaning, AdvDriver, AdvState};
+    use super::Advance;
+
+    /// 把脚本跑起来，返回 (最后一次 advance 结果, 驱动)。
+    fn run(src: &str) -> (Advance, AdvDriver) {
+        let script = scn_parser::parse(src).expect("应能解析");
+        let mut d = AdvDriver::new(script);
+        d.start_first().expect("应能启动");
+        let mut last = Advance::End;
+        // 跑几轮，直到 End / Stalled
+        for _ in 0..10 {
+            last = d.advance().expect("应能推进");
+            if matches!(last, Advance::End | Advance::Stalled { .. }) {
+                break;
+            }
+        }
+        (last, d)
+    }
+
+    /// 五个 `n` 都有可读的翻译，且**都明确标注「未实现」**。
+    ///
+    /// 后半句是关键：如果哪天有人真的实现了 director 切换，应当来改这里，
+    /// 而不是让日志一直骗人说「未实现」。
+    #[test]
+    fn every_n_has_a_readable_meaning() {
+        for n in 1u8..=5 {
+            let m = exit_n_meaning(n);
+            assert!(!m.is_empty(), "n={n} 必须有翻译");
+            assert!(
+                m.contains("未实现") || m.contains("0 次"),
+                "n={n} 的翻译必须如实标注「未实现」或「数据里没有」，实际: {m}"
+            );
+        }
+    }
+
+    /// 超出 `1..=5` 的 `n` 也有翻译，不 panic（走 default 分支）。
+    #[test]
+    fn out_of_range_n_does_not_panic() {
+        for n in [0u8, 6, 7, 99, 255] {
+            let m = exit_n_meaning(n);
+            assert!(!m.is_empty(), "n={n} 也必须有翻译");
+            assert!(m.contains("未实现"), "n={n} 应当如实标注未实现");
+        }
+    }
+
+    /// `\Exit(5)` 的 `n` 必须写进 `last_exit_n`，并且**能被读出来**。
+    #[test]
+    fn exit_5_is_recorded_and_readable() {
+        let (_, d) = run("IDS0001:{\n\\Exit(5)\n}/");
+        assert_eq!(
+            d.state().last_exit_n,
+            Some(5),
+            "`\\Exit(5)` 的 n 必须被记住"
+        );
+        assert_eq!(
+            d.last_exit_n(),
+            Some(5),
+            "`AdvDriver::last_exit_n()` 必须能读到同一个值"
+        );
+    }
+
+    /// 不带参数的 `\Exit` 记作 `0`（原版 `[adv+0x214]` 初值 0）。
+    #[test]
+    fn bare_exit_records_zero() {
+        let (_, d) = run("IDS0001:{\n\\Exit\n}/");
+        assert_eq!(
+            d.state().last_exit_n,
+            Some(0),
+            "不带参数的 `\\Exit` 原版记 0，不是「没有值」"
+        );
+    }
+
+    /// 没遇到过 `\Exit` 时必须是 `None` —— 不能和「遇到了 n=0」混淆。
+    ///
+    /// 两者在表现层可能都「什么都不做」，但调试时含义完全不同：
+    /// `None` = 脚本还没走到那里；`Some(0)` = 走到了但没给参数。
+    #[test]
+    fn no_exit_yet_is_none_not_zero() {
+        let (_, d) = run("IDS0001:{\n@1(\nLINE\n@@)\n}/");
+        assert_eq!(
+            d.state().last_exit_n,
+            None,
+            "没遇到 `\\Exit` 必须是 None，不能折成 Some(0)"
+        );
+    }
+
+    /// 连续两个 `\Exit` 时，记的是**后一个**。
+    ///
+    /// 这是「最近一次」的语义。如果实现写成 `.or(x)` 之类只记第一个，
+    /// 日志会永远显示旧值，看日志时会误判执行进度。
+    #[test]
+    fn the_latest_exit_wins() {
+        let (_, d) = run("IDS0001:{\n\\Exit(1)\n\\Exit(5)\n}/");
+        assert_eq!(
+            d.state().last_exit_n,
+            Some(5),
+            "连续两个 `\\Exit` 必须记最后一个"
+        );
+    }
+
+    /// `AdvState::default()` 的 `last_exit_n` 是 `None`（新字段默认值正确）。
+    #[test]
+    fn default_state_has_no_exit() {
+        assert_eq!(AdvState::default().last_exit_n, None);
     }
 }

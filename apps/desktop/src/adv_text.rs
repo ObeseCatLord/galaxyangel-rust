@@ -103,7 +103,14 @@ pub fn render_adv_layer_with(
         return canvas;
     }
 
-    // 正文：最多 3 行，从 (144, 384) 开始，行距 24
+    // 版式按块类型选：`@1(` = (144, 384) 3 行 / `@0(` = (96, 100) 17 行。
+    //
+    // 这里用「单一原点 + 行距」画，而 [`draw_body_lines_typed`] 用
+    // `dl.line_y(row)` 逐行算 —— 两者等价，因为 `line_y(i) = y0 + lh*i`。
+    // 必须保持一致，否则 `typed_render_matches_plain_render_when_fully_shown`
+    // 那条逐像素比对的测试会红。
+    let dl = crate::adv_driver::DialogueLayout::for_kind(&state.dialogue_kind);
+
     if !state.lines.is_empty() {
         // 换行规则集中在 [`body_lines`]：打字机的「每行字数」也来自那里，
         // 两处必须看到同一份行划分，否则进度和实际字数会对不上。
@@ -112,32 +119,41 @@ pub fn render_adv_layer_with(
             &mut canvas,
             font,
             &lines,
-            (layout::BODY_X as i32, layout::BODY_Y as i32),
-            layout::BODY_LINE_HEIGHT as i32,
+            (dl.x as i32, dl.y0 as i32),
+            dl.line_height as i32,
             SUPERSAMPLE,
             DRAW_SCALE,
         );
     }
 
-    // 说话人名字：原版在 (172, 349)
-    if let Some(n) = state.speaker {
-        let name = speaker_name(n, speakers);
-        let name_lines = layout::wrap(&name, layout::LINE_BYTES);
-        render::draw_lines(
-            &mut canvas,
-            font,
-            &name_lines,
-            (layout::NAME_X as i32, layout::NAME_Y as i32),
-            layout::BODY_LINE_HEIGHT as i32,
-            SUPERSAMPLE,
-            DRAW_SCALE,
-        );
+    // 说话人名字：原版在 (172, 349)。`@0(` 旁白没有名字条（见 `dl.name_bar`）。
+    if dl.name_bar {
+        if let Some(n) = state.speaker {
+            let name = speaker_name(n, speakers);
+            let name_lines = layout::wrap(&name, layout::LINE_BYTES);
+            render::draw_lines(
+                &mut canvas,
+                font,
+                &name_lines,
+                (layout::NAME_X as i32, layout::NAME_Y as i32),
+                layout::BODY_LINE_HEIGHT as i32,
+                SUPERSAMPLE,
+                DRAW_SCALE,
+            );
+        }
     }
 
     canvas
 }
 
-/// 把当前对白**按原版规则**换成最多 [`layout::BODY_LINE_COUNT`] 行。
+/// 把当前对白**按原版规则**换成最多 `line_cap` 行。
+///
+/// # 行数上限取决于块类型（由 `DialogueLayout` 决定）
+///
+/// | 块型 | 上限 | x | y 起点 |
+/// |---|---:|---:|---:|
+/// | `@1(` 普通台词 | 3 | 144 | 384 |
+/// | `@0(` 旁白 | **17** | 96 | 100 |
 ///
 /// # 为什么抽出来
 ///
@@ -148,18 +164,28 @@ pub fn render_adv_layer_with(
 /// # 为什么不重写 wrap
 ///
 /// 换行是 `fmt-font::layout::wrap` 的职责（46 字节 + SJIS 禁则表，有 IDA 证据）。
-/// 这里只是**多喂几行直到凑满 3 行** —— 因为 `state.lines` 里的每一项本身
+/// 这里只是**多喂几行直到凑满上限** —— 因为 `state.lines` 里的每一项本身
 /// 就可能再被 wrap 成多行。
+///
+/// # 这个上限有两处，必须一致
+///
+/// 1. `adv_driver::layout_lines_with_cap` —— **数据层**保留多少行
+/// 2. 本函数 —— **渲染层**再 wrap 一次后的截断
+///
+/// 两处都从 [`DialogueLayout`](crate::adv_driver::DialogueLayout) 取，
+/// 所以不会漂。**如果只改一处**，会出现「数据层有 9 行、渲染层只画 3 行」
+/// 或反过来 —— 前者让玩家看不到旁白，后者让打字机永远打不完。
 pub fn body_lines(state: &AdvState) -> Vec<layout::Line> {
+    let dl = crate::adv_driver::DialogueLayout::for_kind(&state.dialogue_kind);
     let mut lines = Vec::new();
-    for text in state.lines.iter().take(layout::BODY_LINE_COUNT) {
+    for text in state.lines.iter().take(dl.line_cap) {
         let mut wrapped = layout::wrap(text, layout::LINE_BYTES);
         lines.append(&mut wrapped);
-        if lines.len() >= layout::BODY_LINE_COUNT {
+        if lines.len() >= dl.line_cap {
             break;
         }
     }
-    lines.truncate(layout::BODY_LINE_COUNT);
+    lines.truncate(dl.line_cap);
     lines
 }
 
@@ -200,22 +226,29 @@ pub fn render_adv_layer_typed(
         return canvas;
     }
 
+    let dl = crate::adv_driver::DialogueLayout::for_kind(&state.dialogue_kind);
     let lines = body_lines(state);
-    draw_body_lines_typed(&mut canvas, font, &lines, typing);
+    draw_body_lines_typed(&mut canvas, font, &lines, typing, dl);
 
-    // 说话人名字：原版在 (172, 349)，不参与逐字
-    if let Some(n) = state.speaker {
-        let name = speaker_name(n, speakers);
-        let name_lines = layout::wrap(&name, layout::LINE_BYTES);
-        render::draw_lines(
-            &mut canvas,
-            font,
-            &name_lines,
-            (layout::NAME_X as i32, layout::NAME_Y as i32),
-            layout::BODY_LINE_HEIGHT as i32,
-            SUPERSAMPLE,
-            DRAW_SCALE,
-        );
+    // 说话人名字：原版在 (172, 349)，不参与逐字。
+    //
+    // `@0(` 旁白**没有名字条** —— 不是我们偷懒，exe 里 17 行那一段
+    // 整段 0x6E 字节没有任何 `ResetText` 调用（`docs/72` §3.2）。
+    // 判据用 `dl.name_bar`，**不另写 `if kind == "0"`**：两处判据会漂。
+    if dl.name_bar {
+        if let Some(n) = state.speaker {
+            let name = speaker_name(n, speakers);
+            let name_lines = layout::wrap(&name, layout::LINE_BYTES);
+            render::draw_lines(
+                &mut canvas,
+                font,
+                &name_lines,
+                (layout::NAME_X as i32, layout::NAME_Y as i32),
+                layout::BODY_LINE_HEIGHT as i32,
+                SUPERSAMPLE,
+                DRAW_SCALE,
+            );
+        }
     }
 
     canvas
@@ -241,12 +274,13 @@ fn draw_body_lines_typed(
     font: &SystemFont,
     lines: &[layout::Line],
     typing: &Typewriter,
+    dl: crate::adv_driver::DialogueLayout,
 ) -> usize {
     let mut drawn = 0usize;
 
     for (row, line) in lines.iter().enumerate() {
-        let y = layout::BODY_Y as i32 + row as i32 * layout::BODY_LINE_HEIGHT as i32;
-        let mut x = layout::BODY_X as i32;
+        let y = dl.line_y(row) as i32;
+        let mut x = dl.x as i32;
         let mut index = 0usize;
         for run in &line.runs {
             let color = render::color_for_index(run.color);
@@ -701,5 +735,125 @@ mod tests {
             }
         }
         assert!(name_band > 0, "说话人名字不参与打字，应当立刻可见");
+    }
+
+    // ------------------------------------------------ `@0(` 17 行旁白版式
+
+    /// 构造一个 `@0(` 旁白状态：9 行短文本。
+    ///
+    /// 9 是实测的真实上限（全库 29 个 `@0` 块，最多 9 个非空行）。
+    fn narration_state(n: usize) -> AdvState {
+        AdvState {
+            lines: (0..n).map(|i| format!("行{i}")).collect(),
+            speaker: Some(1), // 故意给一个 speaker，验证 `@0` 不画它
+            dialogue_kind: "0".to_owned(),
+            ..Default::default()
+        }
+    }
+
+    /// **`@0` 块 9 行必须全部保留**，不能被截到 3 行。
+    ///
+    /// 这是 P1 的核心断言：修复前 `@0` 共 209 行只显示 84 行（丢 59.8%）。
+    #[test]
+    fn narration_keeps_all_nine_lines() {
+        let state = narration_state(9);
+        let lines = body_lines(&state);
+        assert_eq!(
+            lines.len(),
+            9,
+            "`@0(` 旁白必须保留 9 行，实际只有 {} 行 —— 又被截到 3 行了？",
+            lines.len()
+        );
+    }
+
+    /// 回归保护：`@1` 的 3 行行为**完全不变**。
+    ///
+    /// `@1` 占 98.4% 的块，把它改坏等于全游戏台词都没了。
+    #[test]
+    fn talk_layout_still_caps_at_three_lines() {
+        let state = AdvState {
+            lines: (0..9).map(|i| format!("行{i}")).collect(),
+            dialogue_kind: "1".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(
+            body_lines(&state).len(),
+            layout::BODY_LINE_COUNT,
+            "`@1(` 必须仍然只显示 3 行"
+        );
+    }
+
+    /// `@0` 旁白**不画名字条**，即使 `state.speaker` 有值。
+    ///
+    /// 机器码依据：exe 里 17 行那一段整段 0x6E 字节没有任何 `ResetText`
+    /// 调用（`docs/72` §3.2）。`@0` 样本前面跟的 `\Face(000,0,0,0)` 是零号脸。
+    #[test]
+    fn narration_draws_no_name_bar() {
+        let Some(font) = font() else { return };
+
+        let narration = narration_state(2);
+        let canvas = render_adv_layer(&font, &narration);
+        let band = |c: &Canvas| {
+            let mut n = 0usize;
+            for y in layout::NAME_Y..layout::NAME_Y + 24 {
+                for x in 0..SCREEN_WIDTH {
+                    if c.get(x, y).unwrap_or([0; 4])[3] > 0 {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        };
+
+        assert_eq!(
+            band(&canvas),
+            0,
+            "`@0(` 旁白不该有名字条（17 行版式整段无 ResetText）"
+        );
+
+        // 对照：同样的 speaker + 同样的文本，`@1` 必须画出名字条。
+        // 没有这个对照，上一条在「名字根本没画」的实现下也会通过。
+        let talk = AdvState {
+            dialogue_kind: "1".to_owned(),
+            ..narration.clone()
+        };
+        assert!(
+            band(&render_adv_layer(&font, &talk)) > 0,
+            "同样条件下 `@1(` 必须画名字条，否则上一条断言是空的"
+        );
+    }
+
+    /// `@0` 的第一行必须画在 **y=100** 附近，`@1` 在 **y=384** 附近。
+    ///
+    /// 用「最上面一个不透明像素的 y」来判断：`@0` 落在 100 附近，
+    /// `@1` 落在 384 附近。数值容差放到 30 px（字号 ~20，基线偏移未确认）。
+    #[test]
+    fn narration_starts_near_y_100_and_talk_near_y_384() {
+        let Some(font) = font() else { return };
+
+        let top_ink = |state: &AdvState| -> Option<u32> {
+            let c = render_adv_layer(&font, state);
+            (0..SCREEN_HEIGHT).find(|&y| {
+                (0..SCREEN_WIDTH).any(|x| c.get(x, y).unwrap_or([0; 4])[3] > 0)
+            })
+        };
+
+        let nar = top_ink(&narration_state(1)).expect("旁白必须画出东西");
+        assert!(
+            (100..=130).contains(&nar),
+            "`@0(` 首行应当从 y=100 附近开始，实际最上面的墨迹在 y={nar}"
+        );
+
+        let talk_state = AdvState {
+            lines: vec!["行0".to_owned()],
+            speaker: None, // 排除名字条干扰
+            dialogue_kind: "1".to_owned(),
+            ..Default::default()
+        };
+        let talk = top_ink(&talk_state).expect("台词必须画出东西");
+        assert!(
+            (384..=414).contains(&talk),
+            "`@1(` 首行应当从 y=384 附近开始，实际最上面的墨迹在 y={talk}"
+        );
     }
 }
