@@ -372,6 +372,8 @@ pub struct App {
     fullscreen_key: bool,
     /// 当前是否全屏（运行时状态，由 [`App::set_fullscreen`] / F11 维护）
     fullscreen: bool,
+    /// 是否隐藏系统鼠标指针（默认 `false`；见 [`App::hide_system_cursor`]）
+    hide_system_cursor: bool,
 }
 
 impl App {
@@ -396,6 +398,7 @@ impl App {
             fullscreen_key: true,
             // 起始全屏来自进程级请求（命令行 `--fullscreen`），见 `set_start_fullscreen`
             fullscreen: start_fullscreen(),
+            hide_system_cursor: false,
         }
     }
 
@@ -556,6 +559,29 @@ impl App {
         self
     }
 
+    /// 是否隐藏系统鼠标指针（默认 `false` = 保持显示）。
+    ///
+    /// # 谁需要它
+    ///
+    /// 自己画指针的模式（`--adv` 的原版自绘指针，见 `docs/55`）。
+    /// 两个指针同时出现在屏幕上是不对的 —— 原版 `Iks2DGrp.dll` 的
+    /// `SetCursorPos` 里就是 `while (ShowCursor(FALSE) > 0)`，
+    /// 目的正是让系统光标不出现（`docs/55` §6.1）。
+    ///
+    /// # 为什么做成 `App` 的开关而不是让各模式自己调 `winit`
+    ///
+    /// ① 只有窗口层持有 `Arc<Window>`，模式层拿不到；
+    /// ② 「什么时候恢复」是全局问题（退出模式时要还回去），
+    /// 由建窗/拆窗的同一处管理才不会有模式忘记恢复而让用户
+    /// **鼠标彻底消失**（那比看到两个指针糟得多）。
+    ///
+    /// 实现上是在 `init` 里对建好的窗口调 [`Window::set_cursor_visible`]，
+    /// 并记在 [`App::system_cursor_hidden`] 上供 `resumed` 重建窗口时复用。
+    pub fn hide_system_cursor(mut self, yes: bool) -> Self {
+        self.hide_system_cursor = yes;
+        self
+    }
+
     /// 当前视口。调试与测试用。
     pub fn viewport(&self) -> Viewport {
         self.viewport
@@ -652,6 +678,17 @@ impl App {
                 .create_window(attrs)
                 .map_err(|e| RenderError::Surface(format!("创建窗口失败: {e}")))?,
         );
+
+        // 系统鼠标指针：自绘指针的模式必须关掉它，否则屏幕上有两个指针。
+        //
+        // 位置在 `create_window` 之后、`setup` 之前 —— `setup` 会立刻算第一帧的
+        // 绘制列表，那时指针位置已经定好，系统光标必须已经不在。
+        //
+        // 注：这里**不**碰 `CursorMoved` / `CursorLeft`，事件照常发 ——
+        // 隐藏的是系统光标的**绘制**，不是指针设备。
+        if self.hide_system_cursor {
+            window.set_cursor_visible(false);
+        }
 
         let mut renderer = Renderer::new(window.clone())?;
         // 等比适配开关同步给渲染器（它才是算 scale/offset 的地方）

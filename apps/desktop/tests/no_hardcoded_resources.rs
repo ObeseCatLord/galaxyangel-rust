@@ -175,6 +175,16 @@ pub const ALLOWED: &[AllowEntry] = &[
                  `TEX32.FACE` 再多一跳只会多一个失败点，换不来任何准确性。",
     },
     AllowEntry {
+        literal: "SLGF_32.tbl",
+        kind: Kind::Table,
+        source: "ga_base.tbl 的 TEX32.SLGF_32 → `dat\\gadat002.pak+SLGF_32.tbl`",
+        reason: "鼠标指针表名（`[Cursor]` 段在里面）。与 `Bg.tbl` / `Face.tbl` 同一条\
+                 理由：表名是入口约定，`Assets` 按名字哈希就能找到它。\
+                 **10 张指针图的文件名一个都没有写死** —— 全在运行期从这张表的\
+                 `Cursor` 段 `id=10..=19` 读（`modes/adv/cursor.rs` 有断言钉住这条）。\
+                 这里被扫到的只是「哪张表」，不是「哪张图」。",
+    },
+    AllowEntry {
         literal: "adv_rat.tbl",
         kind: Kind::Table,
         source: "ga_base.tbl 的 TEX32.RAT → `dat\\gadat000.pak+adv_rat.tbl`",

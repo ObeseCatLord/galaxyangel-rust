@@ -42,6 +42,12 @@
 
 mod bg;
 mod choice;
+// 自绘鼠标指针（`SLGF_32.tbl` 的 `Cursor` 段 → 5 组 × 2 态共 10 张图）。
+//
+// 原版在 `EndScene` 之后、`Present` 之前单独画一个指针四边形，绕开整棵
+// GObj 优先级树（`docs/55` §4.1），所以它是**绝对最上层** —— 这里对应的
+// 做法是 `sprites()` 末尾最后 push（见 [`AdvScene::sprites`]）。
+mod cursor;
 // 按钮贴图（`Adv.tbl` 的 #0..#27 → 三组 × 三态）。
 //
 // **这里只声明模块，不接线**：绘制入口由 lead 统一做（和 `effects` 的层序一起排）。
@@ -53,6 +59,12 @@ mod ui_buttons;
 // 所以是 `pub(crate)` —— 与 `rat_layer` 同一个理由。
 pub(crate) mod effects;
 mod face;
+// Esc 第④级进去的暂停菜单（`adv+0x13C = 1`）。
+//
+// 原版是**换场景**（`sub_4290F0` 写四元组 `{16, 3, 1, 6|7}` → 场景 16 `menu`），
+// 本移植只有一个 `AdvScene`，所以菜单是盖在冻结的 ADV 画面上的一层。
+// 逆向结论与取舍全在 `menu.rs` 的模块文档里。
+mod menu;
 mod place;
 mod portrait;
 // `\RatShow` / `\RatClear` / `\RatWait` 的 16 槽叠加层。指令类型要跨模块
@@ -454,6 +466,17 @@ pub(crate) fn windowed_adv(script: Option<&str>, mode: GameMode) -> ExitCode {
         //
         // 与 [`super::interactive`] 同一个理由（那边也显式关掉）。
         .exit_on_escape(false)
+        // ⚠ **关掉系统鼠标指针**，否则「自绘指针 + 系统指针」两个都在屏幕上。
+        //
+        // 原版 `Iks2DGrp.dll` 的 `SetCursorPos` 里就是
+        // `while (ShowCursor(FALSE) > 0)`（`docs/55` §6.1）—— 系统光标被藏起来，
+        // 玩家看到的只有 `CD3DCursor::Render` 画的那一张。
+        //
+        // 注意这一条**不管指针表有没有读到**都要开：表读不到时我们画不出指针，
+        // 但两个指针同时出现在屏幕上是明确错的；宁可暂时没有指针，
+        // 也不留下「一个系统箭头 + 一个错位的自绘箭头」。表读不到会在启动日志里
+        // 明说（`鼠标指针：SLGF_32.tbl 不可用`），不会静默。
+        .hide_system_cursor(true)
         .on_ready(Box::new(move |renderer: &mut Renderer| {
             let Some((
                 report,
@@ -535,11 +558,38 @@ pub(crate) fn windowed_adv(script: Option<&str>, mode: GameMode) -> ExitCode {
                 set
             };
 
+            // 自绘鼠标指针：`SLGF_32.tbl` 的 `Cursor` 段（10 张图）。
+            //
+            // 同样必须在 `assets` 被 move **之前**建（理由同上面两处）。
+            // 降级链：表读不到 → `None` → 不画指针（系统光标照旧显示）。
+            // 不画指针比画一个错位置的好，也比 panic 好。
+            let cursor_table = {
+                let table = assets.as_ref().and_then(cursor::load_table);
+                match &table {
+                    Some(t) => println!(
+                        "  鼠标指针：{}/{} 张可用，组 {}，热点 ({}, {})，前缀 {}",
+                        t.loaded_count(),
+                        cursor::ART_COUNT,
+                        cursor::GROUP_COUNT,
+                        cursor::HOTSPOT.0,
+                        cursor::HOTSPOT.1,
+                        t.prefix()
+                    ),
+                    None => println!("  鼠标指针：`SLGF_32.tbl` 不可用，指针层降级（不画）"),
+                }
+                table
+            };
+
             let mut scene = AdvScene {
                 layout,
                 ui_visible: true,
                 auto_mode: false,
                 menu_open: false,
+                menu: menu::Menu::new(),
+                cursor_table,
+                cursor_state: cursor::CursorState::new(),
+                mouse_pos: None,
+                cursor_tex: std::collections::HashMap::new(),
                 font,
                 driver,
                 speakers,
@@ -686,11 +736,19 @@ struct AdvScene {
     auto_mode: bool,
     /// 是否已进入菜单态（原版 `adv+0x13C = 1`，`0x423C6B`）。
     ///
-    /// ⚠ **菜单本身尚未实现** —— 原版在这里会弹出存档/读档/设置菜单
-    /// （`docs/52` 的读档界面就是从这条路进去的）。我们目前只记录这个状态
-    /// 并打印日志，**不假装它发生了，也不让它变成「退出程序」**。
-    /// 见 [`AdvScene::handle_cancel`]。
+    /// # `adv+0x13C` 已经查清：它是「请求去菜单」的标志
+    ///
+    /// 两个消费者（`0x424CD1`、`0x4288A6`）都调 `sub_4290F0`，后者写场景四元组
+    /// `{16, 3, 1, 6|7}` —— `16` 就是场景类型 `menu`（`0x4D43D8` 那张表）。
+    /// 也就是说 Esc 第④级是**切到菜单场景**，不是在当前画面上置一个「禁止推进」位。
+    /// 机器码与完整推导见 [`menu`] 的模块文档。
+    ///
+    /// 本字段只是「菜单开着吗」的镜像 —— 真正的菜单状态在 [`Self::menu`]。
+    /// 保留它是因为旧代码与 `docs/58` 都用这个名字指代这件事。
     menu_open: bool,
+    /// 暂停菜单。`menu_open` 是它的镜像，两者由 [`Self::handle_cancel`] /
+    /// [`menu::Menu::handle`] 一起维护。
+    menu: menu::Menu,
     font: Option<fmt_font::SystemFont>,
     driver: adv_driver::AdvDriver,
     /// 说话人编号 → 人名。`None` = 名表没读到，文字层退回 `#n` 占位。
@@ -854,6 +912,41 @@ struct AdvScene {
     /// 位置与 `pabtn03/02/01` 的 T32 头逐一吻合）。B/C 组何时显示**未确认**，
     /// 所以不画 —— 宁可少画也不猜。
     buttons: Option<ui_buttons::ButtonSet>,
+    /// 自绘鼠标指针的表（`SLGF_32.tbl:[Cursor]`，5 组 × 2 态共 10 张图）。
+    ///
+    /// `None` = 表读不到或一张图都读不到，指针层整体降级（不画，系统光标照旧）。
+    /// 与 [`Self::buttons`] 同一个取舍：指针是**表现层**，缺了不影响剧情推进，
+    /// 用 `Option` 如实表达「可能没有」。
+    ///
+    /// # 为什么表要在开窗前读好、挂在场景里
+    ///
+    /// `PointerMove` 每帧都来，而换态（`base` ↔ `f`）只改**画哪一张**。
+    /// 每帧现读 `SLGF_32.tbl` 会反复解析 2785 字节的 IIDX —— 与
+    /// [`Self::bg_table`] / [`Self::buttons`] 同一条理由。
+    cursor_table: Option<cursor::CursorTable>,
+    /// 指针状态（组 + 是否命中）。
+    ///
+    /// ⚠ `hover` 的语义是「指针指着一个可交互目标」，**不是「按着鼠标键」** ——
+    /// 原版 5 个模式更新函数没有一处读按键状态（`docs/55` §三）。
+    cursor_state: cursor::CursorState,
+    /// 鼠标在 640×480 设计坐标系里的位置。`None` = 还没收到过
+    /// [`InputEvent::PointerMove`]（窗口刚开、或指针在画面外的黑边上）。
+    ///
+    /// `None` 时**不画指针**：原版 `ms_dwState` 也区分「在窗口内」与
+    /// 「不在窗口内」（bit 1，`docs/55` §6.2），不在窗口内时系统光标是
+    /// 显示着的。我们不知道指针在哪就不该在 `(0,0)` 画一个假的。
+    mouse_pos: Option<(f32, f32)>,
+    /// 指针贴图的 GPU 句柄缓存（**表里的文件名 → 贴图**）。
+    ///
+    /// # 为什么按文件名
+    ///
+    /// `rt-gfx` 没有纹理回收 API（`upload` 只增不减），所以一张图一生只传一次。
+    /// 键用表里给的原样名字（[`cursor::CursorTable::resource`]）而不是记录号：
+    /// 换图时名字会变、记录号不会，按名字才是对的缓存粒度 —— 与
+    /// [`Self::button_tex`] 同一个理由。
+    ///
+    /// 最多 10 张，加起来不到 100 KB，**只增不删**。
+    cursor_tex: std::collections::HashMap<String, rt_gfx::TextureId>,
     /// 画面变换效果的状态机（`\gFade` / `\gCut` / `\gFlash` / `\gShake*` /
     /// `\SceneChg` 淡变）。
     ///
@@ -926,6 +1019,16 @@ impl AdvScene {
 
     /// 每帧推进。
     fn tick(&mut self, dt: f32) {
+        // 菜单开着时 ADV 时间轴**整个冻结**，只推进菜单自己的入场动画。
+        //
+        // 原版此刻 ADV 场景根本不存在（被 `sub_4290F0` 换成场景 16 了），
+        // 所以不存在「ADV 还在后台跑」这回事。我们是一个场景，必须显式停住，
+        // 否则菜单打开时打字机还在出字、`\gFade` 还在淡 —— 关掉菜单后
+        // 玩家会看到一段自己没读过的台词被"跳"过去。
+        if self.menu.is_open() {
+            self.menu.tick(dt);
+            return;
+        }
         if self.pending_page {
             self.begin_page();
         }
@@ -1003,6 +1106,24 @@ impl AdvScene {
         ) {
             println!("  [输入] {}", event.name());
         }
+        // 菜单开着时**所有**输入归它，不再往下传。
+        //
+        // 原版此刻 ADV 场景已经被拆掉了（`sub_4290F0` 写四元组换场景），
+        // 所以任何穿透都是无意义的 —— 菜单里按回车不该把台词也推进一页。
+        if self.menu.is_open() {
+            let outcome = self.menu.handle(event);
+            self.menu_open = self.menu.is_open();
+            match outcome {
+                // 「关闭」= 原版 `state = 5` 退出菜单场景、回 ADV。
+                // 我们这边 ADV 状态一直在，把 `pending_page` 稳住即可
+                // （菜单期间打字机被 `tick` 停掉了，见 `AdvScene::tick`）。
+                menu::MenuEvent::Close => println!("  [菜单] 已关闭，回 ADV"),
+                // 其余选项原版会切场景；本移植还没有那些场景，
+                // `Menu::confirm` 已经打印了原因，画面不变。
+                menu::MenuEvent::Chosen(_) | menu::MenuEvent::Ignored => {}
+            }
+            return;
+        }
         // 选项框打开时，方向键/回车归它，**不要**穿透去推进台词 ——
         // 否则玩家一按回车就把整段对话跳过去了，选项还没选。
         if self.choice.is_some() {
@@ -1044,6 +1165,42 @@ impl AdvScene {
             // Space = 切换 UI 显隐（`docs/31` §3.1，`0x4D4650 → sub_423E30`）。
             InputEvent::ToggleUi => {
                 self.ui_visible = !self.ui_visible;
+            }
+            // 鼠标移动 = 更新自绘指针的位置，并按「是否悬停在可交互目标上」
+            // 在 base 图与 `f` 图之间切换。
+            //
+            // # 这里**只记状态**，不画
+            //
+            // 绘制在 [`Self::push_cursor`]（`sprites()` 末尾）。理由与 `.rat` /
+            // 画面效果一致：那里才有 `&mut Renderer`，而这里没有。
+            //
+            // # `f` 是悬停命中，**不是按下**（`docs/55` §三）
+            //
+            // 原版 5 个模式更新函数（`sub_487400` @ `0x4874F0`、
+            // `sub_4882A0` @ `0x488429`、`sub_48A340` @ `0x48A426`、
+            // `sub_48BA20` @ `0x48BAE3`、`sub_48E250` @ `0x48E307`）都是
+            // `test eax,eax / je` 判命中结果后 `push 4`（base）或 `push 5`（f），
+            // **没有一处读鼠标按键状态**。所以这里算的是「指针底下有没有东西」。
+            //
+            // ⚠ 而「ADV 里哪些区域算可交互」**是我们这边定的**，原版依据的是
+            // 3D 场景对象的命中（`sub_434B00` 把对象世界坐标写进 `this+0x1E64`），
+            // 那套东西我们没有。见 [`Self::cursor_hot_rects`]。
+            //
+            // # 为什么不吃掉事件、`return`
+            //
+            // 指针移动与「推进台词」互不冲突：原版也是每条消息各自分发。
+            // 这里改完状态就落进 `match` 末尾，不做任何别的事。
+            InputEvent::PointerMove { x, y } => {
+                self.mouse_pos = Some((x, y));
+                let hover = cursor::hits((x, y), &self.cursor_hot_rects());
+                // 只在真的换态时打一行 —— 指针每帧都动，无条件打会刷屏。
+                if self.cursor_state.set_hover(hover) {
+                    println!(
+                        "  [指针] {} → 记录 {}",
+                        if hover { "悬停命中" } else { "普通" },
+                        self.cursor_state.art()
+                    );
+                }
             }
             // Esc = **原版是四级级联，每一级都 return，符号位上没有一级是「退出程序」**。
             //
@@ -1099,12 +1256,20 @@ impl AdvScene {
         // 没有 `adv+0x130` 那套编号，所以这一级**无条件执行** ——
         // 这是已知偏差，记在 `docs/58` 的偏差清单里。
         //
-        // ⚠ **菜单本身尚未实现。** 原版在这里弹出存档/读档/设置菜单。
-        // 我们只置标志 + 打日志，**绝不冒充成「退出程序」** ——
-        // 早先 `InputEvent::Cancel` 落进 `_ => {}` 而 `exit_on_escape = true`，
-        // 结果按 Esc 直接关窗，这是明确的行为错误（用户 2026-12 指出）。
+        // # `adv+0x13C` 是什么（已查清，2026-12）
+        //
+        // 它是「请求去菜单」的标志，不是「禁止推进」。两个消费者
+        // （`0x424CD1` / `0x4288A6`）都调 `sub_4290F0`，后者写场景四元组
+        // `{0x10, 3, 1, 6|7}` —— `0x10 = 16 = menu`（`0x4D43D8` 表）。
+        // 所以这一级在原版里是**切到菜单场景**，机器码与推导见 [`menu`]。
+        //
+        // 我们的菜单不是独立场景（只有一个 `AdvScene`），是盖在上面的一层，
+        // 加载发生在下一帧拿到 `Renderer` 时（[`menu::Menu::sync`]）。
+        // **绝不冒充成「退出程序」** —— 早先 `InputEvent::Cancel` 落进
+        // `_ => {}` 而 `exit_on_escape = true`，结果按 Esc 直接关窗，
+        // 这是明确的行为错误（用户 2026-12 指出）。
         self.menu_open = true;
-        println!("  [Esc] 原版此处进入菜单态（`adv+0x13C = 1`）；菜单尚未实现");
+        self.menu.request_open();
     }
 
     /// 选项框打开时的按键处理。返回 `true` = 这个事件已经被吃掉了。
@@ -1236,8 +1401,32 @@ impl AdvScene {
         }
     }
 
-    /// 当前该画的所有精灵：背景 + 立绘 + UI 窗口 + 小头像 + 名条 + 选项 + 文字层。
+    /// 当前该画的所有精灵：背景 + 立绘 + UI 窗口 + 小头像 + 名条 + 选项 + 文字层
+    /// + **自绘鼠标指针（绝对最上层）**。
+    ///
+    /// # 为什么拆成「建列表 + 补指针」两层
+    ///
+    /// 原版的指针**不在** GObj 的优先级树里：`CD3DFrame::RenderScene` 是
+    /// `… → EndScene → CD3DCursor::Render → Present`（`docs/55` §4.1），
+    /// 所以它压得住 priority `0xFFFF` 的淡入遮罩，也压得住菜单。
+    ///
+    /// 而 [`Self::build_sprites`] 里有两条**提前 `return`**（UI 关着 / 没字体），
+    /// 将来还可能有第三条。如果指针 push 写在那个函数体的末尾，任何一条新的
+    /// 提前返回都会**静默地把指针弄丢**（症状：按空格藏 UI 后指针没了，
+    /// 而系统光标早就被关掉 —— 鼠标彻底消失）。所以把指针的 push 放在
+    /// **外层**，让「指针最后」成为结构上不可破坏的约束，而不是一条注释。
     fn sprites(&mut self, renderer: &mut Renderer) -> Vec<SpriteDraw> {
+        let mut sprites = self.build_sprites(renderer);
+        // 指针压在所有东西之上，**必须是最后一行**。见 [`Self::push_cursor`]。
+        self.push_cursor(&mut sprites, renderer);
+        sprites
+    }
+
+    /// 除指针之外的全部精灵，按层序从下到上排好。
+    ///
+    /// 调用方是 [`Self::sprites`]（它负责补上指针）。**不要**直接调用本函数，
+    /// 否则会漏掉指针层。
+    fn build_sprites(&mut self, renderer: &mut Renderer) -> Vec<SpriteDraw> {
         // 层序（`docs/33` §6.6，代码 `0x426978`）：
         //
         //   淡入遮罩 0xFFFF > UI 0xF000 > 立绘 base+{3,1,5} > 背景（无优先级）
@@ -1257,6 +1446,16 @@ impl AdvScene {
         // 代价是「指令晚一帧生效」（脚本推进在 `advance()`，执行在这里）。
         // 一帧 ≈ 16 ms，肉眼无差；换来的是驱动层保持「不碰文件、不碰 GPU」的边界。
         self.apply_pending_rat_commands(renderer);
+
+        // 0b) 菜单的加载点。
+        //
+        // `Esc` 的第④级只置了「请求打开」（那里没有 `Renderer`），
+        // 真正的加载（`.rat` 解析 + 贴图上传）在这里做 —— 与上面 `.rat`
+        // 指令同一个模式：**状态在输入里改，副作用在绘制前做**。
+        if self.menu.sync(self.assets.as_ref(), renderer) {
+            // 菜单加载成功/失败都由 `Menu::sync` 自己打印了原因
+            self.menu_open = self.menu.is_open();
+        }
 
         // 画面效果指令（`\gFade` / `\gCut` / `\gFlash` / `\gShake*`）。
         //
@@ -1417,8 +1616,25 @@ impl AdvScene {
         // 层序依据：原版全屏矩形的 priority 是 `0xFFFF` = 65535
         // （`sub_429C40` / `sub_429660` 都写 `SetPriority(obj, 0xFFFF)`），
         // 而 `docs/33` §6.6 记的层级是「淡入遮罩 0xFFFF > UI 0xF000 > 立绘 > 背景」。
-        // 所以它必须最后 push。
+        // 所以它必须最后 push（菜单之后另算，见下）。
         self.push_overlay(&mut sprites, renderer);
+
+        // 菜单盖在**最上面**。
+        //
+        // # 为什么在遮罩之后
+        //
+        // 原版菜单是独立场景：ADV 场景连同它自己的淡入遮罩一起被拆掉，
+        // 菜单场景从零构建，屏幕上只剩 `pqscr00.rat`。我们只有一个场景，
+        // 所以「ADV 的遮罩」和「菜单」会同时存在 —— 这时该让菜单在上面，
+        // 否则一个还没淡完的 `\gFade` 会把刚打开的菜单整个盖掉
+        // （症状是「按 Esc 后画面全黑几秒才出菜单」，看起来像卡死）。
+        //
+        // # 已知差异
+        //
+        // 原版打开菜单时**背景应该还在**（`pqeff00.prm` 那个全屏对象很可能
+        // 就是压暗遮罩），但我们不画 `.prm`（语义未逆向，见 [`menu`] 模块文档），
+        // 所以菜单后面是冻结的 ADV 画面 —— 不压暗。
+        sprites.extend(self.menu.sprites());
 
         sprites
     }
@@ -1892,6 +2108,126 @@ impl AdvScene {
             };
             sprites.push(SpriteDraw::new(tex, x as f32, y as f32));
         }
+    }
+
+    /// 当前哪些屏幕矩形算「可交互目标」（指针悬停其上就切 `f` 图）。
+    ///
+    /// # ⚠ 这是**移植侧的推断**，不是逆向结论
+    ///
+    /// 原版的命中来源是 `sub_434B00`：把某个 3D 对象的**世界坐标**抄进
+    /// `this+0x1E64` 并置 `+0x1E70 = 1`（`docs/55` §3.2），也就是
+    /// 「指针下有没有一个可拾取对象」。我们没有那套对象系统。
+    ///
+    /// 所以这里改成「屏幕上有哪些能点的东西」，清单是**我们定的**：
+    ///
+    /// | 区域 | 依据 |
+    /// | --- | --- |
+    /// | A 组按钮（`Auto`/`↕`/`✕`） | 位置与尺寸来自各自 T32 头，是真实可点控件 |
+    /// | 选项框窗口 | 位置与尺寸来自 [`choice::ChoiceWindow`]，必须回答的交互 |
+    ///
+    /// 两处都**从资源/布局读**，不写死坐标 —— 换高清 mod 时自动跟上。
+    ///
+    /// # 不在这里判断「该不该画指针」
+    ///
+    /// 那是 [`Self::push_cursor`] 的事。本函数只回答几何问题，
+    /// 这样「哪些区域可交互」将来要改（例如确认了 B/C 组的显示时机）
+    /// 就只改这一处。
+    fn cursor_hot_rects(&self) -> Vec<cursor::HotRect> {
+        let mut rects = Vec::new();
+
+        // A 组按钮：`ButtonPlan` 已经算好每个槽的位置/尺寸，直接复用。
+        //
+        // 用 `all_normal()` 而不是真实状态：本函数问的是「这个槽在不在屏幕上、
+        // 占哪块」，而三态的**位置与尺寸完全一致**（只是贴图不同），
+        // 所以常态布局就是命中区布局。
+        if let Some(set) = self.buttons.as_ref() {
+            let states = ui_buttons::ButtonStates::all_normal();
+            let plan = ui_buttons::ButtonPlan::build(set, &states, ui_buttons::Visible::TALK_BAR);
+            for s in &plan.sprites {
+                rects.push(cursor::HotRect::new(
+                    s.x as f32,
+                    s.y as f32,
+                    s.width as f32,
+                    s.height as f32,
+                ));
+            }
+        }
+
+        // 选项框：整窗（含边框）都算可交互，而不是只有文字那几行。
+        //
+        // 依据是手感取舍，不是逆向：选项框一出现，整块区域就是「你要回答」的
+        // 提示，鼠标划过边框时给不给反馈没有机器码依据。取「整窗」是因为
+        // 它和「指针指着一个能点的东西」语义最接近，而且窗口矩形是
+        // [`choice::ChoiceWindow`] 里读 T32 头得到的实测值。
+        if let Some(state) = self.choice.as_ref() {
+            let win = state.layout.window();
+            let (x, y) = win.pos();
+            let (w, h) = win.size();
+            rects.push(cursor::HotRect::new(
+                x as f32,
+                y as f32,
+                w as f32,
+                h as f32,
+            ));
+        }
+
+        rects
+    }
+
+    /// 画自绘鼠标指针（**必须最后 push** —— 它在所有东西之上）。
+    ///
+    /// # 层序：绕开整棵优先级树（`docs/55` §4.1）
+    ///
+    /// 原版 `CD3DFrame::RenderScene` 的顺序是
+    /// `… → [vtable+0x88] EndScene → CD3DCursor::Render → [vtable+0x8C] Present`。
+    /// 指针**不在** GObj 的红黑树里，所以它压得住 priority `0xFFFF` 的淡入遮罩。
+    /// `rt-gfx` 是「后 push 的在上面」，所以这里在 `sprites()` 的**最后**调用。
+    ///
+    /// # 不画的情形（每一条都有理由，不是漏写）
+    ///
+    /// * 表没读到 / 这张图缺 → 降级不画（系统光标照旧）；
+    /// * 还没收到过 [`InputEvent::PointerMove`] → 不知道指针在哪。
+    ///   在 `(0,0)` 画一个假的比不画更糟（原版 `ms_dwState` 的 bit1 就是
+    ///   「指针在不在客户区内」，见 `docs/55` §6.2）；
+    /// * 贴图解码失败 → 说一声，跳过。
+    ///
+    /// # 为什么系统光标要在窗口层关掉
+    ///
+    /// 不关的话画面上会**有两个指针**（原版 `Iks2DGrp.dll` 的
+    /// `SetCursorPos` 里 `while (ShowCursor(FALSE) > 0)` 就是干这个的，
+    /// `docs/55` §6.1）。关掉的开关在窗口层，见 `windowed_adv` 的
+    /// `hide_system_cursor`。
+    fn push_cursor(&mut self, sprites: &mut Vec<SpriteDraw>, renderer: &mut Renderer) {
+        let (Some(table), Some(mouse)) = (self.cursor_table.as_ref(), self.mouse_pos) else {
+            return;
+        };
+        let Some(plan) = cursor::plan(table, self.cursor_state, mouse) else {
+            return;
+        };
+        // 先按名字查缓存；没有就解码上传一次。
+        //
+        // 借用要拆开：`plan` 借着 `self.cursor_table`，下面上传要可变借
+        // `self.cursor_tex` 与 `self.assets`，Rust 不允许同时。
+        // 与 `push_buttons` 同一个解法：先把键取成 `String`。
+        let resource = plan.resource.to_string();
+        let tex = match self.cursor_tex.get(&resource) {
+            Some(t) => *t,
+            None => {
+                let Some(assets) = self.assets.as_ref() else {
+                    return;
+                };
+                let Ok(bytes) = assets.read_path(&resource) else {
+                    return;
+                };
+                let Ok(surface) = fmt_image::Surface::decode(&bytes) else {
+                    return;
+                };
+                let t = renderer.upload(&surface);
+                self.cursor_tex.insert(resource, t);
+                t
+            }
+        };
+        sprites.push(SpriteDraw::new(tex, plan.x, plan.y));
     }
 
     fn push_miniface(&mut self, sprites: &mut Vec<SpriteDraw>, renderer: &mut Renderer) {        // 驱动这一帧给的号（可能是 `None`、也可能是 `Some(0)`）；

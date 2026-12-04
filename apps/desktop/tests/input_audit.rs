@@ -118,12 +118,17 @@ pub const INPUT_EVENT_COVERAGE: &[(&str, Status)] = &[
         Status::Unimplemented("同上：`PageDown` → `sub_425A70` 的下翻分支；回想界面未实现"),
     ),
     // ---- 指针与滚轮 ----
+    //
+    // `PointerMove` 已实现：自绘鼠标指针（`docs/55`）。`handle()` 里更新
+    // `mouse_pos` 并按悬停命中切 base / `f` 图，绘制在 `sprites()` 末尾的
+    // `push_cursor`（**最后 push** = 绝对最上层，与原版绕开优先级树一致）。
+    //
+    // ⚠ 唯一的推断成分：「ADV 里哪些矩形算可交互」是我们定的
+    // （`AdvScene::cursor_hot_rects`），原版依据的是 3D 场景对象命中。
+    // 但「`f` = 悬停命中、不是按下」有机器码直证（`docs/55` §三）。
     (
         "PointerMove",
-        Status::Unimplemented(
-            "自绘鼠标指针未实现：原版 5 种指针 × 2 态（`docs/54`），\
-             需要按 `PointerMove` 位置切换指针图。ADV 目前不消费指针移动",
-        ),
+        Status::Handled,
     ),
     (
         "Click",
