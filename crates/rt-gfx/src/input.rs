@@ -455,16 +455,46 @@ pub fn key_to_input(
         return Some(InputEvent::SkipHeld(state == ElementState::Pressed));
     }
 
-    // ★ PageUp / PageDown —— **两个边沿都要发**
+    // ★ PageUp / PageDown —— **只在 KEYDOWN 发**
     //
-    // `docs/74` §5.1：它们是 `0x423D10`（KEYDOWN）里**唯一**的两个 VK
-    // （`0x423D51 cmp eax,0x21` / `0x423D7A dec eax` 后判 `0x22`），
-    // 同时 `0x4239D0`（KEYUP）里也有对应分支
-    // （`0x423A4D`→`0x423AFF` 状态5/6/8；`0x423B27` 状态16）。
+    // # 我在这里犯过一个错，值得记下来
     //
-    // ⇒ 所以它们**不受下面那条「只有 KEYUP 才发」的规则约束**。
-    //   放在检查之前返回，否则 KEYDOWN 那一半会被吞掉。
+    // 第一版写的是「两个边沿都返回 Same 事件」，理由是「`docs/74` 说两个边沿
+    // 都有分支」。**那是对 `docs/74` 的误读** —— 作者在 §8.2b 单独用一节
+    // 警告的正是这个错误，而我恰好在读到之前就把代码写了。
+    //
+    // # 原版两个边沿做的是**不同的事**
+    //
+    // ```asm
+    // ; KEYDOWN 0x423D4D（状态 5/8）
+    // 00423D58  jne  0x423DF1          ; 不是 0x21 → 不做
+    // 00423D5E  mov  [esi+0xF064],ecx  ; ★ 记下「重复键 = 0x21」
+    // 00423D66  call 0x425BA0          ; ★ 开 backlog
+    // 00423D6B  jmp  0x423D8E          ; ★ 挂 800ms 重复定时器
+    //
+    // ; KEYUP 0x423B6C
+    // 00423B6C  mov  eax,[esi+0xF064]  ; 有重复定时器吗？
+    // 00423B74  cmp  eax,ebx
+    // 00423B76  jne  0x423B40          ; 有 → 删定时器 + 清 0xF064，**不翻页**
+    // 00423B7A  call 0x425A70          ; 没有 → 才补一次单步翻
+    // ```
+    //
+    // ⇒ **正常「按一下松开」时，翻页只发生在 KEYDOWN 那一次。**
+    //   KEYUP 的翻页分支是「按下没成功打开 backlog」的**兜底路径**。
+    //
+    // # 所以这里只在 Pressed 发
+    //
+    // 我们**没有实现那套 800ms/20ms 重复定时器**（`docs/74` §8.4 #3），
+    // 所以 KEYUP 的「删定时器」语义没有消费者。
+    // 按 `docs/74` §8.2b 方案 1（作者推荐的、代价最小的那个）：
+    // **只发 Pressed，Released 返回 None。**
+    //
+    // 若两边都发同一个事件 ⇒ 一次按键翻两页。这是 bug，不是原版行为。
     if matches!(code, KeyCode::PageUp | KeyCode::PageDown) {
+        if state != ElementState::Pressed {
+            // KEYUP：原版在这里撤定时器（我们没定时器），不产生翻页
+            return None;
+        }
         return Some(if matches!(code, KeyCode::PageUp) {
             InputEvent::BacklogPrev
         } else {
@@ -1053,7 +1083,10 @@ mod tests {
                 "回车必须在 KEYUP 发"
             );
 
-            // PageUp 是唯一在 KEYDOWN 的键族
+            // PageUp 是唯一在 KEYDOWN 的键族 —— 但 **只在 KEYDOWN**
+            //
+            // ⚠ 这里的第一版断言写的是「两个边沿都要发」，那是在**保护一个 bug**：
+            // 两边同一事件 ⇒ 一次按键翻两页。docs/74 §8.2b 用一整节警告这件事。
             assert_eq!(
                 key_to_input(PhysicalKey::Code(KeyCode::PageUp), pressed, false),
                 Some(InputEvent::BacklogPrev),
@@ -1061,8 +1094,13 @@ mod tests {
             );
             assert_eq!(
                 key_to_input(PhysicalKey::Code(KeyCode::PageUp), released, false),
-                Some(InputEvent::BacklogPrev),
-                "PageUp 在 KEYUP 也处理（打开 backlog），两个边沿都要发"
+                None,
+                "PageUp 在 KEYUP **不能**再发一次翻页事件。\n\
+                 原版 KEYUP（0x423B6C）的逻辑是：\n\
+                   有重复定时器 → 删定时器、清 [0xF064]、**不翻页**\n\
+                   没有定时器   → 才补一次单步翻（兜底路径）\n\
+                 我们没实现 800ms 重复定时器，所以 KEYUP 无消费者。\n\
+                 两边都发 = 一次按键翻两页（docs/74 §8.2b）。"
             );
     }
 
