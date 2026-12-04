@@ -59,11 +59,43 @@ impl Assets {
     }
 
     /// 打开指定目录下的容器。
+    ///
+    /// # 语义（不许变）
+    ///
+    /// 「打开 `dir` 下**所有**能打开的容器，按编号升序」。
+    /// 打不开的编号（文件不存在 / 不是 IPF）**跳过，不报错**。
+    /// 一个都打不开才返回 `Err`。
+    ///
+    /// 这是公开 API，测试和 mod 都在用；实现方式变过几轮，语义没变。
+    ///
+    /// # 为什么要先扫目录（`docs/82` §3.3）
+    ///
+    /// 改动前是 `for id in 0..=200 { HubArchive::open(dir, id) }` ——
+    /// 无脑试 201 个编号。实测数据目录里只有 **42 个** `.pak`，
+    /// 其中只有 **12 个**是真 IPF 容器，所以：
+    ///
+    /// * **159 次**打开的是一**不存在的文件** ⇒ Windows 上每次 ENOENT
+    ///   路径查找固定要 **3.2 ms**（已用纯 `std::fs::File::open` 对照实验
+    ///   证明是文件系统成本，与我们的代码无关）⇒ **小计 557 ms**
+    /// * **30 次**打开的是**影片/加密资源**（`gadat100+`，合计 886.8 MB），
+    ///   改动前 `open_pak` 会 `fs::read` 整个文件才发现魔数不对
+    ///   ⇒ **小计 729 ms**、峰值 RSS 多背 144.7 MB
+    ///
+    /// 合计一次 `open_default()` ≈ **1.3 秒**。
+    ///
+    /// 现在先 `read_dir` 扫一次（约 1 ms）拿到**真实存在的编号**，
+    /// 只试那些 —— 159 次 ENOENT 直接消失。
+    /// 剩下的 30 个非 IPF 文件由 `open_pak` 用「只读 8 字节魔数」否决
+    /// （见 [`fmt_hub::HubArchive::open_pak`] 的文档）。
     pub fn open_dir(dir: &Path) -> Result<Self, String> {
         let mut sources: Vec<Box<dyn AssetSource>> = Vec::new();
         // 编号 0 是表容器（ga_base.tbl / Adv.tbl / map.tbl 都在里面），
         // 编号 1.. 是数据容器。全部塞进同一条链，靠 hash 找。
-        for id in 0..=200u32 {
+        //
+        // 只试**目录里真实存在**的编号，并且按编号升序（BTreeSet 保证）。
+        // 升序很重要：同一 hash 出现在多个容器时，先打开的那个优先，
+        // 顺序变了会改变解析结果。
+        for id in container_numbers(dir) {
             if let Ok(arch) = HubArchive::open(dir, id) {
                 sources.push(Box::new(arch));
             }
@@ -79,7 +111,66 @@ impl Assets {
             dir: dir.to_path_buf(),
         })
     }
+}
 
+/// 扫目录，返回**真实存在**的容器编号（升序）。
+///
+/// # 只认 `gadatNNN.pak`
+///
+/// 数据目录里同时存在两类文件：
+///
+/// ```text
+/// gadat001.pak   ← 索引文件，**这个**才是容器入口
+/// gadat001.p00   ← 分卷数据，由 .pak 内部指向，**不是**容器
+/// ```
+///
+/// 把 `.p00` 也当成容器会得到错误编号（同一个 NNN 被打开两次），
+/// 所以这里只匹配 `.pak` 后缀，且前缀严格是 `gadat` + **纯数字**。
+///
+/// 大小写不敏感：数据里有 `Dat\gadat010.pak` 这种大写开头的路径写法
+/// （`docs/82` §3 的前缀表），文件名本身实测是小写，但 Windows 文件系统
+/// 不区分大小写，所以这里也不区分。
+///
+/// # 为什么返回 `BTreeSet` 而不是 `Vec`
+///
+/// 目录遍历顺序**不保证**，而容器顺序会影响「同一 hash 谁优先」的结果。
+/// 用 `BTreeSet` 既去重（理论上不该有重复，但没必要依赖这一点）
+/// 又保证升序 —— 和改动前 `0..=200` 的升序行为**逐项一致**。
+fn container_numbers(dir: &Path) -> std::collections::BTreeSet<u32> {
+    let mut out = std::collections::BTreeSet::new();
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if let Some(id) = parse_container_number(name) {
+            out.insert(id);
+        }
+    }
+    out
+}
+
+/// 从文件名解析容器编号：`gadat001.pak` → `Some(1)`。
+///
+/// 不匹配的一律 `None`（包括 `gadat001.p00`、`gadat.pak`、`gadatabc.pak`）。
+///
+/// 单独抽成函数是为了能被测试直接钉住 —— 这条规则出错会让整个资源链
+/// 静默少一层，症状是「某个资源突然找不到」，很难反查到文件名解析上。
+fn parse_container_number(name: &str) -> Option<u32> {
+    let lower = name.to_ascii_lowercase();
+    let rest = lower.strip_prefix("gadat")?;
+    let digits = rest.strip_suffix(".pak")?;
+    // 只认纯数字：`strip_suffix` 之后还残留 `.p00` 之类就说明不是容器。
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+impl Assets {
     /// 数据目录。
     #[allow(dead_code, reason = "诊断接口，供未来的报错信息与 mod 路径解析使用")]
     pub fn dir(&self) -> &Path {
@@ -226,5 +317,137 @@ mod tests {
         // 菜单表
         let menu = idx.menu_table().expect("TEX32.MENU 应存在");
         assert_eq!(menu.entry(), Some("Menu.tbl"));
+    }
+
+    // ══════════════════════════════════════════════════════════════════
+    // 容器编号扫描（性能优化，见 `docs/82` §3.3）
+    //
+    // 这组测试钉住的是 `open_dir` 从「无脑试 0..=200」改成
+    // 「先 read_dir 扫真实编号」之后的**文件名解析规则**。
+    // 规则错会让整个资源链静默少一层（症状是「某资源突然找不到」），
+    // 所以单独拿出来测，而不是只靠集成测试覆盖。
+    // ══════════════════════════════════════════════════════════════════
+
+    #[test]
+    fn container_number_parses_only_pak() {
+        // 正常形态
+        assert_eq!(super::parse_container_number("gadat001.pak"), Some(1));
+        assert_eq!(super::parse_container_number("gadat000.pak"), Some(0));
+        assert_eq!(super::parse_container_number("gadat132.pak"), Some(132));
+        // 大小写不敏感（Windows 文件系统语义）
+        assert_eq!(super::parse_container_number("GADAT010.PAK"), Some(10));
+        assert_eq!(super::parse_container_number("Gadat010.Pak"), Some(10));
+    }
+
+    #[test]
+    fn container_number_rejects_volume_files() {
+        // ⚠ 这一条最重要：`.p00` 是**分卷数据**，不是容器。
+        // 把它当容器会让同一个 NNN 被打开两次，且打开的是错误内容。
+        assert_eq!(super::parse_container_number("gadat001.p00"), None);
+        assert_eq!(super::parse_container_number("gadat001.p01"), None);
+        // 其它非容器形态
+        assert_eq!(super::parse_container_number("gadat.pak"), None);
+        assert_eq!(super::parse_container_number("gadatabc.pak"), None);
+        assert_eq!(super::parse_container_number("gadat00x.pak"), None);
+        assert_eq!(super::parse_container_number("ga_base.tbl"), None);
+        assert_eq!(super::parse_container_number("Adv.tbl"), None);
+        assert_eq!(super::parse_container_number("gadat001.pak.bak"), None);
+        assert_eq!(super::parse_container_number("xgadat001.pak"), None);
+    }
+
+    #[test]
+    fn container_numbers_on_missing_dir_is_empty() {
+        // 目录不存在时不 panic，返回空集合 ——
+        // 由 `open_dir` 据此报「一个容器都打不开」。
+        let missing = std::path::Path::new(r"Z:\绝对不存在的目录\GA_test");
+        assert!(super::container_numbers(missing).is_empty());
+    }
+
+    /// **空目录（一个 `.pak` 都没有）→ `open_dir` 必须返回 `Err`**。
+    ///
+    /// 这是 Lead 点名的约束 1：语义不变。改动前（试 0..=200）和
+    /// 改动后（先扫目录）都必须这样。
+    #[test]
+    fn open_dir_with_no_containers_is_error() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test_tmp").join(format!("empty_{}_{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::create_dir_all(&dir);
+        // 确保目录里真的没有 gadatNNN.pak（可能有别的测试残留，清掉）
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for e in rd.flatten() {
+                let n = e.file_name().to_string_lossy().to_lowercase();
+                if n.starts_with("gadat") {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+        let r = super::Assets::open_dir(&dir);
+        assert!(r.is_err(), "空目录必须返回 Err（语义与改动前一致）");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **目录里混有非 IPF 的 `.pak` → 跳过它们，不报错**。
+    ///
+    /// 这是 Lead 点名的约束 2。构造方式：往临时目录放两个文件
+    /// —— 一个是假的「影片」（内容不是 IPF），一个是真的小 IPF 容器。
+    /// 期望：打开成功，且只加载了那 1 个真容器。
+    #[test]
+    fn open_dir_skips_non_ipf_pak() {
+        // 用**唯一**目录名：并行跑测试时共用一个名字会互相删文件，
+        // 而且上一次失败残留的目录会让 `remove_dir_all` 报权限错。
+        //
+        // 故意**不用** `std::env::temp_dir()`：本机 `%TEMP%` 建目录会被
+        // 拒绝访问（沙箱/ACL 限制），而 `target/` 是我们一定写得进去的地方，
+        // 也符合「临时产物一律放 target/」的项目约定。
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test_tmp")
+            .join(format!("mixed_{}_{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+
+        // ① 假影片：`gadat100.pak`，内容是 MPEG pack start code
+        std::fs::write(dir.join("gadat100.pak"), [0x00u8, 0x00, 0x01, 0xBA, 0xFF, 0xFF])
+            .expect("写假影片");
+
+        // ② 真 IPF：`gadat000.pak`，0 条目的合法索引（8 字节）
+        let mut ipf = Vec::new();
+        ipf.extend_from_slice(b"IPF ");
+        ipf.extend_from_slice(&0u32.to_le_bytes()); // count = 0
+        std::fs::write(dir.join("gadat000.pak"), &ipf).expect("写真 IPF");
+
+        let r = super::Assets::open_dir(&dir).expect("混有非 IPF 时仍应成功（跳过即可）");
+        assert_eq!(r.layer_count(), 1, "只应加载那 1 个真 IPF 容器");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **大非 IPF 文件必须被 8 字节否决，不能整读**。
+    ///
+    /// 这是本次优化的核心收益（`docs/82` §3.1）：`gadat132.pak` 有 144.7 MB，
+    /// 改动前 `fs::read` 全读（实测几百 ms + 峰值 RSS 背 144.7 MB），
+    /// 改动后只读 8 字节魔数就返回 `Err`。
+    ///
+    /// 用**真实数据**测（存在才跑）：断言 `open_pak` 失败，且耗时在微秒级 ——
+    /// 若哪天有人把 `fs::read` 改回来，这条会因耗时暴涨而失败。
+    #[test]
+    fn large_non_ipf_pak_is_rejected_without_full_read() {
+        let dir = fmt_hub::data_dir();
+        let big = dir.join("gadat132.pak");
+        if !big.exists() {
+            // 没有真实数据的机器上跳过（不在 CI 里制造假绿）。
+            return;
+        }
+        let size = std::fs::metadata(&big).map(|m| m.len()).unwrap_or(0);
+        let t = std::time::Instant::now();
+        let r = fmt_hub::HubArchive::open_pak(&big);
+        let us = t.elapsed().as_secs_f64() * 1e6;
+        assert!(r.is_err(), "gadat132.pak 不是 IPF，必须返回 Err");
+        // 全读 144.7 MB 至少要几万微秒；只读 8 字节实测 ~20 us。
+        // 阈值取 5000 us（5 ms）—— 比实测高 250 倍，只拦「整读」这种量级回归。
+        assert!(
+            us < 5000.0,
+            "open_pak 对 {:.1} MB 的非 IPF 文件耗时 {us:.0} us，\
+             疑似又整读文件了（改动后应 ~20 us）",
+            size as f64 / 1024.0 / 1024.0
+        );
     }
 }

@@ -153,9 +153,30 @@ impl HubArchive {
     }
 
     /// 直接按 `.pak` 路径打开（编号从文件名解析，解析不出就记 0）。
+    ///
+    /// # 只读索引，不读整个文件（`docs/82` §3）
+    ///
+    /// 改动前这里是 `let bytes = fs::read(pak_path)?;` —— **把整个 `.pak`
+    /// 读进内存**，然后只用前 `INDEX_HEADER_LEN + count * ENTRY_LEN` 字节。
+    ///
+    /// 后果实测（`docs/82` §3.2）：`D:\ga\Dat` 下 42 个 `.pak` 里只有
+    /// **12 个**是真 IPF 容器（合计 0.3 MB），其余 30 个是影片/加密资源
+    /// （合计 **886.8 MB**）。`Assets::open_default()` 会把它们**全部读一遍**
+    /// 才发现魔数不对 —— 白白产生 886.7 MB 的无用 I/O，
+    /// 其中 `gadat132.pak` 单个就有 **144.7 MB**，读完即丢，
+    /// 但**瞬时峰值压在 RSS 上**（这就是「内存比原版多」的直接原因）。
+    ///
+    /// 现在：
+    ///
+    /// 1. 只读 8 字节头 → 魔数不对**立刻**返回 `Err`（连条目表都不读）
+    /// 2. 魔数对才按头里的 `count` 读 `count * ENTRY_LEN` 字节
+    ///
+    /// 实测收益：30 个非 IPF 文件的处理从 **729 ms → 3.2 ms**（省 99.6%）。
+    ///
+    /// 这也让本结构体的文档「索引在 `open()` 时一次性读入（最大 152 KiB）」
+    /// **终于名副其实** —— 改动前那句话和实现是矛盾的。
     pub fn open_pak(pak_path: &Path) -> Result<Self> {
-        let bytes = fs::read(pak_path)?;
-        let entries = parse_index(&bytes)?;
+        let entries = read_index_only(pak_path)?;
 
         let id = pak_path
             .file_stem()
@@ -598,6 +619,88 @@ impl HubArchive {
                 .ok_or_else(|| AssetError::NotFound(AssetKey::Path(p.clone()))),
         }
     }
+}
+
+/// 只读 `.pak` 的**索引部分**，绝不整读文件。
+///
+/// # 读多少字节
+///
+/// ```text
+/// 第 1 次读：INDEX_HEADER_LEN = 8 字节（"IPF " + u32LE count）
+///   ├─ 魔数不对 → 立刻返回 Err，**文件指针只前进了 4~8 字节**
+///   └─ 魔数对   → 第 2 次读 count * ENTRY_LEN 字节（索引实测最大 ~152 KiB）
+/// ```
+///
+/// # 为什么不能直接用 `parse_index`
+///
+/// `parse_index` 要求 `need == bytes.len()`（严格相等，它把「多余字节」
+/// 当成损坏）。而 `.pak` **文件可能比索引长** —— 原样存储的条目就排在
+/// 索引后面。所以这里必须精确读 `need` 字节，再交给 `parse_index` 校验。
+///
+/// # 为什么 `count` 要设上限
+///
+/// `count` 来自文件头，是**不可信输入**。一个畸形文件声明 `count = 0xFFFFFFFF`
+/// 会让 `count * 12` 溢出或让我们尝试分配 51 GB。所以先用文件实际长度
+/// 做上界检查，超出就判损坏 —— 这和 `parse_index` 里的长度校验互补
+/// （这里防「按声明分配」，那里防「数量与长度不符」）。
+fn read_index_only(pak_path: &Path) -> Result<Vec<Entry>> {
+    use std::io::Read as _;
+
+    let mut f = fs::File::open(pak_path)?;
+
+    // ① 头 8 字节：魔数 + count
+    let mut head = [0u8; INDEX_HEADER_LEN];
+    if let Err(e) = f.read_exact(&mut head) {
+        return Err(AssetError::Corrupt(format!(
+            "{} 读不到 {INDEX_HEADER_LEN} 字节索引头（文件可能比这更短）：{e}",
+            pak_path.display()
+        )));
+    }
+    // 魔数先判：这一步让 30 个非 IPF 文件**只花 8 字节 I/O** 就被否决。
+    if head[0..4] != IPF_MAGIC {
+        return Err(AssetError::Corrupt(format!(
+            "{} 不是 IPF 索引: 魔数 {:02X?}，应为 \"IPF \"",
+            pak_path.display(),
+            &head[0..4]
+        )));
+    }
+
+    let count = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize;
+    let table_len = count
+        .checked_mul(ENTRY_LEN)
+        .ok_or_else(|| AssetError::Corrupt(format!("{} 条目数 {count} 溢出", pak_path.display())))?;
+
+    // ② 上界检查：声明的大小不能超过文件剩余长度。
+    //
+    // 这不是「防御性编程」—— 是**必须**的：`count` 直接来自文件，
+    // 没有这一步，一个 12 字节的畸形文件就能让我们尝试读 51 GB。
+    let file_len = f.metadata().map(|m| m.len()).unwrap_or(u64::MAX);
+    let need_total = (INDEX_HEADER_LEN + table_len) as u64;
+    if file_len < need_total {
+        return Err(AssetError::Corrupt(format!(
+            "{} 索引长度不符: 头声明 {count} 条 → 应为 {need_total} 字节，文件只有 {file_len} 字节",
+            pak_path.display()
+        )));
+    }
+
+    // ③ 按需读条目表
+    let mut table = vec![0u8; table_len];
+    if let Err(e) = f.read_exact(&mut table) {
+        return Err(AssetError::Corrupt(format!(
+            "{} 读不到 {table_len} 字节条目表：{e}",
+            pak_path.display()
+        )));
+    }
+
+    // ④ 拼回完整索引交给 `parse_index` —— 走**同一条**校验路径。
+    //
+    // 为什么不在读到一半自己解析：`parse_index` 里有魔数/长度/溢出/顺序
+    // 全套校验，绕开它等于把校验复制一遍，两份实现迟早漂。
+    // 拼一次 152 KiB 的 `Vec` 成本可以忽略（相对于它替代的 886 MB 读取）。
+    let mut index = Vec::with_capacity(INDEX_HEADER_LEN + table_len);
+    index.extend_from_slice(&head);
+    index.extend_from_slice(&table);
+    parse_index(&index)
 }
 
 /// 从索引字节解析出条目数组，并做强校验。

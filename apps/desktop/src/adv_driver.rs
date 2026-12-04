@@ -495,6 +495,36 @@ pub struct AdvDriver {
     /// 只能退回「`XXXX->` 前缀 + `.scn`」，而那会漏掉 40 个带字母的分支剧本
     /// —— 所以要**如实记录**「表没读到」，不能静默降级成「一切正常」。
     scenario: Option<crate::modes::adv::scenario::ScenarioTable>,
+    /// 复用的资源容器（文件句柄池 + 索引）。
+    ///
+    /// # 为什么要有这个字段（性能，`docs/82` §3）
+    ///
+    /// `Assets::open_default()` 要逐个尝试 `gadat000..gadat200`。实测
+    /// 一次 **600~1300 ms**，因为：
+    ///
+    /// * 159 个编号的文件**不存在** ⇒ 每次 ENOENT 查找在 Windows 上
+    ///   固定要 **3.2 ms**（已用纯 `open()` 对照实验证明，与我们的代码无关）
+    /// * 30 个编号的 `.pak` **根本不是 IPF 容器**（它们是 MPEG 影片，
+    ///   文件头 `00 00 01 BA`），而 `HubArchive::open` 是「先 `fs::read`
+    ///   整个文件再看 magic」⇒ 白白读了 **886.8 MB**
+    ///
+    /// 改动前：`new()` 开一次（读完就丢），`jump_to_script()` 每跳一次又开一次。
+    /// ⇒ 新游戏链路每跳一个剧本卡 0.6~1.1 秒（实机 `tick` 峰值 **1144.92 ms**）。
+    ///
+    /// 改动后：`new()` 开一次并**留着**，之后所有跳转复用。
+    ///
+    /// # 为什么是 `Option` 而不是 `Assets`
+    ///
+    /// 没有资源目录时（CI、单元测试）开不出来，这时 `None`，
+    /// 跳转会退回旧的「每次 `open_default()`」路径 —— 即**降级但不崩**。
+    /// 行为上等价，只是慢。
+    ///
+    /// # 为什么不能做成 `static`
+    ///
+    /// `Assets` 里装的是 `Box<dyn AssetSource>`，trait object **没有**
+    /// `Send + Sync` 边界 ⇒ `Assets: !Sync` ⇒ `OnceLock<Assets>` 编译不过。
+    /// 所以只能挂在实例上。
+    assets: Option<crate::assets_source::Assets>,
     /// 当前装着哪个 `.scn`（文件名，含扩展名）。
     ///
     /// 只用于日志与调试：玩家问「现在在演哪一段」时，文件名比场景键好认。
@@ -542,9 +572,16 @@ impl AdvDriver {
     /// 读不到时 `scenario` 为 `None`，跳转会退回「`XXXX->` 前缀 + `.scn`」，
     /// 并**在日志里说明**（不静默降级）。
     pub fn new(script: scn_parser::Script) -> Self {
-        let scenario = crate::assets_source::Assets::open_default()
-            .ok()
-            .and_then(|a| crate::modes::adv::scenario::ScenarioTable::load(&a).ok());
+        // 只开**一次**容器，把句柄留着复用（见 `assets` 字段的文档）。
+        //
+        // 改动前这里 `Assets::open_default()` 的返回值在 `.ok()` 之后
+        // 只用来读 `id.tbl`，读完就**丢掉**；而 `jump_to_script()` 每跳一次
+        // 剧本又重开一遍。实测 `open_default()` 一次 600~1300 ms
+        // （`docs/82` §3），于是「每跳一次剧本卡 0.6~1.1 秒」。
+        let assets = crate::assets_source::Assets::open_default().ok();
+        let scenario = assets
+            .as_ref()
+            .and_then(|a| crate::modes::adv::scenario::ScenarioTable::load(a).ok());
         Self {
             vm: Vm::new(script),
             state: AdvState::default(),
@@ -552,6 +589,7 @@ impl AdvDriver {
             audio: None,
             pending_blocking: None,
             scenario,
+            assets,
             script_name: String::new(),
             jumps: Vec::new(),
         }
@@ -1121,9 +1159,17 @@ impl AdvDriver {
         };
 
         // ② 读容器
-        let bytes = match crate::assets_source::Assets::open_default()
-            .and_then(|a| a.read_hash(nametable::filehash(&name)))
-        {
+        //
+        // 复用 `new()` 里打开的那份 `Assets`（`docs/82` §3）。改动前这里每次都
+        // `Assets::open_default()`，实测 600~1300 ms，于是每跳一次剧本卡一次。
+        //
+        // `assets` 为 `None` 时（没有资源目录）退回旧路径：降级但不崩。
+        let read = match self.assets.as_ref() {
+            Some(a) => a.read_hash(nametable::filehash(&name)),
+            None => crate::assets_source::Assets::open_default()
+                .and_then(|a| a.read_hash(nametable::filehash(&name))),
+        };
+        let bytes = match read {
             Ok(b) => b,
             Err(e) => {
                 println!("  [跳转] {target} → {name} 读不到：{e}");
@@ -1285,6 +1331,167 @@ pub fn exit_n_meaning(n: u8) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ══════════════════════════════════════════════════════════════════
+    // 「优化不改变行为」的证明（`docs/82` §4）
+    //
+    // 本轮做了两处性能优化：
+    //   1. `Assets::open_dir` 从「无脑试 0..=200」改成「先扫目录」
+    //   2. `HubArchive::open_pak` 从「`fs::read` 整读」改成「只读索引」
+    //
+    // 这两处都在**装载资源的路径**上，一旦改变解析结果，整条剧情链就会走偏。
+    // 所以这里用「**同一份脚本跑两遍，逐项比对**」来证明输出一致：
+    //   * 一遍走**复用**路径（`AdvDriver::new`，`assets` 缓存住）
+    //   * 一遍走**不复用**路径（临时把 `assets` 置 `None`，逼 `jump_to_script`
+    //     每次重新 `open_default()`，即改动前的行为）
+    //
+    // 两条路径的 `Advance` 序列 + 最终状态必须**逐项相等**。
+    //
+    // ⚠ 这条测试的价值在于「**改完之后**它还能挡人」：将来若有人把 `open_pak`
+    // 的读取范围改错（比如漏读条目表的一部分），两次装载得到的 `Script`
+    // 就会不同，跳转序列随之分叉，这里立刻红。
+    // ══════════════════════════════════════════════════════════════════
+
+    /// 跑一条链路，把可观测的输出收集成一个可比较的向量。
+    ///
+    /// 收集的东西**刻意选「玩家能感知的」**，而不是内部字段：
+    /// 每一屏的台词、说话人、对白类型、以及 `Advance` 的类别。
+    fn collect_chain(reuse_assets: bool) -> Option<Vec<String>> {
+        // ⚠ 只有**资源不存在**才返回 `None`（CI 跳过）。
+        //
+        // 一旦开得了容器，后面任何一步失败都**必须**变成 `EVIL|...` 标记
+        // 而不是 `None` —— 否则「装载坏了」会被当成「没有数据」静默跳过，
+        // 测试就变成了假绿。这条是变异测试逼出来的：
+        // 我故意让 `read_index_only` 少读 4 字节，`parse_index` 报错，
+        // 两条路径都拿不到脚本 ⇒ 都返回 `None` ⇒ 测试直接 `return` 通过。
+        let assets = crate::assets_source::Assets::open_default().ok()?;
+        let table = match crate::modes::adv::scenario::ScenarioTable::load(&assets) {
+            Ok(t) => t,
+            Err(e) => return Some(vec![format!("FAIL|id_tbl|{e}")]),
+        };
+        let Some(entry) = crate::modes::adv::scenario::new_game_script(&table) else {
+            return Some(vec!["FAIL|no_new_game_entry".to_owned()]);
+        };
+        let bytes = match assets.read_hash(nametable::filehash(&entry.filename)) {
+            Ok(b) => b,
+            Err(e) => return Some(vec![format!("FAIL|read|{e}")]),
+        };
+        let script = match scn_parser::parse_bytes(&bytes) {
+            Ok(s) => s,
+            Err(e) => return Some(vec![format!("FAIL|parse|{e}")]),
+        };
+
+        let mut d = AdvDriver::new(script);
+        if !reuse_assets {
+            // 模拟改动前的行为：每次跳转都重新打开容器。
+            d.assets = None;
+        }
+        if let Err(e) = d.start(crate::modes::adv::scenario::NEW_GAME_SCENE) {
+            return Some(vec![format!("FAIL|start|{e}")]);
+        }
+
+        let mut out = Vec::new();
+        for _ in 0..600 {
+            match d.advance() {
+                Ok(Advance::NextLine) => {
+                    let st = d.state();
+                    out.push(format!(
+                        "LINE|{}|{}|{}",
+                        st.dialogue_kind,
+                        st.speaker.unwrap_or(0xFFFF),
+                        st.lines.join("/")
+                    ));
+                }
+                Ok(Advance::Choices(c)) => {
+                    out.push(format!("CHOICE|{}", c.len()));
+                    if let Err(e) = d.choose(0) {
+                        out.push(format!("ERR|choose|{e}"));
+                        break;
+                    }
+                }
+                Ok(Advance::Transition { ms }) => out.push(format!("TRANS|{ms}")),
+                Ok(Advance::Wait { ms }) => out.push(format!("WAIT|{ms}")),
+                Ok(Advance::End) => {
+                    out.push("END".to_owned());
+                    break;
+                }
+                Ok(Advance::Stalled { why, .. }) => {
+                    out.push(format!("STALL|{why}"));
+                    break;
+                }
+                Err(e) => {
+                    out.push(format!("ERR|{e}"));
+                    break;
+                }
+            }
+        }
+        // 跳转轨迹也纳入比较（它是「装载了哪些 .scn」的直接记录）
+        out.push(format!("JUMPS|{}", d.jumps.join(",")));
+        Some(out)
+    }
+
+    /// **优化前后输出必须完全一致。**
+    ///
+    /// 「复用容器」vs「每次重开容器」两条路径，整条新游戏链路的可观测输出
+    /// 必须逐项相等 —— 这正是「优化只是不重复劳动，不改变行为」的定义。
+    #[test]
+    fn reusing_assets_does_not_change_the_story_chain() {
+        let Some(reuse) = collect_chain(true) else {
+            eprintln!("跳过：没有资源目录");
+            return;
+        };
+        let Some(reread) = collect_chain(false) else {
+            eprintln!("跳过：没有资源目录");
+            return;
+        };
+
+        assert!(!reuse.is_empty(), "链路应有输出");
+
+        // ⚠ 先排掉「装载就失败了」的情况。
+        //
+        // 没有这一步，两条路径**同时**装载失败也会「一致地相等」而通过 ——
+        // 这正是变异测试抓到的假绿（`docs/82` §4.3）。
+        for (name, seq) in [("复用", &reuse), ("重开", &reread)] {
+            if let Some(bad) = seq.iter().find(|s| s.starts_with("FAIL|") || s.starts_with("ERR|"))
+            {
+                panic!("{name}路径装载/推进失败：{bad}（不是「优化改变行为」，是根本没跑起来）");
+            }
+        }
+
+        assert_eq!(
+            reuse.len(),
+            reread.len(),
+            "两条路径的输出条数不同：复用 {} 条，重开 {} 条",
+            reuse.len(),
+            reread.len()
+        );
+        for (i, (a, b)) in reuse.iter().zip(reread.iter()).enumerate() {
+            assert_eq!(a, b, "第 {i} 条输出不同：复用={a:?}  重开={b:?}");
+        }
+        // 额外钉一下「确实走了跨文件跳转」，否则一致性可能是「两边都立刻停了」
+        let jumps = reuse.last().expect("非空");
+        assert!(
+            jumps.starts_with("JUMPS|") && jumps.len() > "JUMPS|".len(),
+            "链路应至少跨一个文件，实际：{jumps}"
+        );
+
+        // ── 绝对基线（不只是「两边相等」）───────────────────────────
+        //
+        // ⚠ 这一条是**变异测试逼出来的**。原来只断言「两条路径互相相等」，
+        // 我故意把 `read_index_only` 的条目表少读 4 字节做变异，测试**仍然绿** ——
+        // 因为 `parse_index` 的严格长度校验让**两条路径同时失败**，
+        // 于是「一致地坏掉」也满足「相等」。
+        //
+        // 所以必须再钉一条**与实现无关的绝对事实**：新游戏链路到底跳去了哪。
+        // 这些值来自 `id.tbl`（数据），不随我们的代码变 —— 代码把它们弄错就是 bug。
+        //
+        // 改动前后都用同一份数据跑出来的同一条轨迹，因此它同时是
+        // 「优化没改变行为」的**存档基线**。
+        assert_eq!(
+            jumps, "JUMPS|IDS0100,IDS0101,IDS2100,IDS3000",
+            "新游戏链路应为 0000.scn → IDS0100 → IDS0101 → IDS2100 → IDS3000（见 docs/82 §4.2）"
+        );
+    }
 
     /// **整条新游戏链路**：`0000.scn` → `>0100->IDS0100` → `>0110->IDS0101` …
     ///
