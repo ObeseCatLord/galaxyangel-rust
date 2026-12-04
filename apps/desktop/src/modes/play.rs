@@ -213,7 +213,7 @@ fn verdict(code: u32) -> &'static str {
 /// BGM 编号 0..44、SE 编号 6/10..151/200..212/300..305/900。
 /// 默认那三个就是随便挑的一条真实组合，不是编的。
 pub(crate) fn play_adv_sound(items: &str, secs: Option<f64>, gain: Option<i32>) -> ExitCode {
-    use crate::audio::adv_audio::{AdvSound, ChannelSet, Gains};
+    use crate::audio::adv_audio::{AdvSound, ChannelSet, Gains, MAX_SE_CHANNELS};
 
     println!("=== GA 桌面壳 · ADV 音频编号验证 ===");
     println!("资源目录: {}", fmt_hub::data_dir().display());
@@ -282,8 +282,12 @@ pub(crate) fn play_adv_sound(items: &str, secs: Option<f64>, gain: Option<i32>) 
                     other => println!("BGM {id} 跳过：{other:?}"),
                 }
             } else {
-                set.play_se(id);
-                println!("SE {id} 已起播（单次）");
+                // 槽号：命令行只给「编号」，所以顺序分配 1..=7 循环。
+                // 真实脚本里槽号是显式参数（`\Se(槽,?,?,音效号)`），
+                // 这里只是验收工具的便利，不代表游戏规则。
+                let slot = u8::try_from(started % MAX_SE_CHANNELS + 1).unwrap_or(1);
+                set.play_se(slot, id);
+                println!("SE {id} 已起播（槽 {slot}，单次）");
                 started += 1;
             }
         } else {

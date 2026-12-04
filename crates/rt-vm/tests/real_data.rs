@@ -70,6 +70,8 @@ struct RunSummary {
     bgms: usize,
     voices: usize,
     ses: usize,
+    /// `\SeStateChg` 次数。与 `ses` 分开统计：它只清槽状态、不出声。
+    se_state_changes: usize,
     exits: usize,
     scene_changes: usize,
     unknown_names: BTreeMap<String, usize>,
@@ -171,6 +173,9 @@ fn run_one(bytes: &[u8]) -> Result<RunSummary, String> {
                     Action::PlayBgm { .. } => sum.bgms += 1,
                     Action::PlayVoice { .. } => sum.voices += 1,
                     Action::PlaySe { .. } => sum.ses += 1,
+                    // `\SeStateChg` 只清槽状态、不出声，单独计数而不是并进 `ses` ——
+                    // 否则「音效次数」会被状态切换污染（1467 次 vs 1566 次，同一量级）。
+                    Action::SeStateChg { .. } => sum.se_state_changes += 1,
                     Action::Wait { .. } => sum.waits += 1,
                     Action::Other { .. } => sum.others += 1,
                     Action::Unknown { name, .. } => {

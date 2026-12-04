@@ -60,7 +60,13 @@ const SECTION_BGM: &str = "ADV_BGM";
 const SECTION_SE: &str = "ADV_SE";
 
 /// ADV 场景最多几路音效并发（`sub_41D960` 的 `v10 = 7`，`docs/38` §4.4）。
+///
+/// 槽号是 **1-based**（1..=7，`docs/50` 的 `if (v3 && v3 <= 7)`），
+/// 数组是 0-based，转换在 [`ChannelSet::play_se`] 里。
 pub const MAX_SE_CHANNELS: usize = 7;
+
+/// 同上，但作为 `u8` —— 槽号来自脚本，用 `u8` 判范围最直接。
+pub const MAX_SE_CHANNELS_U8: u8 = 7;
 
 /// 一个脚本里的音频动作，已经解析成「要播哪个文件」。
 ///
@@ -340,8 +346,25 @@ pub struct ChannelSet {
     bgm: Option<VoiceChannel>,
     /// 当前语音。
     voice: Option<VoiceChannel>,
-    /// 最多 7 路音效。
-    se: Vec<VoiceChannel>,
+    /// **固定的 7 个音效槽**（下标 0..7 对应原版槽号 1..7）。
+    ///
+    /// # 为什么是定长数组而不是 `Vec`
+    ///
+    /// 原版的音效槽是**按槽号索引的固定 7 槽**，不是动态池
+    /// （`docs/50`，伪 C `sub_41FD10` @ `0x41FD10`）：
+    ///
+    /// ```c
+    /// v3 = *(_DWORD *)(this + 11836);   // arg1 = 槽号
+    /// if (v3 && v3 <= 7) {              // 越界【整体跳过】
+    ///   ... *(_DWORD*)(this + 4*v3 + 904) = 新句柄;   // 第 v3 号槽
+    /// }
+    /// ```
+    ///
+    /// 槽号是脚本直接给的，**同一个槽号第二次播会覆盖上一次**
+    /// （原版先 `StopWave` + `CloseWave` 再放新的）。
+    /// 用 `Vec` + 「满了踢最旧」是**我们发明的策略，原版没有** ——
+    /// 那会让「脚本指定第 3 槽」变成「实际进了某个随机空槽」。
+    se: [Option<VoiceChannel>; MAX_SE_CHANNELS],
     /// 全局增益（原版配置块里的三路音量）。
     gains: Gains,
     /// 累计起了多少路（报告用：证明「真的有声音进了设备」）。
@@ -354,6 +377,13 @@ pub struct ChannelSet {
     pub failures: Vec<String>,
     /// 已停止的 BGM 次数（`\Bgm(0,...)`）。
     pub bgm_stops: u64,
+    /// 槽号越界（`\Se`/`\SeStateChg` 的槽号不在 1..=7）被整体跳过的次数。
+    ///
+    /// 原版是「静默跳过」，我们要能**看见**它发生了 —— 否则脚本里
+    /// 写错槽号会表现为「这个音效莫名其妙没响」而无从排查。
+    pub se_slot_out_of_range: u64,
+    /// 收到的 `\SeStateChg` 次数（只为报告可见，见 [`ChannelSet::se_state_chg`]）。
+    pub se_state_chg_count: u64,
     /// 因为表里没有而跳过的次数（按段名分组）。
     pub missing: std::collections::BTreeMap<(&'static str, u32), u64>,
     /// 单调递增的「总播出帧数」，供外部采样（证明在动）。
@@ -405,13 +435,17 @@ impl ChannelSet {
             lib_dir: fmt_hub::data_dir(),
             bgm: None,
             voice: None,
-            se: Vec::new(),
+            // `[None; 7]` 要求 `Option<VoiceChannel>: Copy`，`VoiceChannel` 不是。
+            // 用 `std::array::from_fn` 逐个生成，语义一样且不要求 `Copy`。
+            se: std::array::from_fn(|_| None),
             gains: Gains::DEFAULT,
             started: 0,
             finished: 0,
             reports: Vec::new(),
             failures: Vec::new(),
             bgm_stops: 0,
+            se_slot_out_of_range: 0,
+            se_state_chg_count: 0,
             missing: std::collections::BTreeMap::new(),
             frames_total: Arc::new(AtomicU64::new(0)),
         })
@@ -454,8 +488,29 @@ impl ChannelSet {
     }
 
     /// 当前在放的音效标签（最多 7 个）。
+    ///
+    /// 顺序是**槽号顺序**（槽 1 在前），不是为了好看 —— 报告里对照脚本
+    /// 的槽号时，位置即槽号（下标 `i` 对应槽号 `i + 1`）。
     pub fn se_labels(&self) -> Vec<&str> {
-        self.se.iter().map(VoiceChannel::label).collect()
+        self.se
+            .iter()
+            .filter_map(|s| s.as_ref().map(VoiceChannel::label))
+            .collect()
+    }
+
+    /// 某个槽号当前在放什么（`None` = 空槽或槽号越界）。
+    pub fn se_slot_label(&self, slot: u8) -> Option<&str> {
+        if !(1..=MAX_SE_CHANNELS_U8).contains(&slot) {
+            return None;
+        }
+        self.se[usize::from(slot - 1)]
+            .as_ref()
+            .map(VoiceChannel::label)
+    }
+
+    /// 有几个槽正在放。
+    pub fn se_slots_busy(&self) -> usize {
+        self.se.iter().filter(|s| s.is_some()).count()
     }
 
     /// 起一路新声音（内部用）。
@@ -540,23 +595,62 @@ impl ChannelSet {
         }
     }
 
-    /// 播一个音效。
+    /// 播一个音效，**按原版的固定槽号语义**。
     ///
-    /// # 满了怎么办
+    /// # 槽号语义（`docs/50`，伪 C `sub_41FD10` @ `0x41FD10`）
     ///
-    /// 原版是 7 个固定槽依次覆盖，等价于「第 8 个盖掉第 1 个」。
-    /// 这里用「满了就停最旧那个再起新的」达成同样效果 ——
-    /// 差别只在「最旧那个是被淡出收回还是被硬覆盖」，听感上更接近
-    /// 原版（原版覆盖前也会走 `StopWave`）。
-    pub fn play_se(&mut self, id: u32) {
-        // 先回收已经自然播完的槽，别让它们白占位置。
+    /// ```c
+    /// v3 = *(_DWORD *)(this + 11836);   // arg1 = 槽号
+    /// if (v3 && v3 <= 7) {              // ① 越界 → 整体跳过
+    ///   if (*(_DWORD*)(this + 4*v3 + 904)) {   // ② 该槽已有声音
+    ///     if (CDS::IsPlaying(...)) CDS::StopWave(...);
+    ///     CDS::CloseWave(...);                 //    → 先停旧的
+    ///   }
+    ///   ... 放新的 ...
+    /// }
+    /// ```
+    ///
+    /// 三条都必须照做，而且**越界不是钳位**：
+    ///
+    /// * `slot == 0` 和 `slot > 7` → **直接 return，什么都不做**。
+    ///   不钳到 1 或 7，也不借用别的槽 —— 原版那个 `if` 是门卫，
+    ///   不是取边界值。钳位会让「脚本写错槽号」变成「在某槽放出声音」，
+    ///   比静默跳过更难查。
+    /// * 该槽已有声音 → **先停掉**再起新的（单槽覆盖）。
+    ///
+    /// # 我们和原版唯一的差异
+    ///
+    /// 原版 `StopWave` 内置 100ms 淡出（`docs/38` §4.7(B)），我们一样走
+    /// 100ms 淡出，所以这里是「停」而不是「砍」。差别只在实现：
+    /// 原版是把同一个句柄重新填数据，我们是把线程收掉再起一条。
+    pub fn play_se(&mut self, slot: u8, id: u32) {
+        // ① 越界门卫：整体跳过。
+        //
+        // `slot` 是 `u8`，所以只需要判 `1..=7`（`0` 天然被排除）。
+        if !(1..=MAX_SE_CHANNELS_U8).contains(&slot) {
+            self.se_slot_out_of_range += 1;
+            return;
+        }
+        // 槽号 1-based → 数组 0-based。
+        let idx = usize::from(slot - 1);
+
+        // 顺手回收其它槽里已经自然播完的声音（不影响本槽语义）。
         self.reap_finished_se();
+
         match self.table.resolve_se(id) {
             AdvSound::SeSilent { .. } => {
                 // 表里有条目、值是空串 —— 原版数据就是「这条没声音」。
-                // 不记 missing（那不是洞），也不出声。
+                //
+                // 这里**仍然要先停掉本槽旧的**：原版是先 `StopWave`+
+                // `CloseWave` 清槽、然后才去查表放新的。查表发现没声音，
+                // 旧的已经停了。若我们跳过停止，行为就变了：
+                // 「播一条空音效」会变成「上一首继续响」。
+                self.stop_se_slot(idx);
             }
-            AdvSound::Se { file, id } => {
+            AdvSound::Se { file, .. } => {
+                // ② 该槽已有声音 → 先停旧的（对应 StopWave + CloseWave）。
+                self.stop_se_slot(idx);
+
                 let req = PlayRequest {
                     key: AssetKey::path(&file),
                     gain: self.gains.se,
@@ -565,29 +659,78 @@ impl ChannelSet {
                     max_secs: None,
                     fade_out_ms: super::STOP_FADE_OUT_MS,
                 };
-                if self.se.len() >= MAX_SE_CHANNELS {
-                    // 停最旧的一路，给新的腾位置。
-                    let old = self.se.remove(0);
-                    match old.stop() {
-                        Ok(r) => {
-                            self.finished += 1;
-                            self.frames_total.fetch_add(r.frames, Ordering::Relaxed);
-                            self.reports.push((format!("SE {file}"), r));
-                        }
-                        Err(e) => self.failures.push(format!("停最旧 SE: {e}")),
-                    }
-                }
-                let label = format!("SE {file}");
+                let label = format!("SE[{slot}] {file}");
                 if let Some(ch) = self.spawn(req, label) {
-                    self.se.push(ch);
+                    self.se[idx] = Some(ch);
                 }
-                let _ = id;
             }
             AdvSound::Missing { section, id } => {
                 *self.missing.entry((section, id)).or_insert(0) += 1;
             }
             AdvSound::Bgm { .. } | AdvSound::StopBgm => {}
         }
+    }
+
+    /// 停掉第 `idx`（0-based）个音效槽。空槽什么也不做。
+    fn stop_se_slot(&mut self, idx: usize) {
+        let Some(ch) = self.se.get_mut(idx).and_then(Option::take) else {
+            return;
+        };
+        let label = ch.label().to_owned();
+        match ch.stop() {
+            Ok(r) => {
+                self.finished += 1;
+                self.frames_total.fetch_add(r.frames, Ordering::Relaxed);
+                self.reports.push((label, r));
+            }
+            Err(e) => self.failures.push(format!("{label}: {e}")),
+        }
+    }
+
+    /// `\SeStateChg(slot)`：**只把该槽标记为空闲，不停止正在播的声音**。
+    ///
+    /// # 为什么不能真停（这是原版明确的行为）
+    ///
+    /// 伪 C `sub_4209D0` @ `0x4209D0` 只做一行赋值：
+    ///
+    /// ```c
+    /// sub_41F410(this, 1);
+    /// result = this[2959];              // slot
+    /// if (result && result <= 7) {
+    ///   this[result * 3 + 203] = 0;     // 清「正在播」标志
+    /// }
+    /// ```
+    ///
+    /// **没有 `StopWave`，没有 `CloseWave`。** 它清的只是 exe 内部那个
+    /// 「这一槽还占着」的布尔量。
+    ///
+    /// 如果我们「顺手真停」，行为会比原版**更激进**：本来能自然播完的
+    /// 音效会被提前切断。在那之前 `Drop`/`stop` 还有 100ms 淡出，
+    /// 听感上是「音效尾巴被吞掉」—— 而这种差异极难从现象反推原因。
+    ///
+    /// # 那我们到底要做什么
+    ///
+    /// 我们的槽里存的是**线程句柄**，不是「标志」。原版把标志清零之后，
+    /// 那个句柄槽（`this + 4*v3 + 904`）仍然指向还在播的 wave ——
+    /// 也就是说「标志」和「句柄」是**两个不同的字段**，原版只清前者。
+    ///
+    /// 我们的模型里没有独立的标志位（`Some(ch)` 就代表占着），
+    /// 所以「清标志但不停声音」这件事在这里的正确表达是：
+    /// **什么都不做** —— 线程照常跑到播完，届时 `reap_finished_se`
+    /// 自然把它收掉。若强行 `take()` 掉句柄再 `Drop`，就会真的停掉声音，
+    /// 那正是原版没做的事。
+    ///
+    /// 代价：这条指令在我们这里**没有可观测效果**。这是诚实的映射 ——
+    /// 我们缺的原版那个字段是个纯内部标志，没有它对外行为不变。
+    pub fn se_state_chg(&mut self, slot: u8) {
+        // 越界同样整体跳过（原版 `if (result && result <= 7)`）。
+        if !(1..=MAX_SE_CHANNELS_U8).contains(&slot) {
+            self.se_slot_out_of_range += 1;
+            return;
+        }
+        // 计数只为报告能看到「脚本确实发了这条指令」。
+        self.se_state_chg_count += 1;
+        // 不动 `self.se[idx]`：见上面的注释。
     }
 
     /// 播一句语音（新语音打断旧语音，`sub_41FBE0` 单槽）。
@@ -632,22 +775,27 @@ impl ChannelSet {
     }
 
     /// 把已经自己播完的 SE 槽收出来（不进 `reports` 就永远看不到数字）。
+    ///
+    /// 只清「已经结束」的槽 —— 还在播的一律不动。
+    /// 这**不是** `\SeStateChg` 的替代：那条指令按原版语义什么都不做，
+    /// 而这里是真的在播完了之后回收句柄。
     pub fn reap_finished_se(&mut self) {
-        let mut i = 0;
-        while i < self.se.len() {
-            if let Some(res) = self.se[i].take_if_finished() {
-                let ch = self.se.remove(i);
-                let label = ch.label().to_owned();
-                match res {
-                    Ok(r) => {
-                        self.finished += 1;
-                        self.frames_total.fetch_add(r.frames, Ordering::Relaxed);
-                        self.reports.push((label, r));
-                    }
-                    Err(e) => self.failures.push(format!("{label}: {e}")),
+        for idx in 0..MAX_SE_CHANNELS {
+            let Some(ch) = self.se[idx].as_mut() else {
+                continue;
+            };
+            let Some(res) = ch.take_if_finished() else {
+                continue;
+            };
+            let ch = self.se[idx].take().expect("刚判过 Some");
+            let label = ch.label().to_owned();
+            match res {
+                Ok(r) => {
+                    self.finished += 1;
+                    self.frames_total.fetch_add(r.frames, Ordering::Relaxed);
+                    self.reports.push((label, r));
                 }
-            } else {
-                i += 1;
+                Err(e) => self.failures.push(format!("{label}: {e}")),
             }
         }
     }
@@ -686,7 +834,7 @@ impl ChannelSet {
     /// 先停会让「结尾拖一条声音的尾巴」变成「BGM 在 SE 之后突兀消失」。
     pub fn shutdown(&mut self) {
         // 一起置位（并行收尾），再逐个 join —— 总耗时是 max(各路) 而不是 sum。
-        for ch in &self.se {
+        for ch in self.se.iter().flatten() {
             ch.request_stop();
         }
         if let Some(ch) = &self.voice {
@@ -702,7 +850,7 @@ impl ChannelSet {
 
     /// 有没有还在响的声音。
     pub fn is_playing(&self) -> bool {
-        self.bgm.is_some() || self.voice.is_some() || !self.se.is_empty()
+        self.bgm.is_some() || self.voice.is_some() || self.se.iter().any(Option::is_some)
     }
 }
 
@@ -892,6 +1040,211 @@ mod tests {
 
     // ------------------------------------------------------------ 真出声
 
+    // ------------------------------------------------- 固定槽号语义（docs/50）
+
+    /// **槽号越界 → 整体跳过**，不钳位、不借用别的槽。
+    ///
+    /// 原版 `sub_41FD10`：`if (v3 && v3 <= 7) { ... }` —— 那个 `if` 是门卫。
+    /// 钳位（把 0 当 1、把 9 当 7）会让「脚本写错槽号」变成
+    /// 「在某个槽里放出声音」，比静默跳过难查得多。
+    #[test]
+    fn se_slot_out_of_range_is_skipped_entirely() {
+        let Some(mut set) = set_or_skip() else { return };
+        for bad in [0u8, 8, 9, 200, 255] {
+            set.play_se(bad, 3); // 3 = ses_0003.wav，本身是合法音效
+            assert_eq!(
+                set.se_slots_busy(),
+                0,
+                "槽号 {bad} 越界，不该占用任何槽"
+            );
+            assert_eq!(
+                set.se_labels(),
+                Vec::<&str>::new(),
+                "槽号 {bad} 越界，不该有任何标签"
+            );
+        }
+        assert_eq!(set.se_slot_out_of_range, 5, "5 次越界都应计数");
+        // 越界不该起线程（起了就会真出声）。
+        let (started, _) = set.counts();
+        assert_eq!(started, 0, "越界的 \\Se 不该起播放线程");
+    }
+
+    /// 槽号 1..=7 全部可用，且**占的是它自己那一格**。
+    ///
+    /// `slot` 是 1-based，数组是 0-based —— 这条测试专门防「差一」。
+    #[test]
+    fn se_slot_indexing_is_one_based() {
+        let Some(mut set) = set_or_skip() else { return };
+        // 槽 1 → 数组下标 0
+        set.play_se(1, 3);
+        assert!(
+            set.se_slot_label(1).is_some_and(|l| l.contains("ses_0003")),
+            "槽 1 应放 ses_0003.wav，实际 {:?}",
+            set.se_slot_label(1)
+        );
+        // 槽 7 → 数组下标 6（最后一个合法槽）
+        set.play_se(7, 3);
+        assert!(
+            set.se_slot_label(7).is_some_and(|l| l.contains("ses_0003")),
+            "槽 7 应放 ses_0003.wav，实际 {:?}",
+            set.se_slot_label(7)
+        );
+        assert_eq!(set.se_slots_busy(), 2, "槽 1 和槽 7 各占一路");
+        // 中间的槽都没被碰。
+        for s in 2..=6u8 {
+            assert!(set.se_slot_label(s).is_none(), "槽 {s} 不该被占用");
+        }
+    }
+
+    /// **同一槽第二次播 → 先停旧的再放新的**（单槽覆盖）。
+    ///
+    /// 原版：`if (槽非空) { StopWave; CloseWave; 置0 }` 然后才放新的。
+    /// 换成「池」策略的话，第二次会进另一个空槽 —— 那就变成
+    /// 「两个音效同时响」，与原版不符。
+    #[test]
+    fn se_same_slot_replaces_previous() {
+        let Some(mut set) = set_or_skip() else { return };
+        set.play_se(1, 3);
+        let first = set.se_slot_label(1).map(str::to_owned).expect("槽 1 应有声音");
+        assert!(first.contains("ses_0003"));
+
+        // 同一槽换一个音效号（131 = sea_0502.wav）。
+        set.play_se(1, 131);
+        let second = set.se_slot_label(1).map(str::to_owned).expect("槽 1 应仍有声音");
+        assert!(
+            second.contains("sea_0502"),
+            "槽 1 应已换成 sea_0502，实际 {second}"
+        );
+        assert_eq!(set.se_slots_busy(), 1, "覆盖后仍只占 1 个槽，不是 2 个");
+        // 旧的被停掉时会留下报告（StopWave 的等价物）。
+        assert!(
+            set.reports.iter().any(|(l, _)| l == &first),
+            "被覆盖的旧音效应留下报告，实际 reports = {:?}",
+            set.reports.iter().map(|(l, _)| l).collect::<Vec<_>>()
+        );
+    }
+
+    /// **7 个槽可以同时占满**，第 8 个不同的槽不存在（只有 1..=7）。
+    ///
+    /// # 为什么用 id 72
+    ///
+    /// `id 72 = sea_0213.wav`，实测 **30.001 秒** —— 全表最长。
+    /// 第一版这里用的是 `ses_0003.wav`（1.149s），结果只数到 3 个槽：
+    /// 起一路要解容器 + 开 waveOut + 起线程，7 路下来超过 1.1 秒，
+    /// 前面的**已经自然播完并被 `reap_finished_se` 回收**了。
+    /// 那不是槽位逻辑错，是测试挑的音效太短 —— 换成 30 秒的就不会边起边完。
+    #[test]
+    fn se_all_seven_slots_can_be_busy() {
+        let Some(mut set) = set_or_skip() else { return };
+        // 先确认这个 id 真的在表里、真的能解析（不靠猜）。
+        let Some(file) = set.table.se_file(72).map(str::to_owned) else {
+            eprintln!("跳过：ADV_SE 里没有 id 72");
+            return;
+        };
+        println!("用 id 72 = {file}");
+        for slot in 1..=7u8 {
+            set.play_se(slot, 72);
+        }
+        assert_eq!(
+            set.se_slots_busy(),
+            7,
+            "7 个槽应全部占满，实际 {:?}",
+            (1..=7u8)
+                .map(|s| (s, set.se_slot_label(s).map(str::to_owned)))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(set.se_labels().len(), 7);
+        // 再往槽 8 放会被门卫挡掉，槽数不变。
+        set.play_se(8, 72);
+        assert_eq!(set.se_slots_busy(), 7, "槽 8 越界，不该改变任何槽");
+        assert_eq!(set.se_slot_out_of_range, 1);
+    }
+
+    /// `\SeStateChg` **不停止正在播的声音**（原版只清标志位）。
+    ///
+    /// 这是本任务最容易被「顺手做多」的地方：看到「StateChg」很自然会
+    /// 想「那就是要停吧」，但伪 C 里没有 `StopWave`/`CloseWave`。
+    /// 真停了就会把本该播完的音效切断 —— 比原版激进。
+    #[test]
+    fn se_state_chg_does_not_stop_audio() {
+        let Some(mut set) = set_or_skip() else { return };
+        set.play_se(1, 3);
+        let before = set.se_slot_label(1).map(str::to_owned);
+        assert!(before.is_some(), "槽 1 应先有声音");
+
+        set.se_state_chg(1);
+
+        assert_eq!(
+            set.se_slot_label(1).map(str::to_owned),
+            before,
+            "\\SeStateChg 不该动正在播的那一路（原版只清标志，不 StopWave）"
+        );
+        assert_eq!(set.se_slots_busy(), 1, "槽 1 应仍然占着");
+        assert_eq!(set.se_state_chg_count, 1, "应记下收到过这条指令");
+        // 不该产生「被停掉」的报告（那会说明我们真停了）。
+        assert!(
+            set.reports.is_empty(),
+            "\\SeStateChg 不该产生任何停止报告，实际 {:?}",
+            set.reports
+        );
+    }
+
+    /// `\SeStateChg` 的槽号越界同样整体跳过。
+    #[test]
+    fn se_state_chg_out_of_range_is_skipped() {
+        let Some(mut set) = set_or_skip() else { return };
+        for bad in [0u8, 8, 255] {
+            set.se_state_chg(bad);
+        }
+        assert_eq!(set.se_state_chg_count, 0, "越界的不算收到");
+        assert_eq!(set.se_slot_out_of_range, 3, "3 次越界都应计数");
+    }
+
+    /// `\SeStateChg` 后声音仍会**自然播完并被回收**（不是永远占着）。
+    ///
+    /// 结合上一条：我们没有「标志位」可清，所以 `\SeStateChg` 什么都不做，
+    /// 线程照常跑到结束，由 `reap_finished_se` 收掉。这条证明那个收尾
+    /// 路径是通的，不会因为 `\SeStateChg` 而卡住。
+    #[test]
+    #[ignore = "要真开声卡并等音效播完；验收时用 --ignored"]
+    fn se_state_chg_still_lets_sound_finish() {
+        let Some(mut set) = set_or_skip() else { return };
+        let t0 = std::time::Instant::now();
+        set.play_se(1, 1); // ses_0001.wav = 0.284s（最短）
+        println!("起播耗时 {:?}", t0.elapsed());
+        set.se_state_chg(1);
+        // 轮询而不是死等固定时长：0.284s 的音频 + 起线程/开设备开销，
+        // 固定 sleep 很容易短几百毫秒就误判。每 50ms 看一眼，最多 5 秒。
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            set.reap_finished_se();
+            if set.se_slots_busy() == 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        println!("从起播到收回用了 {:?}", t0.elapsed());
+        assert_eq!(
+            set.se_slots_busy(),
+            0,
+            "播完后槽应被回收为空（等了 {:?}）",
+            t0.elapsed()
+        );
+        let reports: Vec<_> = set
+            .reports
+            .iter()
+            .filter(|(l, _)| l.starts_with("SE["))
+            .collect();
+        assert_eq!(reports.len(), 1, "应留下一条完整播完的报告");
+        assert!(reports[0].1.frames > 0, "应真的播出过样本");
+        println!(
+            "{}: 帧 {} / {:.3}s（\\SeStateChg 后仍完整播完）",
+            reports[0].0,
+            reports[0].1.frames,
+            reports[0].1.audio_secs()
+        );
+    }
+
     /// **实际播放验证**：起 BGM / SE / 语音三路，让它真播，再核对数字。
     ///
     /// # 这个测试证明什么
@@ -972,15 +1325,17 @@ mod tests {
         //   id 903 = ses_0304.wav  tag=2 （**MS ADPCM**）1.513s ← 最长
         //
         // **实测时长**（wav 头 fact/rate，非估算，全是 22050 Hz）：
-        let se_before = set.se_labels().len();
-        set.play_se(3);
-        set.play_se(131);
-        set.play_se(903);
-        let se_now = set.se_labels().len();
+        // 三路放在**不同槽号**（1 / 2 / 3）—— 槽是固定的，撞槽会互相覆盖。
+        let se_before = set.se_slots_busy();
+        set.play_se(1, 3);
+        set.play_se(2, 131);
+        set.play_se(3, 903);
+        let se_now = set.se_slots_busy();
         println!("SE 槽位：起 3 路前 {se_before} 个，起完 {se_now} 个");
+        assert_eq!(se_now, 3, "3 个不同槽号应各占一路");
         assert!(
             se_now <= MAX_SE_CHANNELS,
-            "并发 SE 不得超过 {MAX_SE_CHANNELS} 路（原版 sub_41D960 的 7 轮）"
+            "并发 SE 不得超过 {MAX_SE_CHANNELS} 路（原版 7 个固定槽）"
         );
 
         // ④ 语音：GAE01002（真实脚本里出现过的名字）。
@@ -1002,7 +1357,7 @@ mod tests {
         let se_reports: Vec<_> = set
             .reports
             .iter()
-            .filter(|(l, _)| l.starts_with("SE "))
+            .filter(|(l, _)| l.starts_with("SE["))
             .collect();
         println!("自然播完的 SE 报告数：{}", se_reports.len());
         // 3 路 SE 都必须是 IMA ADPCM、都该完整播完。
@@ -1016,7 +1371,7 @@ mod tests {
         let se_frames: u64 = set
             .reports
             .iter()
-            .filter(|(l, _)| l.starts_with("SE "))
+            .filter(|(l, _)| l.starts_with("SE["))
             .map(|(_, r)| r.frames)
             .sum();
         println!("SE 合计帧数：{se_frames}");

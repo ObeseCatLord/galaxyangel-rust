@@ -876,7 +876,14 @@ impl Vm {
             // ---- 有专用动作 ----
             // `\Face(a,b,c,d)`：只有 a 是 MINIFACE 编号（docs/10 §6.1）
             "FACE" => Action::ShowFace {
+                // arg1 → MINIFACE（小头像）；arg2/3/4 → FACE 三槽（大立绘）。
+                // 两个段不能混查，实测跨段错配 0 个（`docs/33` §3.3）。
                 id: arg_int(args, 0).unwrap_or(0) as u32,
+                slots: [
+                    arg_int(args, 1).unwrap_or(0) as u32,
+                    arg_int(args, 2).unwrap_or(0) as u32,
+                    arg_int(args, 3).unwrap_or(0) as u32,
+                ],
             },
             // `\Bgm(a,b,c,d,e)`：第 2 个实参是 `BGM_Axx.wav` 的编号（docs/04 §7.3）
             "BGM" => Action::PlayBgm {
@@ -887,9 +894,30 @@ impl Vm {
                 name: arg_text(args, 0),
                 arg2: arg_int(args, 1),
             },
-            // `\Se(a,b,c,id)`：第 4 个实参是 `sea_xxxx.wav` 的编号（docs/04 §7.3）
+            // `\Se(slot, a, b, id)`：4 个参数。
+            //
+            // 实测伪 C（`sub_41FD10` @ `0x41FD10`，见 `docs/50`）：
+            //   - arg1 = **槽号 1..7**，越界整体跳过（`if (v3 && v3 <= 7)`），
+            //     不是钳位 —— 所以不能想当然夹到边界
+            //   - arg4 = 音效号，类型是 **16 位 WORD**（`*(WORD*)(this+4*(3n+201))`）
+            //   - arg2 / arg3 语义未确认（见 `docs/50` §五）
+            //
+            // 这里**不再**回退到 arg1：arg1 是槽号，把它当音效号会放错声音，
+            // 而且会掩盖「参数不足」这个真实错误。
             "SE" => Action::PlaySe {
-                id: arg_int(args, 3).or_else(|| arg_int(args, 0)).unwrap_or(0) as u32,
+                slot: arg_int(args, 0).unwrap_or(0) as u8,
+                id: arg_int(args, 3).unwrap_or(0) as u32,
+            },
+            // `\SeStateChg(slot)`：1 个参数，**只清「正在播」标志，不停止声波**。
+            //
+            // 伪 C（`sub_4209D0` @ `0x4209D0`）：
+            //   if (n && n <= 7) this[3*n + 203] = 0;
+            //
+            // 那个标志正是 `\Se` 播放成功后写的 `1`（`this+4*(3n-3)+824`，
+            // 与 `this[3n+203]` 同址）。原版**不调用** `CDS::StopWave`，
+            // 所以这里也不能停 —— 真去停会比原版激进，见 `docs/50` §二末尾。
+            "SESTATECHG" => Action::SeStateChg {
+                slot: arg_int(args, 0).unwrap_or(0) as u8,
             },
             // `\Wait(t)`：秒 → 毫秒（docs/08 §1.3 / docs/10 §3.6）
             "WAIT" => Action::Wait { ms: wait_ms(args) },

@@ -109,12 +109,24 @@ fn parse_arg_int(s: &str) -> Option<i64> {
 
 /// 从 `\SceneChg` 的实参原文里取出 [`SceneChange`]。
 ///
+/// # 立绘三槽（arg5/6/7）
+///
+/// `\SceneChg = (过渡种类, BG 号, BG X, BG Y, 立绘槽0, 立绘槽1, 立绘槽2)`
+/// （`docs/33` §3.1，1306/1306 全命中）。
+///
+/// 但实测**只有 23/1306 次**带非零立绘槽 —— 立绘绝大多数由独立的
+/// `\Face` 负责（18287 次）。所以这组参数接上了也几乎不生效，
+/// 可它属于「参数已经接上」这件事的一部分，不能因为少见就丢掉。
+///
+/// 槽号仍是 **0-based**：arg5 → 槽 0、arg6 → 槽 1、arg7 → 槽 2。
+///
 /// # 降级规则（都不 panic）
 ///
 /// * 实参不足 2 个 → `None`（连 BG 号都没有，无从下手）
 /// * BG 号不是非负整数 → `None`（`u32` 装不下的值一律不要）
 /// * X / Y 缺失或解析不出 → 按 **0**（`docs/33` §2.3 实测 1306/1306 全 0，
 ///   缺失时退回 0 与实测分布一致）
+/// * 立绘槽缺失或解析不出 → 按 **0**（= 空槽，与 `\Face` 的编码一致）
 fn parse_scene_chg(args: &[String]) -> Option<SceneChange> {
     let bg_id = u32::try_from(parse_arg_int(args.get(1)?)?).ok()?;
     let coord = |i: usize| -> i32 {
@@ -130,6 +142,30 @@ fn parse_scene_chg(args: &[String]) -> Option<SceneChange> {
     })
 }
 
+/// 从 `\SceneChg` 的实参原文里取出立绘三槽（arg5/6/7）。
+///
+/// # 为什么不并进 [`SceneChange`]
+///
+/// `SceneChange` 是 `PartialEq` 的，而 [`AdvScene::push_background`] 用
+/// 「`scene_chg` 变了才重载背景」作判据。把立绘槽塞进去，会让
+/// **只换立绘、背景不变**的 `\SceneChg` 也触发一次背景重新解压上传
+/// （一张 640×480 图 = 1.2 MB，还会走一遍容器）。背景与立绘本来就该各换各的，
+/// 所以这里单独交一组值，调用方自己决定写哪个字段。
+///
+/// 实测 1306 次 `\SceneChg` 里只有 **23 次**带非零立绘槽，
+/// 所以这个函数绝大多数时候返回 `[None; 3]`，与「不改变立绘」一致。
+///
+/// 槽号 **0-based**：arg5 → 槽 0、arg6 → 槽 1、arg7 → 槽 2。
+/// 缺失/解析不出 → `None`（= 空槽），不 panic。
+fn parse_scene_chg_slots(args: &[String]) -> [Option<u32>; 3] {
+    let slot = |i: usize| -> Option<u32> {
+        let v = parse_arg_int(args.get(i)?)?;
+        let id = u32::try_from(v).ok()?;
+        (id != 0).then_some(id)
+    };
+    // args[0] 是过渡种类，args[1..=4] 是 BG 号与坐标，立绘从 args[4] 起
+    [slot(4), slot(5), slot(6)]
+}
 /// ADV 当前画面状态。
 #[derive(Debug, Default, Clone)]
 pub struct AdvState {
@@ -139,6 +175,28 @@ pub struct AdvState {
     pub lines: Vec<String>,
     /// 当前立绘编号（`\Face(a,...)` 的 `a`）。
     pub face_id: Option<u32>,
+    /// 立绘三槽当前该显示谁（`\Face` 的 arg2/arg3/arg4，`\SceneChg` 的 arg5/6/7）。
+    ///
+    /// # 与 [`Self::face_id`] 是**两个段**，别混
+    ///
+    /// | 字段 | 来源 | 查哪一段 | 实测命中 |
+    /// |---|---|---|---|
+    /// | [`Self::face_id`] | `\Face` arg1 | `MINIFACE` | 17792/17792 |
+    /// | 本字段 | `\Face` arg2-4 | `FACE` | 13499/13499 |
+    ///
+    /// 实测 18287 次 `\Face` **跨段错配 0 次**：拿 arg1 的号去查 `FACE` 段
+    /// 必然落空（`MINIFACE` 的 `006`/`501`/`521` 在 `FACE` 段里不存在），
+    /// 那是查错段，不是数据缺失。
+    ///
+    /// # 为什么 `0` 折成 `None`
+    ///
+    /// `0` 是「这一槽空着」的合法编码，不是错误。折过之后
+    /// 「脚本没写这三个参数」与「写了 `0`」在表现层是同一个值，
+    /// 状态机就不会因为 `Some(0) != None` 每帧重载。
+    ///
+    /// 槽位顺序就是参数顺序：`[0] → x-160`、`[1] → x+0`、`[2] → x+160`
+    /// （`sub_4266F0` 里 `a2 + 4*slot`，`a2 = &args[1]`）。
+    pub portrait_slots: [Option<u32>; 3],
     /// 选择支；非空时游戏在等玩家选。
     pub choices: Vec<String>,
     /// 是否在等玩家点击/选择。
@@ -373,8 +431,20 @@ impl AdvDriver {
                     self.state.waiting = true;
                     return Ok(Advance::Choices(self.state.choices.clone()));
                 }
-                Action::ShowFace { id } => {
+                Action::ShowFace { id, slots } => {
                     self.state.face_id = Some(id);
+                    // arg2/3/4 → 立绘三槽（`docs/33` §3.3、汇编 `0x427660` case 17）。
+                    //
+                    // # 为什么在驱动层就折掉 `0`
+                    //
+                    // `0` 是「这一槽空着」的**合法编码**（实测最常见形态就是
+                    // `\Face(221,0,221,0)` —— 只有中间站人）。折成 `None` 之后
+                    // 「脚本没给」与「脚本给了个 0」在表现层是同一个值，
+                    // 就不会因为 `Some(0) != None` 而每帧重新触发加载。
+                    //
+                    // 要不要真的能显示，由 `modes/adv` 按 FACE 段决定 ——
+                    // 驱动层**只做转写，不做渲染决定**（与 `Action` 的注释一致）。
+                    self.state.portrait_slots = slots.map(|v| (v != 0).then_some(v));
                     self.side_effects += 1;
                 }
                 Action::Exit => {
@@ -393,9 +463,21 @@ impl AdvDriver {
                     // 而「静音时它也涨」是既有行为，不能因为接了音频就变。
                     self.side_effects += 1;
                 }
-                Action::PlaySe { id } => {
+                Action::PlaySe { slot, id } => {
                     if let Some(ch) = self.audio_mut() {
-                        ch.play_se(id);
+                        ch.play_se(slot, id);
+                    }
+                    self.side_effects += 1;
+                }
+                // `\SeStateChg(n)`：只清第 n 路音效槽的「正在播」标志，**不停止声波**。
+                //
+                // 原版伪 C 只做 `this[3n+203] = 0`，不调 `CDS::StopWave`
+                // （`sub_4209D0` @ `0x4209D0`，见 `docs/50`）。所以我们的
+                // `se_state_chg` 也是「只记账不真停」——真停会把该播完的音效切断，
+                // 比原版激进。它仍然算一次副作用，`--sweep` 的计数要照涨。
+                Action::SeStateChg { slot } => {
+                    if let Some(ch) = self.audio_mut() {
+                        ch.se_state_chg(slot);
                     }
                     self.side_effects += 1;
                 }
@@ -419,6 +501,19 @@ impl AdvDriver {
                         if name.eq_ignore_ascii_case("SCENECHG") {
                             if let Some(sc) = parse_scene_chg(args) {
                                 self.state.scene_chg = Some(sc);
+                            }
+                            // arg5/6/7 → 立绘三槽。与背景分开写：见
+                            // `parse_scene_chg_slots` 的说明（背景与立绘各换各的）。
+                            //
+                            // ⚠ **三槽全 0 时不动立绘**。`docs/33` §2.4 那段
+                            // `Adv_SceneChg_DrawFace(this+36, /*slots=*/NULL, /*fade=*/0)`
+                            // 里 `slots == NULL` 的语义是「**沿用现有槽位、只重画**」，
+                            // 不是「把三槽清空」。实测 1283/1306 次就是全 0，
+                            // 若当成「清空」就等于**每次换背景都把人物抹掉** ——
+                            // 那是比不显示立绘更严重的错。
+                            let want = parse_scene_chg_slots(args);
+                            if want.iter().any(Option::is_some) {
+                                self.state.portrait_slots = want;
                             }
                         }
                     }

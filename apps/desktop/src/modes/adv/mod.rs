@@ -44,6 +44,7 @@ mod bg;
 mod choice;
 mod face;
 mod place;
+mod portrait;
 
 use std::cell::RefCell;
 use std::process::ExitCode;
@@ -376,13 +377,13 @@ pub(crate) fn windowed_adv(script: Option<&str>, mode: GameMode) -> ExitCode {
     let face_table = assets.as_ref().and_then(face::load_table);
     match (&face_table, &assets) {
         (Some(t), _) => println!(
-            "Face.tbl: MINIFACE {} 条 / FACE {} 条，前缀 {}",
+            "Face.tbl: MINIFACE {} 条 / FACE {} 条，前缀 {}（小头像 + 大立绘三槽）",
             t.miniface_len(),
             t.face_len(),
             t.prefix()
         ),
-        (None, Some(_)) => println!("Face.tbl: 未加载（将不显示头像）"),
-        (None, None) => println!("Face.tbl: 资源未打开（将不显示头像）"),
+        (None, Some(_)) => println!("Face.tbl: 未加载（将不显示头像与立绘）"),
+        (None, None) => println!("Face.tbl: 资源未打开（将不显示头像与立绘）"),
     }
 
     // 3d) 场景名条（`Bg.tbl` 的 `PLACE` / `PLACE_NO_CHANGE` 两段）
@@ -483,6 +484,10 @@ pub(crate) fn windowed_adv(script: Option<&str>, mode: GameMode) -> ExitCode {
                 place_tex: None,
                 place_shown: None,
                 place_pos: None,
+                portraits: portrait::PortraitCache::new(),
+                portrait_tex: [None; portrait::SLOT_COUNT],
+                portrait_layer: portrait::PortraitLayer::new(),
+                portrait_pos: [None; portrait::SLOT_COUNT],
                 choice: None,
                 choice_dirty: false,
                 choice_tex: std::collections::HashMap::new(),
@@ -669,6 +674,44 @@ struct AdvScene {
     /// 选项框会反复开关，每开一次就 `upload` 会把 GPU 纹理耗光
     /// （`rt-gfx` 没有回收 API），所以按名字缓存、一生只 upload 一次。
     choice_tex: std::collections::HashMap<&'static str, rt_gfx::TextureId>,
+    /// 大立绘的解码缓存（FACE 号 → 真实尺寸画布 + 头的 posX/posY）。
+    ///
+    /// 与 [`Self::faces`]（小头像）**是两个段**，别混：
+    /// `\Face` 的 arg1 查 `MINIFACE`，arg2/3/4 查 `FACE`。
+    portraits: portrait::PortraitCache,
+    /// 立绘三槽的贴图句柄（`None` = 该槽还没分配过）。
+    ///
+    /// # 为什么每槽一张**固定 480×480** 的贴图
+    ///
+    /// FACE 有 66 种不同尺寸，而 `update_texture` 要求宽高**完全一致**
+    /// （`renderer.rs:711`）。直接按真实尺寸覆盖，换人时尺寸一变就返回 `false`，
+    /// 退回 `upload` —— 而 `rt-gfx` 没有回收 API，单张最大 912 KB，
+    /// 换几次就把显存耗光（`sprites()` 里那段「387 张后静默丢图」的注释）。
+    ///
+    /// 固定画布（[`portrait::CANVAS_WIDTH`] / [`portrait::CANVAS_HEIGHT`]，
+    /// 覆盖实测最大 475×480）让 `update_texture` **永远尺寸匹配**：
+    /// 立绘 blit 到画布左上角，精灵画在 `(posX + 偏移, posY)`，
+    /// 多出来的右下角是全透明的，直通 alpha 下无影响。
+    ///
+    /// 3 张 × 480×480×4 = 2.7 MB，**一生分配一次**。
+    portrait_tex: [Option<rt_gfx::TextureId>; portrait::SLOT_COUNT],
+    /// 立绘三槽的显示状态机（请求谁 / 实际画谁 / 淡入进度）。
+    ///
+    /// 与 [`Self::face_layer`] 同源的理由：那段逻辑在真实脚本里极难手动复现，
+    /// 必须能被单元测试直接驱动 —— 见 [`portrait::PortraitLayer`] 的文档。
+    portrait_layer: portrait::PortraitLayer,
+    /// 立绘三槽的屏幕左上角（`Some` = 这一槽当前有位置可画）。
+    ///
+    /// # 为什么不从 [`Self::portraits`] 缓存里现查
+    ///
+    /// 缓存是**有界**的（超上限整表清空，为的是不把 254 张立绘全留在内存里）。
+    /// 清空之后再回头查，本来在画面上的另外两槽就会**查不到位置**而凭空消失 ——
+    /// 而状态机的 `showing` 还记着它们、不会重新加载，于是**永久消失**。
+    /// 这在真实脚本里必然发生：一条剧情线里 `\Face` 变几百次，缓存迟早被清。
+    ///
+    /// 位置是**画面上这一槽的状态**，本来就该跟贴图放在一起，而不是跟解码缓存走。
+    /// 所以加载成功时把位置记在这里，绘制时只读它 —— 也让绘制路径不必碰 `&Assets`。
+    portrait_pos: [Option<(f32, f32)>; portrait::SLOT_COUNT],
 }
 
 /// 选项框的运行期状态：版式 + 选项原文 + 光标。
@@ -707,6 +750,12 @@ impl AdvScene {
             self.begin_page();
         }
         self.typing.update(dt);
+        // 立绘淡入（`docs/33` §5.4：100 ms）。`on_frame` 给的是秒，转毫秒。
+        //
+        // 放在 `tick` 而不是 `sprites()` 里：淡入是**时间**行为，
+        // 而 `sprites()` 可能因为输入事件被额外调用一次（`on_input` 也调它）。
+        // 在 `sprites()` 里推进会让「按一次键」也吃掉一段淡入时间。
+        self.portrait_layer.tick(dt * 1000.0);
     }
 
     /// 处理一个输入事件。
@@ -852,12 +901,26 @@ impl AdvScene {
         }
     }
 
-    /// 当前该画的所有精灵：背景 + UI 窗口 + 小头像 + 一张文字层。
+    /// 当前该画的所有精灵：背景 + 立绘 + UI 窗口 + 小头像 + 名条 + 选项 + 文字层。
     fn sprites(&mut self, renderer: &mut Renderer) -> Vec<SpriteDraw> {
-        // 层序（`docs/33` §6.6）：背景在最底，UI 在上，文字层最上。
-        // 这里按 push 顺序表达：先 push 的在下（`rt-gfx` 逐条画，后画的覆盖先画的）。
+        // 层序（`docs/33` §6.6，代码 `0x426978`）：
+        //
+        //   淡入遮罩 0xFFFF > UI 0xF000 > 立绘 base+{3,1,5} > 背景（无优先级）
+        //
+        // 即 **背景 → 立绘 → UI 窗口 → 文字层**。
+        // `rt-gfx` 逐条画、后画的覆盖先画的，所以 push 顺序就是层序从下到上。
         let mut sprites = Vec::new();
         self.push_background(&mut sprites, renderer);
+
+        // 立绘：压在背景之上、UI 之下。
+        //
+        // # 为什么必须在 UI **之前**
+        //
+        // 立绘的 priority 是 `base + {3,1,5}`（base 来自图像头，实测 1280），
+        // UI 窗口是 `0xF000` = 61440 —— 远大于立绘，所以 UI 必须压住立绘。
+        // 反过来的症状就是「选项框被人物挡住」，而原版是**选项框叠在立绘上**
+        // （负责人正是拿这一点对比出差异的）。
+        self.push_portraits(&mut sprites, renderer);
 
         let ui = self.layout.sprites();
         self.ui_end = ui.len();
@@ -1030,8 +1093,163 @@ impl AdvScene {
         }
     }
 
-    /// 把说话人的小头像 push 进列表（画在 `FACE_WIN` 里，UI 窗口之后）。
+    /// 立绘三槽：`\Face` 的 arg2/3/4（与 `\SceneChg` 的 arg5/6/7）→ 屏幕。
     ///
+    /// # 画在哪：**用图像头的 `posX/posY`**，不是「屏幕居中 + 贴底」
+    ///
+    /// `Adv_SceneChg_DrawFace` @ `0x4266F0`（`docs/33` §4.2）：
+    ///
+    /// ```c
+    /// CGMan::GetRect(cgman, obj, &rc);       // rc = T32 头的 posX/posY + 尺寸
+    /// drawX = rc.left + v33[slot];           // v33 = {-160, 0, +160}
+    /// drawY = rc.top;                        // ★ 顶边直接用
+    /// ```
+    ///
+    /// 实测 254/254 个可达 FACE 的 T32 头：`posY + H == 480` 在 **253/254** 上成立
+    /// （唯一例外 FACE 440 是 457），所以「贴屏幕底边 `y = 480 - h`」只是
+    /// 那 253 个的**巧合等价**；用 `posY` 才是原语义，且对 440 也对。
+    /// 水平同理：66 种尺寸能对齐靠的是画师摆好的 `posX`，不是 `W/2` 居中
+    /// （见 [`super::portrait`] 模块文档）。
+    ///
+    /// # 贴图复用：每槽一张固定 480×480
+    ///
+    /// 见字段 [`Self::portrait_tex`] 的说明 —— FACE 有 66 种尺寸而
+    /// `update_texture` 要求宽高一致，不固定画布会在每次换人时泄漏一张 700 KB 贴图。
+    ///
+    /// # 淡入（`docs/33` §5.4，100 ms）
+    ///
+    /// 由 [`portrait::PortraitLayer`] 的计时给出 alpha，挂在 `SpriteDraw::with_alpha` 上。
+    /// 淡入**不改变「画谁」**，所以它和状态机是两件独立的事。
+    fn push_portraits(&mut self, sprites: &mut Vec<SpriteDraw>, renderer: &mut Renderer) {
+        // 1) 先把驱动这一帧给的三槽喂进状态机，决定每槽要做什么。
+        //
+        // `0` 的折叠在 `observe` 里做（`AdvState::portrait_slots` 在驱动层
+        // 已经把 `0` 折成 `None`，这里再折一次是无害的幂等操作 ——
+        // 「0 = 空槽」这条语义的**唯一实现**在 `portrait::is_visible_id`）。
+        let actions = self.portrait_layer.observe(self.driver.state().portrait_slots);
+        for (slot, action) in actions.iter().enumerate() {
+            match *action {
+                // 请求没变：沿用上一帧的贴图
+                portrait::SlotAction::Idle => {}
+                // 变成空槽：`observe` 已把 `showing` 清掉，末尾不会 push。
+                // **不打日志**：三槽各自独立，0 是合法编码，
+                // 每句台词刷三行会把真正的告警淹掉。
+                portrait::SlotAction::Hide => {}
+                portrait::SlotAction::Load(face_id) => {
+                    self.render_portrait(slot, face_id, renderer)
+                }
+            }
+        }
+
+        // 2) 按 priority 顺序 push 实际画得出的槽。
+        //
+        // `drawables()` 已经按 priority `{3,1,5}` 升序排好（槽1 → 槽0 → 槽2），
+        // 直接照序 push 即可 —— `rt-gfx` 是后 push 的在上。
+        //
+        // 先收集再 push：`drawables()` 借 `self`，而 push 要写 `self.portrait_tex`。
+        for (slot, _id) in self.portrait_layer.drawables() {
+            let Some(tex) = self.portrait_tex[slot] else {
+                continue;
+            };
+            // 位置用**加载成功时记下的**那个值，不回头查缓存 ——
+            // 缓存会被清空，清空后现查会让本来在画面上的槽凭空消失
+            // （见字段 `portrait_pos` 的注释）。
+            let Some((x, y)) = self.portrait_pos[slot] else {
+                continue;
+            };
+            let alpha = self.portrait_layer.alpha(slot);
+            sprites.push(SpriteDraw::new(tex, x, y).with_alpha(alpha));
+        }
+    }
+
+    /// 加载并上传一张立绘到某个槽；成功时告诉状态机「这一槽现在画的是它」。
+    ///
+    /// 所有失败路径都**不**调 [`portrait::PortraitLayer::loaded`]，
+    /// 因此 `showing` 保持 `None`、这一槽是空的（上一个人不残留），
+    /// 也**不碰** `portrait_tex[slot]`（保住那张贴图供下次复用）。
+    fn render_portrait(&mut self, slot: usize, face_id: u32, renderer: &mut Renderer) {
+        let (Some(table), Some(assets)) = (self.face_table.as_ref(), self.assets.as_ref()) else {
+            return;
+        };
+
+        // 借用 `portraits` 的可变借用只活在这个 block 里，
+        // 免得和后面 `self.portrait_tex` 的字段访问打架。
+        let loaded = self.portraits.get_or_load(assets, table, face_id).clone();
+        match loaded {
+            Ok(img) => {
+                // blit 到固定画布左上角：`update_texture` 因此永远尺寸匹配。
+                //
+                // 先复用已有贴图，再考虑新建：`rt-gfx` 没有回收 API，
+                // 每槽一生只该 `upload` 一次（3 张 × 900 KB 已计入常驻）。
+                let mut canvas = vec![0u8; (portrait::CANVAS_WIDTH * portrait::CANVAS_HEIGHT * 4) as usize];
+                if !img.blit_into(&mut canvas, portrait::CANVAS_WIDTH, portrait::CANVAS_HEIGHT) {
+                    // 放不下（实测最大 475×480 ≤ 480×480，理论上不该发生）。
+                    // 不画错位的图。
+                    eprintln!(
+                        "  立绘 FACE {face_id:03}：{}×{} 装不进 {}×{} 画布 → 不画",
+                        img.surface.width,
+                        img.surface.height,
+                        portrait::CANVAS_WIDTH,
+                        portrait::CANVAS_HEIGHT
+                    );
+                    return;
+                }
+
+                let surf = fmt_image::Surface {
+                    width: portrait::CANVAS_WIDTH,
+                    height: portrait::CANVAS_HEIGHT,
+                    pixels: canvas,
+                };
+                // 立绘是直通 alpha（T32，alpha 是独立第 4 字节，见 portrait.rs 模块文档），
+                // **不做** `unpremultiply` —— 那是字体层（`fmt-font` 出预乘像素）的补偿，
+                // 套到这里会让半透明边缘发白。
+                let reused = match self.portrait_tex[slot] {
+                    Some(id) => renderer.update_texture(id, &surf),
+                    None => false,
+                };
+                let tex = if reused {
+                    self.portrait_tex[slot].expect("刚判断过 Some")
+                } else {
+                    renderer.upload(&surf)
+                };
+                // 统一写回：复用分支指向的还是同一张（写回是幂等的），
+                // 新建分支则把新句柄记下来，下一次换人就靠它 `update_texture`。
+                self.portrait_tex[slot] = Some(tex);
+                let origin = img
+                    .slot_origin(slot)
+                    .map(|(x, y)| format!("({x},{y})"))
+                    .unwrap_or_else(|| "槽越界".to_string());
+                println!(
+                    "  立绘 槽{slot} FACE {face_id:03} → {}（{}×{}，位置 {origin}，{}）",
+                    img.full_path,
+                    img.surface.width,
+                    img.surface.height,
+                    if reused {
+                        "复用贴图"
+                    } else {
+                        "新建贴图"
+                    }
+                );
+                // 位置跟贴图一起记下来：缓存随时可能被清空，
+                // 而「这一槽画在哪」是画面状态，不该依赖解码缓存还在（见 `portrait_pos`）。
+                self.portrait_pos[slot] = img.slot_origin(slot);
+                // 只有走到这里才算「这一槽真的有一张与请求匹配的图」
+                self.portrait_layer.loaded(slot, face_id);
+            }
+            // 表里有、容器里没有（实测 32 个，含全库唯一被引用的 119）：
+            // **数据现状**，安静降级，这一屏照旧出字。
+            // 但必须打日志 —— 否则以后排查「某个人为什么不显示」无从下手。
+            Err(e) if e.is_expected_absence() => {
+                println!("  立绘 槽{slot} FACE {face_id:03} 缺资源：{e} → 不画");
+            }
+            // 链路问题（表坏了 / 解码失败）：要让人看见，但不打断游戏。
+            Err(e) => {
+                eprintln!("  立绘 槽{slot} FACE {face_id:03} 取不到：{e} → 不画");
+            }
+        }
+    }
+
+    /// 把说话人的小头像 push 进列表（画在 `FACE_WIN` 里，UI 窗口之后）。
     /// # 什么时候重新加载
     ///
     /// `driver.state().face_id` 变了才换图。判据用**折过 0 的** `Option<u32>`

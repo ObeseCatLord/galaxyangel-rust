@@ -769,14 +769,17 @@ fn face_bgm_se_voice_map_to_their_real_argument_indices() {
     );
     vm.start("IDS0001").unwrap();
 
-    assert!(matches!(vm.step().unwrap(), Action::ShowFace { id: 223 }));
+    assert!(matches!(
+        vm.step().unwrap(),
+        Action::ShowFace { id: 223, slots: [0, 0, 0] }
+    ));
     assert!(
         matches!(vm.step().unwrap(), Action::PlayBgm { id: 37 }),
         "BGM 编号取第 2 个实参（020 → BGM_A20.wav）"
     );
     assert!(
-        matches!(vm.step().unwrap(), Action::PlaySe { id: 12 }),
-        "SE 编号取第 4 个实参"
+        matches!(vm.step().unwrap(), Action::PlaySe { slot: 0, id: 12 }),
+        "SE 编号取第 4 个实参；槽号取第 1 个实参（这里是 0，即原版会整体跳过的无效槽）"
     );
     match vm.step().unwrap() {
         Action::PlayVoice { name, arg2 } => {
@@ -785,6 +788,43 @@ fn face_bgm_se_voice_map_to_their_real_argument_indices() {
         }
         other => panic!("应当是 PlayVoice，实际 {other:?}"),
     }
+}
+
+#[test]
+fn face_portrait_slots_come_from_arg2_3_4() {
+    // `\Face` 的 4 个实参分属**两个表段**，这是 `docs/33` §3.3 的结论：
+    //   arg1 → MINIFACE（小头像）
+    //   arg2/3/4 → FACE 三槽（大立绘），槽位顺序 = 参数顺序
+    //
+    // 实测 18287 次调用里跨段错配 0 个，所以这里也要断言「不串段」：
+    // 221 只出现在 arg3（槽 1），不会被当成 arg1 或别的槽。
+    let mut vm = vm_of(
+        "IDS0001:{\r\n\
+         \\Face(236,0,221,0)\r\n\
+         \\Face(181,271,0,346)\r\n\
+         @1(\r\n占位\r\n@@)\r\n\
+         \\Exit(0)\r\n\
+         }/\r\n",
+    );
+    vm.start("IDS0001").unwrap();
+
+    // 最常见的形态：只有中间槽有立绘。
+    assert!(
+        matches!(
+            vm.step().unwrap(),
+            Action::ShowFace { id: 236, slots: [0, 221, 0] }
+        ),
+        "arg2 空、arg3=221 应落在槽 1（居中），arg4 空"
+    );
+
+    // 三槽都有值，且顺序不能颠倒。
+    assert!(
+        matches!(
+            vm.step().unwrap(),
+            Action::ShowFace { id: 181, slots: [271, 0, 346] }
+        ),
+        "槽顺序必须严格按 arg2/arg3/arg4，不能重排"
+    );
 }
 
 // ----------------------------------------------------------------------

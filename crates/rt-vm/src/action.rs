@@ -28,6 +28,17 @@ pub enum Action {
     ShowFace {
         /// MINIFACE 区编号（`\Face` 的第 1 个实参）。
         id: u32,
+        /// 立绘三槽的 FACE 号（`\Face` 的 arg2/arg3/arg4，`0` = 空槽）。
+        ///
+        /// ⚠ **与 `id` 分属两个段**：`id` 查 `MINIFACE`，这三槽查 `FACE`。
+        /// 实测 18287 次调用：arg1 命中 MINIFACE 17792/17792、
+        /// arg2/3/4 命中 FACE 13499/13499，**跨段错配 0 个**（见 `docs/33` §3.3）。
+        ///
+        /// 槽位顺序就是参数顺序（`sub_427660` case 17 以 `&args[1]` 为基址，
+        /// 即 `a2 + 4*slot`）：`slots[0] → x-160`、`slots[1] → x+0`、`slots[2] → x+160`。
+        ///
+        /// 这里只做「实参原样转写」，**不含任何渲染决定** —— 画在哪由 `modes/adv` 定。
+        slots: [u32; 3],
     },
 
     /// 播放 BGM：`\Bgm(a,b,c,d,e)`。
@@ -54,12 +65,34 @@ pub enum Action {
         arg2: Option<i64>,
     },
 
-    /// 播放音效：`\Se(a,b,c,id)`。
+    /// 播放音效：`\Se(slot, a, b, id)`。
+    ///
+    /// 语义已由伪 C 钉死（`sub_41FD10` @ `0x41FD10`，见 `docs/50`）：
+    /// - `arg1` = **槽号 1..7**，越界**整体跳过**（不是钳位）
+    /// - `arg4` = 音效号，引擎里是 **16 位 WORD**
+    /// - `arg2` / `arg3` 未确认
+    ///
+    /// 同一个槽内是「先停旧的、再放新的」—— 7 个槽就是 7 路并发声道，
+    /// 每个槽独占一路，这是原版的并发模型。
     PlaySe {
-        /// 取**第 4 个实参**的数值：`docs/04` §7.3 记「`\Se` 的 `900`、`027`、`029`
-        /// 对应 `sea_xxxx.wav`」，而实测形状恒为 `1,3,0,012` 这类 4 参形式，
-        /// 变化的是最后一个。前 3 个（`1,3,0`）实测几乎恒定，语义未验证。
+        /// 槽号 1..7。`0` 或 `>7` 表示原版会整体跳过。
+        slot: u8,
+        /// 音效号（取第 4 个实参）。
         id: u32,
+    },
+
+    /// 音效状态切换：`\SeStateChg(slot)`。
+    ///
+    /// ⚠ **它不播放、也不停止任何声音**，只是把第 `slot` 路的
+    /// 「正在播」标志清零（伪 C：`if (n && n <= 7) this[3*n + 203] = 0;`，
+    /// `sub_4209D0` @ `0x4209D0`）。
+    ///
+    /// 那个标志正是 `\Se` 播放成功后写的 `1`。原版**不调用** `CDS::StopWave`，
+    /// 所以实现侧也只能标记空闲、**不能真去停** —— 真停比原版激进。
+    /// 详见 `docs/50` §二。
+    SeStateChg {
+        /// 槽号 1..7。越界忽略。
+        slot: u8,
     },
 
     /// 等待：`\Wait(t)`，单位毫秒。
@@ -137,6 +170,7 @@ impl Action {
             Self::PlayBgm { .. } => "PlayBgm",
             Self::PlayVoice { .. } => "PlayVoice",
             Self::PlaySe { .. } => "PlaySe",
+            Self::SeStateChg { .. } => "SeStateChg",
             Self::Wait { .. } => "Wait",
             Self::Choice { .. } => "Choice",
             Self::SceneChange { .. } => "SceneChange",
@@ -171,10 +205,19 @@ impl fmt::Display for Action {
             Self::Dialogue { speaker, lines } => {
                 write!(f, "Dialogue(speaker={speaker:?}, {} 行)", lines.len())
             }
-            Self::ShowFace { id } => write!(f, "ShowFace({id})"),
+            Self::ShowFace { id, slots } => {
+                // 三槽全空时只报小头像，否则把立绘槽一起打出来 ——
+                // 立绘没出现时，一眼能看出是「脚本没给」还是「我们没画」。
+                if slots == &[0, 0, 0] {
+                    write!(f, "ShowFace({id})")
+                } else {
+                    write!(f, "ShowFace({id};立绘 {},{},{})", slots[0], slots[1], slots[2])
+                }
+            }
             Self::PlayBgm { id } => write!(f, "PlayBgm({id})"),
             Self::PlayVoice { name, arg2 } => write!(f, "PlayVoice({name},{arg2:?})"),
-            Self::PlaySe { id } => write!(f, "PlaySe({id})"),
+            Self::PlaySe { slot, id } => write!(f, "PlaySe(槽{slot},{id})"),
+            Self::SeStateChg { slot } => write!(f, "SeStateChg(槽{slot})"),
             Self::Wait { ms } => write!(f, "Wait({ms}ms)"),
             Self::Choice { options } => write!(f, "Choice({} 项)", options.len()),
             Self::SceneChange { file, target } => match file {
@@ -200,13 +243,17 @@ mod tests {
                 speaker: None,
                 lines: vec![],
             },
-            Action::ShowFace { id: 1 },
+            Action::ShowFace {
+                id: 1,
+                slots: [0, 0, 0],
+            },
             Action::PlayBgm { id: 20 },
             Action::PlayVoice {
                 name: "GAE01002".into(),
                 arg2: Some(3),
             },
-            Action::PlaySe { id: 900 },
+            Action::PlaySe { slot: 1, id: 900 },
+            Action::SeStateChg { slot: 1 },
             Action::Wait { ms: 1000 },
             Action::Choice { options: vec![] },
             Action::SceneChange {
@@ -232,6 +279,9 @@ mod tests {
                 "PlayBgm",
                 "PlayVoice",
                 "PlaySe",
+                // `\SeStateChg` 与 `\Se` 是两个不同指令（`docs/50`）：
+                // 前者只清音效槽状态、不出声，所以必须有独立的 kind。
+                "SeStateChg",
                 "Wait",
                 "Choice",
                 "SceneChange",
@@ -240,8 +290,8 @@ mod tests {
                 "Unknown"
             ]
         );
-        assert!(samples[8].is_exit());
-        assert!(samples[10].is_unknown());
+        assert!(samples[9].is_exit());
+        assert!(samples[11].is_unknown());
         assert_eq!(samples[0].dialogue_line_count(), 0);
     }
 }
