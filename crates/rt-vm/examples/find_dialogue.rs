@@ -50,7 +50,8 @@ fn main() {
                         break;
                     }
                 }
-                Ok(Action::Exit) | Err(_) => break,
+                // `\Exit(n)` 不终止脚本，出口是 `Finished`（`docs/78` §4）
+                Ok(Action::Finished) | Err(_) => break,
                 Ok(_) => {}
             }
         }

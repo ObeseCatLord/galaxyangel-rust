@@ -400,8 +400,58 @@ pub enum Action {
     /// **幂等**：没有定时器时只做位置还原。
     GShakeOff,
 
-    /// 脚本结束：`\Exit(n)`，或文件/场景走到头。
-    Exit,
+    /// 脚本里的 **`\Exit(n)` 指令本身**，`n` 原样保留。
+    ///
+    /// # ⚠ 这个动作**不终止脚本**
+    ///
+    /// 原版 `sub_420460`（`\Exit` 的一级 handler）跑完就直接返回，
+    /// `AdvScene::Update` 的 case 15（`0x42363F`）也只是写一个过渡请求结构，
+    /// **没有任何 halt**；case 的出口 `0x4235D5` 是普通每帧收尾
+    /// （`CGMan::UpdateObjects` + `ret 4`）。所以脚本会继续往下执行。
+    ///
+    /// 数据佐证：全库 107 处 `\exit(`，其中 **21 处**在同一个 `{ }` 块内
+    /// 后面还有指令（`gadat001.pak#150` 的 `\exit(5)` 之后还有整段片尾）。
+    /// 详见 `docs/78-exit参数语义.md` §4。
+    ///
+    /// # `n` 的语义（`docs/78` §1.2、§8）
+    ///
+    /// `n` 由 `0x42363F` 读取 `[adv+0x214]` 后经跳转表 `0x4237A0` 分派，
+    /// 结果是写进 `[save+0x31C].type` 的 **director 类型号** ——
+    /// 即「下一个场景用哪套画面层重建」，不是「退出到哪一层」：
+    ///
+    /// | `n` | director type | 全库出现 |
+    /// |---|---|---|
+    /// | 1 | 5 | 26 次 |
+    /// | 2 | 2 | 25 次 |
+    /// | 3 | 1（与 `n>5`/`n==0` 共用默认分支）| **0 次** |
+    /// | 4 | 8 | 2 次 |
+    /// | 5 | 6 | 54 次 |
+    ///
+    /// `n == 0` 表示**未给参数**（原版 `[adv+0x214]` 初值 0，`dec` 后为 -1，
+    /// 走默认分支 ⇒ type 1）。**不做归一化**：`n>5` 也如实保留，
+    /// 上层自己判断，我们不替原版改写。
+    ///
+    /// [`Action::Finished`] 才是「VM 已经跑完」的哨兵，两者不是一回事。
+    Exit {
+        /// `\Exit` 的第 1 个实参，原样保留。`0` = 未给参数。
+        n: u8,
+    },
+
+    /// **VM 已经跑完、没有更多可执行内容**的哨兵返回值。
+    ///
+    /// 这**不是**脚本里的指令，而是 [`crate::Vm::step`] 在下列情况下返回的：
+    ///
+    /// - 执行器状态已不是 `Running`（已经结束过，或正等上层装载新脚本）；
+    /// - `}/` 或裸 `/` 在调用栈为空时，本条脚本**没有**下一个场景。
+    ///
+    /// # 为什么必须和 [`Action::Exit`] 分开
+    ///
+    /// 改动前两者共用一个 `Action::Exit`，导致「真的遇到了 `\Exit` 指令」
+    /// 与「VM 没东西可跑了」无法区分 —— 前者有真实的 `n`，
+    /// 后者根本没有 `n`。把两种语义塞进一个变体（例如 `Option<u8>`）会让
+    /// 哨兵那一侧的 `n` 成为一个**编造的值**，正是 `docs/01` 事故 7
+    /// 「判据语义混用」的翻版。
+    Finished,
 
     /// 已确认存在、但本 crate 没有专用 [`Action`] 的指令（演出 / 音频状态类）。
     ///
@@ -448,7 +498,8 @@ impl Action {
             Self::GFlash { .. } => "GFlash",
             Self::GShakeStart { .. } => "GShakeStart",
             Self::GShakeOff => "GShakeOff",
-            Self::Exit => "Exit",
+            Self::Exit { .. } => "Exit",
+            Self::Finished => "Finished",
             Self::Other { .. } => "Other",
             Self::Unknown { .. } => "Unknown",
         }
@@ -464,9 +515,25 @@ impl Action {
         matches!(self, Self::GFade { .. })
     }
 
-    /// 是不是 `Exit`。
+    /// 是不是 `\Exit(n)` 指令（**不是**「跑完了」，那是 [`Self::is_finished`]）。
     pub const fn is_exit(&self) -> bool {
-        matches!(self, Self::Exit)
+        matches!(self, Self::Exit { .. })
+    }
+
+    /// 是不是「VM 已经跑完」的哨兵（[`Self::Finished`]）。
+    ///
+    /// 与 [`Self::is_exit`] 的区别见 [`Self::Finished`] 的文档：
+    /// 前者是脚本里的真实指令，后者是执行器状态。
+    pub const fn is_finished(&self) -> bool {
+        matches!(self, Self::Finished)
+    }
+
+    /// `\Exit(n)` 的参数；不是该动作时返回 `None`。
+    pub const fn exit_n(&self) -> Option<u8> {
+        match self {
+            Self::Exit { n } => Some(*n),
+            _ => None,
+        }
     }
 
     /// 是不是 `Unknown`（认不出来的东西）。
@@ -560,7 +627,8 @@ impl fmt::Display for Action {
                 ..
             } => write!(f, "GShakeStart({amp_x},{amp_y},周期{period}×100ms)"),
             Self::GShakeOff => f.write_str("GShakeOff"),
-            Self::Exit => f.write_str("Exit"),
+            Self::Exit { n } => write!(f, "Exit({n})"),
+            Self::Finished => f.write_str("Finished"),
             Self::Other { name, args } => write!(f, "Other({name},{})", args.len()),
             Self::Unknown { name, args } => write!(f, "Unknown({name:?},{})", args.len()),
         }
@@ -628,7 +696,8 @@ mod tests {
                 arg3_x10: Some(5),
             },
             Action::GShakeOff,
-            Action::Exit,
+            Action::Exit { n: 1 },
+            Action::Finished,
             Action::Other {
                 name: "RATSHOW".into(),
                 args: vec!["1".into()],
@@ -662,12 +731,18 @@ mod tests {
                 "GShakeStart",
                 "GShakeOff",
                 "Exit",
+                "Finished",
                 "Other",
                 "Unknown"
             ]
         );
         assert!(samples[15].is_exit());
-        assert!(samples[17].is_unknown());
+        assert!(!samples[15].is_finished(), "\\Exit 指令不是「跑完了」哨兵");
+        assert!(samples[16].is_finished());
+        assert!(!samples[16].is_exit(), "Finished 哨兵不是 \\Exit 指令");
+        assert_eq!(samples[15].exit_n(), Some(1));
+        assert_eq!(samples[16].exit_n(), None);
+        assert!(samples[18].is_unknown());
         assert_eq!(samples[0].dialogue_line_count(), 0);
 
         // 阻塞语义：只有 `\gFade` 是阻塞的（`\gCut` 必须不是）。

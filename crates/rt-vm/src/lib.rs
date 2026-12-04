@@ -66,7 +66,10 @@
 //!     other => panic!("应当是对白，实际 {other:?}"),
 //! }
 //! assert_eq!(vm.var("w001"), 1);
-//! assert!(matches!(vm.step().unwrap(), Action::Exit));
+//! // `\Exit(0)` 不终止脚本（`docs/78` §4），它只是一条普通指令，
+//! // 带出参数后继续跑；跑到 `}` 才由 `Finished` 收尾。
+//! assert!(matches!(vm.step().unwrap(), Action::Exit { n: 0 }));
+//! assert!(matches!(vm.step().unwrap(), Action::Finished));
 //! ```
 
 #![forbid(unsafe_code)]

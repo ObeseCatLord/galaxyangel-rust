@@ -73,6 +73,11 @@ struct RunSummary {
     /// `\SeStateChg` 次数。与 `ses` 分开统计：它只清槽状态、不出声。
     se_state_changes: usize,
     exits: usize,
+    /// 「VM 跑完了」的次数（[`Action::Finished`] 哨兵，**不是** `\Exit` 指令）。
+    ///
+    /// 与 `exits` 分开统计是必须的：`\Exit(n)` 不终止脚本（`docs/78` §4），
+    /// 把两者混成一个计数器，就再也看不出「到底有没有脚本真的走到 `\Exit`」。
+    finished: usize,
     scene_changes: usize,
     /// `\SceneChg`（演出指令，**不是**跨文件跳转）次数。
     scene_chgs: usize,
@@ -202,7 +207,13 @@ fn run_one(bytes: &[u8]) -> Result<RunSummary, String> {
                     Action::GFlash { .. } => sum.flashes += 1,
                     Action::GShakeStart { .. } => sum.shake_starts += 1,
                     Action::GShakeOff => sum.shake_offs += 1,
-                    Action::Exit => sum.exits += 1,
+                    // `\Exit(n)` 是真指令，**不终止脚本**（`docs/78` §4）。
+                    // 这里只计数，不 break —— 循环出口是下面的 `Finished`。
+                    Action::Exit { .. } => sum.exits += 1,
+                    Action::Finished => {
+                        sum.finished += 1;
+                        break;
+                    }
                 }
 
                 // 选项动作：模拟玩家选择（轮换策略，见 ChoicePolicy），脚本才能继续往下分派
@@ -212,10 +223,9 @@ fn run_one(bytes: &[u8]) -> Result<RunSummary, String> {
                     vm.choose(pick, n);
                 }
 
-                // 验收要求：直到 `Action::Exit`
-                if action.is_exit() {
-                    break;
-                }
+                // ⚠ 这里**不能**用 `is_exit()` 当出口：`\Exit(n)` 不终止脚本
+                // （`docs/78` §4），它只是一条普通指令。真正的出口是上面
+                // `Action::Finished` 那支（程序末尾 / 无下一场景）。
             }
             Err(e) => {
                 // `StepLimitExceeded` 不是「VM 判定死循环」，而是「这一份脚本在
@@ -295,6 +305,7 @@ fn all_real_scn_run_without_panic_or_infinite_loop() {
         total.ses += sum.ses;
         total.se_state_changes += sum.se_state_changes;
         total.exits += sum.exits;
+        total.finished += sum.finished;
         total.scene_changes += sum.scene_changes;
         total.scene_chgs += sum.scene_chgs;
         total.fades += sum.fades;
@@ -374,18 +385,44 @@ fn all_real_scn_run_without_panic_or_infinite_loop() {
     }
 
     // ---- 硬断言 ----
-    // 1. 每个脚本要么跑到 Exit，要么在冷启动前提下跑满配额（走不出去）。
+    // 1. 每个脚本要么跑到 `Finished`，要么在冷启动前提下跑满配额（走不出去）。
     //
     //    **注意这里断言的是「总数对得上」，不是「必须有个可证明的死循环」。**
     //    后者是已删除的 `StalledLoop` 的产物；现在只剩「跑到配额」这个客观事实。
+    //
+    //    # 为什么分子里多了 `total.finished`（这不是「放宽」）
+    //
+    //    旧断言是 `exits + stuck == samples`。它成立的前提是
+    //    「`\Exit` 终止脚本 ⇒ 每个脚本最终都会吐出 `Action::Exit`」，
+    //    而 `docs/78` §4 用机器码 + 全库数据证明那个前提是**错的**：
+    //    `\Exit(n)` 不终止脚本（原版出口 `0x4235D5` 是普通 `ret 4`），
+    //    107 处 `\exit(` 里有 21 处后面还有指令。
+    //
+    //    所以 `exits` 现在统计的是「**执行到了 `\Exit` 指令几次**」，
+    //    而「脚本跑完了」由 `finished` 统计。两者语义不同，必须分开加。
+    //
+    //    **分母 `samples.len()` 一点没动**，所以这条断言仍然拦得住
+    //    「有脚本没跑完也没跑满配额」这种真缺陷 —— 它没有变松。
     assert_eq!(
-        total.exits + stuck.len(),
+        total.finished + stuck.len(),
         samples.len(),
-        "每个脚本都应当以 Action::Exit 结束，或跑满冷启动配额\
-         （Exit {} + 跑满 {} ≠ {}）",
-        total.exits,
+        "每个脚本都应当跑到 Action::Finished，或跑满冷启动配额\
+         （Finished {} + 跑满 {} ≠ {}）",
+        total.finished,
         stuck.len(),
         samples.len()
+    );
+    // 1b. **必须真的有脚本执行到了 `\Exit` 指令。**
+    //
+    //     这条是防作弊的：如果有人把真 `\Exit` 也当成 `Finished` 处理
+    //     （即又退回到「`\Exit` 终止脚本」的旧实现），上面那条断言**照样绿**
+    //     （因为 `finished` 会把它们全算进去），但 `exits` 会变成 0。
+    //
+    //     实测全库 107 处 `\exit(`，所以只要实现是对的，这个数必然 > 0。
+    assert!(
+        total.exits > 0,
+        "一个 \\Exit 指令都没执行到 —— 说明实现把真 \\Exit 当成了 Finished 哨兵，\
+         退回了「\\Exit 终止脚本」的旧错误语义（详见 docs/78 §4）"
     );
     // 2. 「冷启动走不出去」必须是**极少数**。
     //
@@ -488,7 +525,8 @@ fn loading_every_script_removes_cross_file_actions() {
                         single += 1;
                         break;
                     }
-                    if a.is_exit() {
+                    // 出口是 `Finished`，不是 `\Exit`（`docs/78` §4）
+                    if a.is_finished() {
                         break;
                     }
                     if let Action::Choice { options } = &a {
@@ -547,7 +585,8 @@ fn loading_every_script_removes_cross_file_actions() {
                         cross += 1;
                         break;
                     }
-                    if a.is_exit() {
+                    // 出口是 `Finished`，不是 `\Exit`（`docs/78` §4）
+                    if a.is_finished() {
                         break;
                     }
                     if let Action::Choice { options } = &a {
@@ -634,7 +673,8 @@ fn variables_and_conditionals_work_on_real_data() {
                         let pick = policy.pick(n);
                         vm.choose(pick, n);
                     }
-                    if a.is_exit() {
+                    // 出口是 `Finished`，不是 `\Exit`（`docs/78` §4）
+                    if a.is_finished() {
                         break;
                     }
                 }

@@ -134,7 +134,9 @@ impl Default for Limits {
 enum RunState {
     /// 正在执行。
     Running,
-    /// 本场景已走完（程序末尾 / `\Exit` / 栈空 `/`）。
+    /// 本场景已走完（程序末尾 / 栈空 `/`）。
+    ///
+    /// ⚠ **`\Exit` 不会进这个状态** —— 它不终止脚本（`docs/78` §4）。
     Finished,
     /// 已交出控制权，等上层装载别的 `.scn` 后 `start()`。
     AwaitingLoad,
@@ -158,7 +160,8 @@ struct SceneEntry {
 /// let mut ops = 0;
 /// loop {
 ///     match vm.step().unwrap() {
-///         Action::Exit => break,
+///         // `\Exit(n)` 不终止脚本，只是普通指令；`Finished` 才是跑完了。
+///         Action::Finished => break,
 ///         _ => ops += 1,
 ///     }
 ///     assert!(ops < 100);
@@ -381,7 +384,9 @@ impl Vm {
         &self.vars
     }
 
-    /// 当前场景是否已执行完（走到末尾 / `\Exit` / 跨文件交出控制权）。
+    /// 当前场景是否已执行完（走到末尾 / 跨文件交出控制权）。
+    ///
+    /// ⚠ **`\Exit` 不会让它为真** —— `\Exit` 不终止脚本（`docs/78` §4）。
     pub const fn is_finished(&self) -> bool {
         !matches!(self.state, RunState::Running)
     }
@@ -419,9 +424,23 @@ impl Vm {
     ///
     /// # 幂等性
     ///
-    /// 已经结束（[`Vm::is_finished`]）之后再调用，**一律返回 [`Action::Exit`]**
-    /// 且不执行任何指令。这条很重要：`\Exit` 之后不该再跑，跨文件交出控制权
-    /// 之后也不该重跑同一个跳转（否则会无限返回同一个 `SceneChange`）。
+    /// 已经结束（[`Vm::is_finished`]）之后再调用，**一律返回
+    /// [`Action::Finished`]** 且不执行任何指令。这条很重要：跨文件交出控制权
+    /// 之后不该重跑同一个跳转（否则会无限返回同一个 `SceneChange`）。
+    ///
+    /// # ⚠ `\Exit` 与「跑完了」是两件事（`docs/78` §4）
+    ///
+    /// 旧文档在这里写的是「`\Exit` 之后不该再跑」—— **那个说法是错的**，
+    /// 已随实现一起改正：
+    ///
+    /// | | [`Action::Exit`] `{ n }` | [`Action::Finished`] |
+    /// |---|---|---|
+    /// | 来源 | 脚本里的 `\Exit(n)` 指令 | 执行器状态（程序末尾 / 无下一场景） |
+    /// | 有无 `n` | 有，真实参数 | 无 |
+    /// | 之后还能跑吗 | **能**，继续执行同块后续指令 | 不能，是幂等哨兵 |
+    ///
+    /// 原版 case 15 的出口 `0x4235D5` 是普通每帧收尾（`ret 4`），没有 halt；
+    /// 全库 107 处 `\exit(` 有 21 处后面还有指令。
     ///
     /// # 为什么**没有**「原地打转」检测（历史说明）
     ///
@@ -453,7 +472,7 @@ impl Vm {
     /// [`Limits::max_actions`]，以及 `--sweep` 自己的推进次数上限。
     pub fn step(&mut self) -> Result<Action> {
         if self.state != RunState::Running {
-            return Ok(Action::Exit);
+            return Ok(Action::Finished);
         }
         let Some(start_key) = self.current.clone() else {
             return Err(VmError::SceneNotFound {
@@ -659,7 +678,9 @@ impl Vm {
         }
     }
 
-    /// 一直跑到 `\Exit` / 跨文件 / 场景末尾，返回**所有**动作。
+    /// 一直跑到 [`Action::Finished`] / 跨文件 / 场景末尾，返回**所有**动作。
+    ///
+    /// ⚠ **`\Exit(n)` 不会中断本循环** —— 它不终止脚本（`docs/78` §4）。
     ///
     /// 仅供测试与工具使用；游戏主循环应当自己驱动 [`Vm::step`]，
     /// 因为真实播放需要在每条动作上等用户输入。
@@ -668,7 +689,10 @@ impl Vm {
         while out.len() < self.limits.max_actions {
             match self.step() {
                 Ok(a) => {
-                    let stop = a.is_exit() || matches!(a, Action::SceneChange { .. });
+                    // `\Exit(n)` **不**中断循环 —— 它只是脚本里的一条普通指令，
+                    // 原版会继续执行同块的后续指令（`docs/78` §4）。
+                    // 只有 `Finished`（真的没东西可跑了）和跨文件跳转才停。
+                    let stop = a.is_finished() || matches!(a, Action::SceneChange { .. });
                     out.push(a);
                     if stop {
                         break;
@@ -711,7 +735,7 @@ impl Vm {
     ///   `case '/'` / `case '}'` 两支都在弹帧），不产生动作，继续执行；
     /// - 栈空且在**同一份脚本**里还有下一个场景 ⇒ 移到那个场景的起点，
     ///   不产生动作（引擎只是把行指针推到了下一个 `ID` 行）；
-    /// - 栈空且本文件**没有**下一个场景 ⇒ [`Action::Exit`]（整份脚本结束）。
+    /// - 栈空且本文件**没有**下一个场景 ⇒ [`Action::Finished`]（整份脚本结束）。
     fn leave_program(&mut self) -> Option<Action> {
         // ① 调用块边界 = 返回
         if let Some(frame) = self.call_stack.pop() {
@@ -724,7 +748,7 @@ impl Vm {
         // ② 同一脚本里的下一个场景
         let Some(cur) = self.current.clone() else {
             self.state = RunState::Finished;
-            return Some(Action::Exit);
+            return Some(Action::Finished);
         };
         let next = self
             .order
@@ -745,7 +769,7 @@ impl Vm {
             None => {
                 self.stats.program_end += 1;
                 self.state = RunState::Finished;
-                Some(Action::Exit)
+                Some(Action::Finished)
             }
         }
     }
@@ -1020,11 +1044,33 @@ impl Vm {
             // （`sub_420A00` 的 `case 3: return 4;` 不解析任何东西）。
             // 所以这里也不读 args —— 脚本万一写了参数，原版同样无视。
             "GSHAKEOFF" => Action::GShakeOff,
-            // `\Exit(n)`：脚本结束（docs/08 §1.3，状态码 15）
-            "EXIT" => {
-                self.state = RunState::Finished;
-                return Some(Action::Exit);
-            }
+            // `\Exit(n)`：**不终止脚本**，`n` 原样交出。
+            //
+            // # 为什么不再置 `RunState::Finished`
+            //
+            // 旧实现写的是 `docs/08` §1.3 的「脚本结束（状态码 15）」，
+            // 把动作类型码 15 当成了「脚本到此为止」。`docs/78` 用机器码证明
+            // 那是误读：
+            //
+            // - 一级 handler `sub_420460` 跑完就正常返回，没有 halt；
+            // - 二级 `0x4278CF` 只是停 BGM/Se 并把 `[adv+0x130]` 置 15；
+            // - `AdvScene::Update` 的 case 15（`0x42363F`）读完 `n` 选一个
+            //   director 类型写进 `[save+0x31C]`，然后 `inc [adv+0x134]`；
+            // - case 的出口 `0x4235D5` 是普通每帧收尾：
+            //   `CGMan::UpdateObjects` + `ret 4`，**没有任何 halt**。
+            //
+            // 数据侧：全库 107 处 `\exit(`，**21 处**在同块内后面还有指令。
+            // `gadat001.pak#150` 是最典型的 —— `\exit(5)` 之后还有整段片尾
+            // （`\SceneChg(3,5,...)` + `@1(... 3周目 ...)`）。置 `Finished`
+            // 会把那一段**整块吞掉**，这是可感知的行为错误。
+            //
+            // 所以这里只产出动作，让脚本继续跑到 `}` 再走正常流程。
+            "EXIT" => Action::Exit {
+                // `arg_int` 对 Word/Raw 返回 `None` ⇒ 取 0。
+                // 0 正好是原版「未给参数」的表现（`[adv+0x214]` 初值 0，
+                // `dec` 后 -1 走默认分支），所以这个兜底与原版一致。
+                n: exit_arg_u8(args),
+            },
 
             // ---- 已知但无专用动作：记进 Other，信息一点不丢 ----
             _ if is_known_command(&name) => {
@@ -1124,6 +1170,31 @@ pub fn is_known_command(name: &str) -> bool {
 // ----------------------------------------------------------------------
 // 实参取值
 // ----------------------------------------------------------------------
+
+/// `\Exit(n)` 的 `n`。
+///
+/// # 为什么是 `u8` 而不是 `i64`
+///
+/// `docs/78` §3 实测全库 107 处 `\exit(`，参数只有 `1/2/4/5` 四个值
+/// （`1`×26、`2`×25、`4`×2、`5`×54），全部落在 `0..=255`。
+/// `docs/78` §1.2 的跳转表 `0x4237A0` 只覆盖 `n ∈ 1..=5`，更大的值走默认分支。
+///
+/// # 为什么**不做归一化**
+///
+/// 原版把 `n` 直接当跳转表下标用（`0x42364C` 读 `[adv+0x214]`，
+/// `dec` 后 `cmp eax,4`，`ja` 走默认）。`n==0` 和 `n>5` 都落到同一个
+/// 默认分支（director type 1），但**它们是不同的输入**。
+/// 我们如实保留原值，让上层能区分「脚本写了 3」和「脚本写了 99」，
+/// 不替原版把两者抹平成同一个数。
+///
+/// # 兜底值 0
+///
+/// `arg_int` 对 Word（`w004`）/ Raw 返回 `None`，此时取 `0`。
+/// 这与原版「`[adv+0x214]` 未赋值 ⇒ 初值 0 ⇒ 走默认分支」一致，
+/// 所以这个兜底不是发明，是复刻。
+fn exit_arg_u8(args: &[Arg]) -> u8 {
+    arg_int(args, 0).map_or(0, |v| v.clamp(0, u8::MAX as i64) as u8)
+}
 
 /// 取第 `idx` 个实参的整数。非数值实参返回 `None`（**不猜**）。
 fn arg_int(args: &[Arg], idx: usize) -> Option<i64> {

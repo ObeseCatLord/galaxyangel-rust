@@ -38,12 +38,15 @@ fn cond(expr: &str, body: &str) -> String {
 }
 
 /// 跑到结束，收集所有动作。
+///
+/// **注意用 [`Action::Finished`] 作终止条件**，不是 `Exit` ——
+/// `\Exit(n)` 不终止脚本（`docs/78` §4），只当普通指令收集。
 fn run_all(vm: &mut Vm) -> Vec<Action> {
     let mut out = Vec::new();
     for _ in 0..10_000 {
         match vm.step().expect("step 出错") {
-            Action::Exit => {
-                out.push(Action::Exit);
+            f @ Action::Finished => {
+                out.push(f);
                 break;
             }
             other => out.push(other),
@@ -117,12 +120,14 @@ fn goto_backwards_forms_a_loop_that_terminates_via_condition() {
 
 #[test]
 fn call_pushes_frame_and_slash_returns() {
+    // 主体用裸 `/` 收尾（栈空 ⇒ 场景结束）。**不能用 `\Exit` 当终止符**：
+    // `\Exit(n)` 不终止脚本（`docs/78` §4），它会继续落进下面的 `:L0001` 定义区。
     let mut vm = vm_of(
         "IDS0001:{\r\n\
          @1(\r\n调用前\r\n@@)\r\n\
          <L0001\r\n\
          @1(\r\n调用后\r\n@@)\r\n\
-         \\Exit(0)\r\n\
+         /\r\n\
          :L0001\r\n\
          @1(\r\n子程序里\r\n@@)\r\n\
          /\r\n\
@@ -150,16 +155,17 @@ fn call_pushes_frame_and_slash_returns() {
     assert_eq!(vm.stats().calls, 1);
     assert_eq!(vm.stats().returns, 1);
 
-    assert!(matches!(vm.step().unwrap(), Action::Exit));
+    assert!(matches!(vm.step().unwrap(), Action::Finished));
 }
 
 #[test]
 fn nested_calls_return_in_lifo_order() {
+    // 同上：主体用裸 `/` 收尾，不用 `\Exit` 当终止符（`docs/78` §4）。
     let mut vm = vm_of(
         "IDS0001:{\r\n\
          <L0001\r\n\
          @1(\r\n顶层\r\n@@)\r\n\
-         \\Exit(0)\r\n\
+         /\r\n\
          :L0001\r\n\
          @1(\r\n一层\r\n@@)\r\n\
          <L0002\r\n\
@@ -224,7 +230,7 @@ fn call_depth_limit_is_enforced_without_panic() {
 
     let err = loop {
         match vm.step() {
-            Ok(Action::Exit) => panic!("不该正常结束"),
+            Ok(Action::Finished) => panic!("不该正常结束"),
             Ok(_) => continue,
             Err(e) => break e,
         }
@@ -501,7 +507,7 @@ fn cross_file_jump_becomes_scene_change_when_target_not_loaded() {
     }
     assert!(vm.is_awaiting_load());
     // 交出控制权后不得再执行（否则会无限返回同一个 SceneChange）
-    assert_eq!(vm.step().unwrap(), Action::Exit);
+    assert_eq!(vm.step().unwrap(), Action::Finished);
 }
 
 #[test]
@@ -979,9 +985,9 @@ fn start_clears_call_stack_but_keeps_variables() {
 fn empty_scene_ends_immediately() {
     let mut vm = vm_of("IDS0001:{\r\n}/\r\n");
     vm.start("IDS0001").unwrap();
-    assert_eq!(vm.step().unwrap(), Action::Exit);
-    // 幂等：再调还是 Exit
-    assert_eq!(vm.step().unwrap(), Action::Exit);
+    assert_eq!(vm.step().unwrap(), Action::Finished);
+    // 幂等：再调还是 Finished
+    assert_eq!(vm.step().unwrap(), Action::Finished);
 }
 
 #[test]
@@ -1342,9 +1348,182 @@ fn visual_commands_do_not_fall_into_other() {
             "GFlash",
             "GShakeStart",
             "GShakeOff",
-            "Exit"
+            "Exit",
+            // `\Exit(0)` 不终止脚本（`docs/78` §4），跑完 `}` 才收哨兵。
+            // 这一条是**行为证据**，不是为了让测试好过而补的：
+            // 若这里不再出现 `Finished`，说明 `\Exit` 又被当成终止符了。
+            "Finished"
         ],
         "六条画面指令必须各自成为专用动作，不许退化成 Other"
     );
     assert_eq!(vm.stats().others, 0, "不该有任何一条落到 Other");
+    // 而且它必须是**真 `\Exit` 指令**，不是哨兵冒充的
+    assert!(
+        acts.iter().any(|a| a.is_exit()),
+        "`\\Exit(0)` 必须产出 Action::Exit{{n:0}}"
+    );
+}
+
+// ----------------------------------------------------------------------
+// 9. `\Exit(n)` 的参数语义与「不终止脚本」
+//
+// 全部依据 `docs/78-exit参数语义.md`：
+//   - §1.2   `0x42363F` 读 `[adv+0x214]`，经跳转表 `0x4237A0` 分派五种 director
+//   - §4     `\Exit` **不终止脚本**（出口 `0x4235D5` 是普通 `ret 4`，无 halt）
+//   - §3     指令名大小写不敏感（`0x4A0960` 折叠 A-Z），全库 107 处里
+//            大写 `\Exit` 仅 13 处、小写 `\exit` 94 处
+// ----------------------------------------------------------------------
+
+#[test]
+fn exit_carries_its_parameter_n() {
+    // 单一值：`\Exit(5)` 必须原样交出 5，不许被丢掉
+    let mut vm = vm_of("IDS0001:{\r\n\\Exit(5)\r\n}/\r\n");
+    vm.start("IDS0001").unwrap();
+    match vm.step().unwrap() {
+        Action::Exit { n } => assert_eq!(n, 5, "`\\Exit(5)` 的 n 必须是 5"),
+        other => panic!("应当是 Exit{{n:5}}，实际 {other:?}"),
+    }
+}
+
+#[test]
+fn exit_parameter_takes_all_observed_values() {
+    // 全库实测的四个值（`docs/78` §3）：1×26、2×25、4×2、5×54。
+    // 每一个都必须**逐个**取出来，不能有任何两个被压成同一个数。
+    for n in [1u8, 2, 4, 5] {
+        let src = format!("IDS0001:{{\r\n\\Exit({n})\r\n}}/\r\n");
+        let mut vm = vm_of(&src);
+        vm.start("IDS0001").unwrap();
+        match vm.step().unwrap() {
+            Action::Exit { n: got } => {
+                assert_eq!(got, n, "`\\Exit({n})` 应解析出 n={n}，实际 {got}")
+            }
+            other => panic!("`\\Exit({n})` 应当是 Exit，实际 {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn exit_does_not_terminate_the_script() {
+    // ★ 本组最重要的回归测试。
+    //
+    // 原版 `\Exit` 跑完就返回，没有 halt；数据侧全库 107 处 `\exit(`
+    // 有 21 处后面还有指令（`docs/78` §4）。旧实现置 `RunState::Finished`
+    // 会把那一段**整块吞掉**。
+    let mut vm = vm_of(
+        "IDS0001:{\r\n\
+         \\Exit(5)\r\n\
+         @1(\r\nExit 之后还要说的话\r\n@@)\r\n\
+         w001 = 42\r\n\
+         }/\r\n",
+    );
+    vm.start("IDS0001").unwrap();
+
+    // 第 1 步：拿到 Exit 动作
+    match vm.step().unwrap() {
+        Action::Exit { n } => assert_eq!(n, 5),
+        other => panic!("应当是 Exit{{n:5}}，实际 {other:?}"),
+    }
+
+    // 第 2 步：**脚本必须继续跑**，产出后面的对白
+    match vm.step().unwrap() {
+        Action::Dialogue { lines, .. } => assert_eq!(lines, vec!["Exit 之后还要说的话".to_string()]),
+        other => panic!("`\\Exit` 之后应当继续执行对白，实际 {other:?}"),
+    }
+
+    // 第 3 步：后面的赋值也必须生效
+    assert!(matches!(vm.step().unwrap(), Action::Finished));
+    assert_eq!(vm.var("w001"), 42, "`\\Exit` 之后的赋值必须真的执行");
+}
+
+#[test]
+fn exit_inside_conditional_block_lets_the_block_finish() {
+    // 真实形态（`gadat001.pak#150` 那类）：`\exit` 在 `{ }` **内部**，
+    // 块后面还有指令。「块内中途退出」不等于「脚本结束」。
+    let mut vm = vm_of(
+        "IDS0001:{\r\n\
+         [\r\n\
+         w001 == 0\r\n\
+         ]{\r\n\
+         \\Exit(2)\r\n\
+         }\r\n\
+         @1(\r\n块之后\r\n@@)\r\n\
+         }/\r\n",
+    );
+    vm.start("IDS0001").unwrap();
+
+    match vm.step().unwrap() {
+        Action::Exit { n } => assert_eq!(n, 2, "条件块里的 `\\Exit(2)` 也该带出 2"),
+        other => panic!("应当是 Exit{{n:2}}，实际 {other:?}"),
+    }
+    match vm.step().unwrap() {
+        Action::Dialogue { lines, .. } => assert_eq!(lines, vec!["块之后".to_string()]),
+        other => panic!("条件块关闭后应当继续执行，实际 {other:?}"),
+    }
+}
+
+#[test]
+fn exit_name_is_case_insensitive() {
+    // `docs/78` §3：名字匹配走 `0x4A0960`，它把 A-Z 折成 a-z 再比。
+    // 全库实例以**小写 `\exit` 为主**（94 处），大写 `\Exit` 只有 13 处 ——
+    // 只认大写会漏掉 88% 的调用点。
+    for name in ["Exit", "exit", "EXIT", "eXiT"] {
+        let src = format!("IDS0001:{{\r\n\\{name}(4)\r\n}}/\r\n");
+        let mut vm = vm_of(&src);
+        vm.start("IDS0001").unwrap();
+        match vm.step().unwrap() {
+            Action::Exit { n } => assert_eq!(n, 4, "`\\{name}(4)` 的 n 必须是 4"),
+            other => panic!("`\\{name}(4)` 应当被识别成 Exit，实际 {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn exit_without_argument_defaults_to_zero() {
+    // `docs/78` §1.2：原版 `[adv+0x214]` 未赋值时初值 0，`dec` 后 -1
+    // 走默认分支。所以 `\Exit` 不给参数 ⇔ n = 0，**不 panic、不归一化**。
+    let mut vm = vm_of("IDS0001:{\r\n\\Exit\r\n}/\r\n");
+    vm.start("IDS0001").unwrap();
+    match vm.step().unwrap() {
+        Action::Exit { n } => assert_eq!(n, 0, "无参数时 n 应为 0"),
+        other => panic!("应当是 Exit{{n:0}}，实际 {other:?}"),
+    }
+
+    // 显式写 0 与省略参数必须**取值相同**（都是 0）
+    let mut vm = vm_of("IDS0001:{\r\n\\Exit(0)\r\n}/\r\n");
+    vm.start("IDS0001").unwrap();
+    match vm.step().unwrap() {
+        Action::Exit { n } => assert_eq!(n, 0),
+        other => panic!("应当是 Exit{{n:0}}，实际 {other:?}"),
+    }
+}
+
+#[test]
+fn exit_out_of_range_is_kept_verbatim() {
+    // 不归一化：原版把 n 当下标，`n>5` 走默认分支，但**输入值仍是原值**。
+    // 若我们把它改写成 3（默认分支对应的那个），就再也看不出脚本写了什么。
+    for n in [0u8, 3, 6, 99, 255] {
+        let src = format!("IDS0001:{{\r\n\\Exit({n})\r\n}}/\r\n");
+        let mut vm = vm_of(&src);
+        vm.start("IDS0001").unwrap();
+        match vm.step().unwrap() {
+            Action::Exit { n: got } => {
+                assert_eq!(got, n, "`\\Exit({n})` 必须原样保留，实际 {got}")
+            }
+            other => panic!("应当是 Exit，实际 {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn finished_sentinel_is_not_an_exit_action() {
+    // 两种语义必须分得开：`Finished` 没有 n，`Exit{n}` 有 n。
+    let mut vm = vm_of("IDS0001:{\r\n}/\r\n");
+    vm.start("IDS0001").unwrap();
+
+    let a = vm.step().unwrap();
+    assert!(a.is_finished(), "空场景应当给出 Finished，实际 {a:?}");
+    assert!(!a.is_exit(), "Finished 不能冒充 Exit，否则 n 无从谈起");
+    assert_eq!(a.exit_n(), None, "Finished 没有 n");
+    assert_eq!(a.kind(), "Finished");
+    assert_eq!(a.to_string(), "Finished");
 }

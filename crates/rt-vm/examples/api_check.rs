@@ -33,7 +33,8 @@ fn main() {
             // 3. 回填选项
             vm.choose(0, options.len());
         }
-        if action.is_exit() {
+        // `\Exit(n)` 不终止脚本，出口是 `Finished`（`docs/78` §4）
+        if action.is_finished() {
             break;
         }
     }
