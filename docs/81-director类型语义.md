@@ -736,7 +736,6 @@ type 2 才是独立的：`0x3ACC` + `0x4164D0`。
    → 这一项不影响 §3 的结论（`TITLE`/`EYECATCH` 的段名读取在
    `vtable[1]` 实现里是自洽的），但**影响「每帧何时切画面」的实现细节**。
 7. ★ **`#121`（`w004 = 0`）到底走 `TITLE` 还是 `TINY`。**
-   卡点：`w004=0` 不写 `+0x3C`（§3.4.1），而 `+0x3C` **没有任何清零路径**（§3.4.3），
    所以结果取决于跑到 `#121` 时 `+0x3C` 的历史累积值。
    → `#291` 不受影响（`w004 ≥ 1` 必置位 ⇒ 必走 `TITLE`，不依赖初值）。
 8. ★ **`[save+0x308]+0x3C` 的初值（新存档时是否为 0）。** —— 这是 §8.7 的前提。
@@ -772,6 +771,25 @@ type 2 才是独立的：`0x3ACC` + `0x4164D0`。
     **未确认。** 附带发现：相邻的 `+0x25A0` 同样无写点（只有 `0x428883` 一处读，
     且与 `[esi+0x259C]` 配对比较，看起来是**鼠标/坐标**，不是 payload）。
     → 这使**路 B 的成本高于我原先估计**，§8.1 已按实情调整。
+
+11. ★ **入口 ②（`0x40529C`）的调用者未找到。**
+    它既无 `e8` 直接调用者，地址也不在任何 `.rdata` 指针表里（§11.3）。
+    可能通过 `call [reg+disp]` 动态派发，或是某 vtable 槽的内联副本。
+    **未确认。** 但不影响 §11 的结论 —— 「它会 `call 0x405C70`」是字节确证的。
+    → 下一步：扫 `call [reg+0x??]` 形式的间接调用，或从
+    `0x4D36C0` 那张 46 槽 vtable 逐个比对函数体。
+
+12. ★ **`0x4D43DC` 的 20 条「模式名→值」表的确切用途。**
+    §8.2 已确证：`0x41B240` 查它、唯一调用方是 `0x4054FE`（入口 ② 的
+    `ENTRY` 键解析）。但「这张表代表游戏模式还是别的枚举」**未确认**。
+    已知它的值与 director type 冲突（`eyecatch=5` vs type5=ADV）。
+    → 下一步：查 `BASE` 段 `ENTRY` 键的**实际数据值**（是 `title`？`adv`？），
+    再对照 `0x4D43DC` 表反推它期望的是什么编号。
+
+13. ★ **`ENTRY` 键在真实数据里存的是什么、`BASE` 段配置长什么样。**
+    入口 ② 依赖它决定首个 director。**本轮未查数据侧**（只查了代码侧）。
+    → 下一步：复用 `_dump_sections.py` 的方法 dump `BASE` 段，
+    看 `ENTRY` 的值域是否落在 20 条表的名字里。
 
 ---
 
@@ -1031,7 +1049,192 @@ n=5  0x423676  xor eax,eax
 
 ---
 
-## 11. 复现脚本（都在 `target/`）
+## 11. ★ 进入 director 的全部入口（对实现有直接价值）
+
+**关键前提已穷举干净：`0x405C70` 是唯一的 director 创建函数**
+（它按 `[req+0]` 的 type 走 18 路跳转表 `0x4061BC` 建对象，见 §6）。
+
+所以「进入 director 的入口」≡「**谁调用 `0x405C70`**」。
+用字节模式扫全 `.text` 的 `e8 rel32`（`target/_entrances.py`）：
+
+```
+call 0x405C70 的全部站点（恰好 2 处）：
+  0x00404CD9      ← 入口 ①（\Exit 路径）
+  0x00405517      ← 入口 ②（ENTRY 键路径）
+```
+
+**没有第三处。** 两个入口都在 `0x404xxx`..`0x405xxx` 这一片，且**上游没有直接
+`e8` 调用者** —— 说明它们都是**通过 vtable 间接调用**的（见 §11.3）。
+
+---
+
+### 11.1 入口 ①：`\Exit` 驱动（消费 pending 请求）
+
+函数入口 **`0x404B20`**（在 AdvScene vtable `0x4D36C0` 的 **`[+0xA0]`** 槽里，
+即第 41 个槽 —— 见 §11.3）。
+
+```asm
+00404B20  sub  esp, 0x14
+00404B27  mov  edi, ecx                 ; this = AdvScene
+00404B29  xor  ebp, ebp                 ; ebp = 0
+00404B2B  mov  ecx, [edi+0x31c]         ; ★ 请求结构基址
+00404B31  lea  eax, [edi+0x31c]
+00404B37  cmp  ecx, ebp
+00404B39  jne  0x404CAA                 ; ★ req != 0 → 走「消费」分支
+00404B3F  test byte [edi+0x344], 1      ; ★ pending 标志 bit0
+00404B46  je   0x404C84                 ; 未 pending → 什么都不做
+00404B4C  cmp  dword [edi+0x314], ebp
+00404B52  je   0x404C84
+...
+; ---- 消费分支 0x404CAA ----
+00404CAA  mov  ecx, eax                 ; eax = &req
+00404CAC  mov  edx, [ecx]               ; req[0] = type
+00404CAE  mov  [esp+0x14], edx          ; → 复制到栈上临时结构
+00404CB2  mov  edx, [ecx+4]
+00404CB5  mov  [esp+0x18], edx
+00404CB9  mov  edx, [ecx+8]
+00404CBC  mov  [esp+0x1c], edx
+00404CC0  lea  edx, [esp+0x14]
+00404CC4  mov  ecx, [ecx+0xc]            ; req[0xC] = payload
+00404CC7  push edx                      ; ← 参数：栈上的 req 副本
+00404CC8  mov  [esp+0x24], ecx
+00404CCC  mov  ecx, edi
+00404CCE  mov  dword [eax], ebp         ; ★ 清空原 req[0]
+00404CD0  mov  dword [eax+4], ebp
+00404CD3  mov  dword [eax+8], ebp
+00404CD6  mov  dword [eax+0xc], ebp     ; ★ 清空原 req[3]
+00404CD9  call 0x405C70                 ; ★★ 创建 director
+00404CDE  cmp  eax, ebp
+00404CE0  jne  0x404CF1
+00404CE2  mov  ecx, [esp+0x28]
+00404CE6  mov  eax, [edi]
+00404CE8  push ecx
+00404CE9  mov  ecx, edi
+00404CEB  call dword [eax+0x94]         ; 失败回调（AdvScene vtable[+0x94]）
+```
+
+**语义**：每帧检查 `[adv+0x31C]` 是否有非空请求结构（由 `\Exit` 的
+`0x4237A0` 分派 + `0x423694` 填充，见 §10）；有则**复制→清空→建对象**。
+
+> **这就是 `\Exit(n)` 的落地机制**：`\Exit` 只负责**填请求结构**，
+> 真正建 director 是 `0x404B20` 在**下一帧**做的。
+> ⇒ 实现上「`\Exit` 立即切模式」是错的，应该是「置位 → 下一帧生效」。
+
+---
+
+### 11.2 入口 ②：`ENTRY` 键驱动（启动时决定首个模式）
+
+函数体 **`0x40529C` .. `0x405539`**（`ret` 在 `0x405539`）。
+**这个函数一眼看上去像两段，实际是一个函数** —— 我用 `ret` 边界确认过。
+
+```asm
+; ---- 第一段：读 PARAM 段 ----
+0040529C  mov  eax, [0x4D3668]         ; "BLANK"
+004052A1  mov  ecx, [ebp+0x340]
+004052B5  call [0x4D32F0]              ; CIdxRead::impl_GetStrFromKey
+...
+004053DB  mov  eax, [0x4D3640]         ; ★ "PARAM"  段名
+004053E7  call [0x4D3314]              ; OpenSection("PARAM")
+004053F1  mov  ecx, [0x4D3658]         ; ★ "NUM_HEROINES" 键名
+004053FE  call [0x4D32F8]              ; GetIntFromKey
+00405404  mov  ebx, eax
+00405406  test ebx, ebx
+00405408  jne  0x40540F
+0040540A  mov  ebx, 5                  ; ★ 读不到 → 默认 5
+;
+; ---- 第二段：检查 pending 标志 ----
+00405496  mov  cl, byte [ebp+0x344]    ; ★ 同一个 pending 标志
+0040549C  xor  edi, edi
+004054A0  test cl, 1
+004054A3  jne  0x405590                ; 已 pending → 走另一分支（不覆盖）
+;
+; ---- 第三段：ENTRY 键 → 解析成 type ----
+004054A9  mov  ecx, [ebp+0x340]
+004054AF  lea  esi, [ebp+0x31C]        ; ★ req 结构
+004054BA  mov  dword [esi], 8          ; ★★ 先硬编码 type = 8
+004054C0  mov  [ebp+0x320], eax        ; =1
+004054C6  mov  [ebp+0x324], eax        ; =1
+004054CC  mov  edx, [0x4D3634]         ; ★ "BASE"  段名
+004054D3  call [0x4D3314]              ; OpenSection("BASE")
+004054D9  test eax, eax
+004054DB  je   0x405514                ; 打不开 → 保留 type=8
+004054DD  mov  edx, [0x4D3654]         ; ★ "ENTRY" 键名
+004054F3  call [0x4D32F0]              ; GetStrFromKey("ENTRY") → 字符串
+004054F9  cmp  eax, edi
+004054FB  je   0x405514                ; 没有该键 → 保留 type=8
+004054FD  push eax
+004054FE  call 0x41B240                ; ★★ 字符串 → 值（20 条表查表，§8.2）
+00405503  add  esp, 4
+00405506  cmp  eax, edi
+00405508  je   0x40550E
+0040550A  mov  [esi], eax              ; ★★ 用解析结果覆盖 type
+0040550C  jmp  0x405514
+0040550E  mov  dword [esi], 8          ; 查不到 → 兜底 type=8
+;
+; ---- 建对象 ----
+00405514  push esi                     ; ← 参数：req 结构
+00405515  mov  ecx, ebp
+00405517  call 0x405C70                ; ★★ 创建 director
+0040551C  mov  dword [esi], edi        ; 清空 req
+0040551E  mov  [esi+4], edi
+00405521  mov  [esi+8], edi
+00405524  mov  [esi+0xC], edi
+00405539  ret
+```
+
+**语义**：启动/初始化时，从 `BASE` 段读 `ENTRY` 键（一个**字符串**），
+用 `0x41B240` 查 20 条表转成 type，**读不到就默认 type = 8（标题画面）**。
+
+> **★★ 这条对实现极重要：游戏默认从标题画面启动。**
+> `ENTRY` 键缺失 → `type 8` → `TITLE`/`TINY`。
+> 这与 §3 的 `n=4` 走的是**同一个 director 类型**，但**入口完全不同**。
+
+---
+
+### 11.3 两个入口的调用方式：都是虚函数
+
+两个入口函数**都没有任何 `e8` 直接调用者**（`target/_entrances3.py` 全库扫描）。
+它们的地址出现在指针表里：
+
+```
+0x404B20  →  出现在 0x4D3760（= AdvScene vtable 0x4D36C0 的 [+0xA0] 槽）
+0x40529C  →  未在 .rdata 指针表中找到（见下方说明）
+```
+
+`0x4D36C0` 是一张 **46 槽**的大 vtable（AdvScene 基类），此前 `docs/81` 里
+`0x4D387C` 是它的子集/另一视角。槽位含 `0x403C30`（`0x403CCB` 那处释放函数的所在区）。
+
+> ⚠ **入口 ② 的调用者未找到**：`0x40529C` 不在指针表、也无人 `e8` 调用。
+> 可能它是 `0x4D36C0` vtable 中某槽的**内联副本**，或通过
+> `call [reg+disp]` 动态调用。**标为未确认（§8.12）**，
+> 但**不影响结论** —— 因为「它会调 `0x405C70`」这一点是字节确证的。
+
+---
+
+### 11.4 结论表：三条进入 director 的路径
+
+| # | 入口 | 触发者 | type 来源 | 默认/兜底 |
+|---|---|---|---|---|
+| **①** | `0x404B20`（`0x404CD9`）| `\Exit(n)` 填 `[adv+0x31C]` 请求结构 | `n` → `0x4237A0` → `0x423694` 填 `req[0]` | 无（必须有请求）|
+| **②** | `0x40529C`（`0x405517`）| 启动/初始化 | `BASE` 段 `ENTRY` 键的字符串 → `0x41B240` 查表 | **`type 8`（标题画面）** |
+| **③** | —— | **不存在** | —— | —— |
+
+**⇒ 只有两个入口，没有第三条。**（`0x41B240` 的唯一调用方是 `0x4054FE`，
+而 `0x4054FE` 只在入口 ② 里 —— 所以 20 条表也只被入口 ② 使用。）
+
+> **对实现的两条硬要求：**
+> 1. **不能只做 `\Exit(4)`** —— 启动时会走入口 ②，`ENTRY` 缺失时默认进
+>    **type 8（标题）**。若只实现 `\Exit`，游戏启动就会卡住。
+> 2. **`\Exit` 的生效时机是下一帧**，不是立即 —— 它只填请求结构，
+>    由 `0x404B20` 消费。见 §11.1 的「复制→清空→建对象」流程。
+
+---
+
+---
+
+## 12. 复现脚本（都在 `target/`）
+
+### 12.1 基础脚本
 
 | 脚本 | 作用 |
 |---|---|
@@ -1039,7 +1242,7 @@ n=5  0x423676  xor eax,eax
 | `target/_dir_strict.py` | **严格切割构造函数**（切到第一个 ret）+ 提取 vtable + 全局扫描带标签的 vtable |
 | `target/_vt_ctx.py` | dump 某个 vtable **前面一整片指针池**，ASCII/SJIS 双解码 |
 | `target/_pool_refs.py` | **统计 type 6/8 池槽位的代码引用次数**（判断「紧邻」还是「真被用」）|
-| `target/_pool5_refs.py` | 同上，针对 **type 5（ADV_BGM）的 16 个槽位** |
+| `target/_pool5_refs.py` | 同上，针对 **type 5 的 16 个槽位** |
 | `target/_dir_strings.py` | 提取每个 ctor 里 push 的字符串常量（仅 type 8 命中 `ddraw.dll`/`dciman32.dll`）|
 | `target/_exit4_locate.py` | 定位全库 `\exit(4)` 的 pak 条目 / 场景 ID / 上下文 |
 | `target/_section_names.py` | 全库搜资源段名，确认它们是真实数据 |
@@ -1048,7 +1251,7 @@ n=5  0x423676  xor eax,eax
 | `target/_slot_callers.py` | 扫 `call [reg]` / `call [reg+4]`（过于宽泛，未用于结论）|
 | `target/_dir_name.py` / `_dir_map2.py` / `_dir_use.py` / `_label_refs.py` | 中间尝试（有失步/误判，保留供对照）|
 
-### 11.1 v2 新增脚本（本轮）
+### 12.2 v2/v3 新增脚本
 
 | 脚本 | 作用 |
 |---|---|
@@ -1063,6 +1266,10 @@ n=5  0x423676  xor eax,eax
 | `target/_table_verify.py` / `_table_vs_type.py` | ★ 解出 `0x4D43DC` 的 20 条「模式名→值」表 |
 | `target/_who_is_40ED86.py` | 查 `0x40ED86` 是否在 vtable / 有无直接 call（**都不在**）|
 | `target/_resolve_conflict.py` | ★ **归属判定**：把引用点地址与 vtable 槽函数区间比对，推翻 §4 的 `ADV_BGM` |
+| `target/_entrances.py` | ★ **穷举谁 call `0x405C70`**（结果：恰好 2 处）|
+| `target/_entrances2.py` | 展开两个入口的前置逻辑（req 来源、ENTRY 解析）|
+| `target/_entrances3.py` / `_entrances4.py` | 找函数起点、判定入口是否虚函数（指针表命中）|
+| `target/_entrances5.py` / `_entrances6.py` | 两入口语义对比、入口② 的函数边界（`ret` @ `0x405539`）|
 
 > **★ 标注的是本轮方法论上有复用价值的探针**，尤其是
 > `_resolve_conflict.py`（归属判定）和 `_bytepattern.py`（空集穷举）——
