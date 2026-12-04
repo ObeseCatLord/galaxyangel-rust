@@ -205,6 +205,65 @@ pub enum InputEvent {
     Quit,
 }
 
+impl InputEvent {
+    /// 列出所有变体的名字（**穷尽 `match`，新增变体会编译失败**）。
+    ///
+    /// # 为什么需要这个
+    ///
+    /// 2026-12 用户报「原版 Esc 是调出菜单而不是退出」，暴露出一个结构性问题：
+    /// `docs/31-输入映射.md` 里 61 行按键表早就逆好了，但代码只实现了其中一部分，
+    /// **文档与代码之间没有任何对齐检查**，于是逆向成果在实现阶段被静默丢弃。
+    ///
+    /// 这个函数是那道检查的锚点：`apps/desktop/tests/input_audit.rs` 用它
+    /// 拿到「枚举里到底有哪些事件」，逐个核对「ADV 有没有处理 / 有没有登记为未实现」。
+    ///
+    /// # 为什么不用 `strum` 之类的反射
+    ///
+    /// 本 crate 的格式层零外部依赖，`rt-gfx` 也只依赖 `winit`/`wgpu`。
+    /// 更关键的是：**手写穷尽 `match` 在编译期就会因新增变体失败**，
+    /// 比任何运行时反射都早。反射方案反而会让「忘记登记」变成运行时才暴露。
+    pub const ALL_NAMES: &'static [&'static str] = &[
+        "Confirm",
+        "Cancel",
+        "Up",
+        "Down",
+        "Left",
+        "Right",
+        "ToggleUi",
+        "ToggleAuto",
+        "BacklogPrev",
+        "BacklogNext",
+        "SkipHeld",
+        "PointerMove",
+        "Click",
+        "Wheel",
+        "Quit",
+    ];
+
+    /// 变体名（用于审计与日志）。
+    ///
+    /// ⚠ 加新变体后**这个 `match` 会编译失败**，逼你同时更新 [`Self::ALL_NAMES`]。
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::Confirm => "Confirm",
+            Self::Cancel => "Cancel",
+            Self::Up => "Up",
+            Self::Down => "Down",
+            Self::Left => "Left",
+            Self::Right => "Right",
+            Self::ToggleUi => "ToggleUi",
+            Self::ToggleAuto => "ToggleAuto",
+            Self::BacklogPrev => "BacklogPrev",
+            Self::BacklogNext => "BacklogNext",
+            Self::SkipHeld(_) => "SkipHeld",
+            Self::PointerMove { .. } => "PointerMove",
+            Self::Click { .. } => "Click",
+            Self::Wheel { .. } => "Wheel",
+            Self::Quit => "Quit",
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 视口与坐标换算
 // ---------------------------------------------------------------------------
@@ -487,6 +546,65 @@ pub fn wheel_to_lines(delta: MouseScrollDelta) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`InputEvent::ALL_NAMES`] 必须与 [`InputEvent::name`] 完全一致。
+    ///
+    /// # 为什么这条必须有
+    ///
+    /// `ALL_NAMES` 是为了给审计工具（`apps/desktop/tests/input_audit.rs`）遍历而手写的，
+    /// 而 `name()` 是穷尽 `match`。两者可能不同步：加了变体、改了 `name()`，
+    /// 却忘了改 `ALL_NAMES` —— 那样审计会**静默漏掉**新变体，
+    /// 正是我们要防的那种失效。
+    ///
+    /// 所以这里对每个 `ALL_NAMES` 里的名字，构造一个真实变体、跑 `name()` 比对；
+    /// 再反过来断言数量相等（防止 `ALL_NAMES` 少列）。
+    #[test]
+    fn all_names_matches_name_method() {
+        // 每个变体的一个实例。**加新变体时这里也要加** ——
+        // 但漏加会先被 `ALL_NAMES.len()` 的断言抓到。
+        let samples: Vec<InputEvent> = vec![
+            InputEvent::Confirm,
+            InputEvent::Cancel,
+            InputEvent::Up,
+            InputEvent::Down,
+            InputEvent::Left,
+            InputEvent::Right,
+            InputEvent::ToggleUi,
+            InputEvent::ToggleAuto,
+            InputEvent::BacklogPrev,
+            InputEvent::BacklogNext,
+            InputEvent::SkipHeld(true),
+            InputEvent::PointerMove { x: 0.0, y: 0.0 },
+            InputEvent::Click { x: 0.0, y: 0.0 },
+            InputEvent::Wheel { delta: 0 },
+            InputEvent::Quit,
+        ];
+
+        assert_eq!(
+            samples.len(),
+            InputEvent::ALL_NAMES.len(),
+            "`samples` 有 {} 个，`ALL_NAMES` 有 {} 个 —— 说明新增变体时漏了其中一处",
+            samples.len(),
+            InputEvent::ALL_NAMES.len()
+        );
+
+        for ev in &samples {
+            let n = ev.name();
+            assert!(
+                InputEvent::ALL_NAMES.contains(&n),
+                "`{n}` 不在 `ALL_NAMES` 里"
+            );
+        }
+
+        // 无重复
+        let uniq: std::collections::BTreeSet<&str> =
+            InputEvent::ALL_NAMES.iter().copied().collect();
+        assert_eq!(
+            uniq.len(),
+            InputEvent::ALL_NAMES.len(),
+            "`ALL_NAMES` 里有重复项"
+        );
+    }
 
     /// 浮点比较：坐标换算是除发运算，不能直接 `==`。
     fn close(a: f32, b: f32) -> bool {

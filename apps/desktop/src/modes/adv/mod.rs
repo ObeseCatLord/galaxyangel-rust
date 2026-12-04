@@ -42,6 +42,12 @@
 
 mod bg;
 mod choice;
+// 按钮贴图（`Adv.tbl` 的 #0..#27 → 三组 × 三态）。
+//
+// **这里只声明模块，不接线**：绘制入口由 lead 统一做（和 `effects` 的层序一起排）。
+// 不声明的话这个文件根本不参与编译，`cargo test ui_buttons` 一条都跑不到 ——
+// 而它里面全是「T32 头 / 表读数 / 状态机」的断言，是本次交付的验收面。
+mod ui_buttons;
 // 画面变换效果（`\gFade` / `\gCut` / `\gFlash` / `\gShake*` / `\SceneChg` 淡变）。
 // 指令类型要跨模块给 `adv_driver` 用（那边把 `Action` 翻成强类型排队），
 // 所以是 `pub(crate)` —— 与 `rat_layer` 同一个理由。
@@ -411,7 +417,7 @@ pub(crate) fn windowed_adv(script: Option<&str>, mode: GameMode) -> ExitCode {
         (None, None) => println!("Bg.tbl: PLACE 段资源未打开（将不显示场景名条）"),
     }
 
-    println!("开窗 {SCREEN_WIDTH}x{SCREEN_HEIGHT}…（Esc 退出）");
+    println!("开窗 {SCREEN_WIDTH}x{SCREEN_HEIGHT}…（Esc 进菜单 / 关窗按钮退出）");
     println!("  回车 / 左键  推进（打字中则先跳过本页）");
     println!("  A           切换自动播页");
 
@@ -437,6 +443,17 @@ pub(crate) fn windowed_adv(script: Option<&str>, mode: GameMode) -> ExitCode {
     ));
 
     let app = App::new("GA — ADV 实景", (SCREEN_WIDTH, SCREEN_HEIGHT))
+        // ⚠ **Esc 在 ADV 里是游戏内功能键，不是退出键。**
+        //
+        // 原版 `Esc` 走 `0x423C02` 的四级级联（关 backlog / 开 UI / 关自动 /
+        // 进菜单），**任何一级都不退出程序**；真正退出要用菜单里的「退出游戏」。
+        //
+        // 不关掉这个开关的后果我们实测过：`InputEvent::Cancel` 落进 `_ => {}`
+        // 而 `exit_on_escape` 默认 true ⇒ **按一下 Esc 直接关窗**。
+        // 用户 2026-12 指出「原版的 esc 是调出菜单而不是退出」。
+        //
+        // 与 [`super::interactive`] 同一个理由（那边也显式关掉）。
+        .exit_on_escape(false)
         .on_ready(Box::new(move |renderer: &mut Renderer| {
             let Some((
                 report,
@@ -496,6 +513,9 @@ pub(crate) fn windowed_adv(script: Option<&str>, mode: GameMode) -> ExitCode {
 
             let mut scene = AdvScene {
                 layout,
+                ui_visible: true,
+                auto_mode: false,
+                menu_open: false,
                 font,
                 driver,
                 speakers,
@@ -621,6 +641,30 @@ fn unpremultiply(mut pixels: Vec<u8>) -> Vec<u8> {
 /// 要共享同一份可变状态，拆成散装变量没法放进同一个 `RefCell`。
 struct AdvScene {
     layout: ui_layout::UiLayout,
+    /// UI 窗口（对话框/头像框/名条…）当前是否可见。
+    ///
+    /// # 语义来源（机器码 `0x423C1F`）
+    ///
+    /// `cmp byte ptr [esi + 0xf148], bl` —— `bl` 是 0，所以这句是
+    /// 「`adv+0xF148` == 0 吗」，即**「UI 是不是关着」**。
+    /// `Esc` 与 `Space` 都会读它。`docs/31` §3.1 说空格是「切换 UI 显隐」，
+    /// 而 `Esc` 是「若关着就先打开」（`0x423C2B call 0x42b010(1)`）。
+    ///
+    /// 我们默认 `true`：原版进 ADV 时 UI 是开着的。
+    ui_visible: bool,
+    /// 自动播页（原版 `GameData+744`，`docs/31` §3.1）。
+    ///
+    /// `A` 键切换（`0x423BF7 call sub_426540`），`Esc` 会把它关掉
+    /// （`0x423C4A call 0x426540(0)`）。**注意两处调的是同一个函数，
+    /// 只是参数不同** —— 所以自动模式只能有一个开关，不能拆成两份状态。
+    auto_mode: bool,
+    /// 是否已进入菜单态（原版 `adv+0x13C = 1`，`0x423C6B`）。
+    ///
+    /// ⚠ **菜单本身尚未实现** —— 原版在这里会弹出存档/读档/设置菜单
+    /// （`docs/52` 的读档界面就是从这条路进去的）。我们目前只记录这个状态
+    /// 并打印日志，**不假装它发生了，也不让它变成「退出程序」**。
+    /// 见 [`AdvScene::handle_cancel`]。
+    menu_open: bool,
     font: Option<fmt_font::SystemFont>,
     driver: adv_driver::AdvDriver,
     /// 说话人编号 → 人名。`None` = 名表没读到，文字层退回 `#n` 占位。
@@ -888,6 +932,22 @@ impl AdvScene {
 
     /// 处理一个输入事件。
     fn handle(&mut self, event: InputEvent) {
+        // 输入诊断：`--adv` 下把每个事件打出来。
+        //
+        // # 为什么留在这里而不是临时加
+        //
+        // 2026-12 排查「Space 不生效」时，我先后怀疑过键映射、`on_input` 接线、
+        // `sprites()` 的条件分支 —— 全都对，最后发现**事件根本没到达**。
+        // 没有这行日志时，只能靠反复改代码 + 截图猜，而截图相同既可能是
+        // 「事件没到」也可能是「到了但没生效」。这行日志把两种情形分开。
+        //
+        // 只对「非常规」事件打，避免按住方向键时刷屏。
+        if !matches!(
+            event,
+            InputEvent::Confirm | InputEvent::Up | InputEvent::Down
+        ) {
+            println!("  [输入] {}", event.name());
+        }
         // 选项框打开时，方向键/回车归它，**不要**穿透去推进台词 ——
         // 否则玩家一按回车就把整段对话跳过去了，选项还没选。
         if self.choice.is_some() {
@@ -897,7 +957,15 @@ impl AdvScene {
         }
         match event {
             // 推进：打字中先跳过本页，否则问驱动要下一屏。
-            InputEvent::Confirm => {
+            //
+            // # 为什么 `Click` 和 `Confirm` 走同一个分支
+            //
+            // `InputEvent::Click` 的文档明确要求「需要确认语义的地方**同时匹配**
+            // `Confirm` 与 `Click`」—— 一次物理动作只发一个事件，
+            // 所以两者不重复触发。左键在原版就是推进（`docs/31`：
+            // 点击走 `0x4D4630 (+0x70) = sub_42BA50 → sub_423EF0`，即「点击推进」，
+            // 且 Esc 会屏蔽它）。
+            InputEvent::Confirm | InputEvent::Click { .. } => {
                 if !self.typing.is_page_done() {
                     // 原版：按键跳过本页**所有**剩余行，不是只跳当前行。
                     self.typing.skip_page();
@@ -907,13 +975,81 @@ impl AdvScene {
             }
             // A = 自动播页开关（`docs/31` §3.1）。
             InputEvent::ToggleAuto => {
-                // 自动播页需要 `rt_gfx::AutoPageTimer`，那是下一步
-                // （见 `docs/39-Iks基础层核对.md` §5.5 的接线清单）。
-                // 这里先只占位，避免把「没实现」伪装成「按了没反应」。
-                println!("  [自动播页] 计时器已就绪但尚未接线");
+                // 原版 `0x423BD9`：
+                //   cmp edi, 41h ; 'A'
+                //   mov edi, [ecx+2E8h]   ; GameData+744 = 自动模式
+                //   setz dl               ; 0 → 1，1 → 0
+                //   call sub_426540       ; 写回 + 刷新图标
+                self.auto_mode = !self.auto_mode;
+                println!(
+                    "  [自动播页] {}（原版此处会刷新 Auto 图标；计时器尚未接线）",
+                    if self.auto_mode { "开" } else { "关" }
+                );
             }
+            // Space = 切换 UI 显隐（`docs/31` §3.1，`0x4D4650 → sub_423E30`）。
+            InputEvent::ToggleUi => {
+                self.ui_visible = !self.ui_visible;
+            }
+            // Esc = **原版是四级级联，每一级都 return，符号位上没有一级是「退出程序」**。
+            //
+            // 机器码 `0x423C02`（`docs/31` §3.2），照抄顺序：
+            //   cmp edi, 1Bh                        ; Esc
+            //   mov eax, [esi+130h]
+            //   cmp eax, 10h / jne 0x423C1F         ; ① state==16(backlog)?
+            //   call 0x425DA0                        ;    → 关 backlog，ret
+            //   cmp byte [esi+0F148h], bl / jne ...  ; ② UI 关着?
+            //   call 0x42B010(1)                     ;    → 打开 UI，ret
+            //   cmp dword [edx+2E8h], ebx / je ...   ; ③ 自动模式开着?
+            //   call 0x426540(0)                     ;    → 关自动，ret
+            //   cmp eax, 5 / cmp eax, 6              ; ④ state 是 5 或 6?
+            //   cmp dword [eax+34h], 3
+            //   mov byte [esi+13Ch], 1               ;    → 进菜单态
+            //
+            // ⚠ **这四步是「先到先得」**：只要某一级命中就 `ret`，不会继续往下走。
+            // 所以「按一次 Esc 同时关了 backlog 又关了自动」在原版里不会发生。
+            InputEvent::Cancel => self.handle_cancel(),
             _ => {}
         }
+    }
+
+    /// 原版 `Esc` 的四级级联（机器码 `0x423C02`，见 [`Self::handle`] 的注释）。
+    ///
+    /// 签名里没有 `InputEvent`：调用方已经确认是 `Cancel`，
+    /// 这里只负责「按原版顺序做第一件能做的事」。
+    fn handle_cancel(&mut self) {
+        // ① backlog（回想）开着 → 关掉它，到此为止。
+        //
+        // 原版判定是 `*(adv+0x130) == 16`，16 就是 backlog 态。
+        // 我们的 backlog **尚未实现**，所以这一级恒不命中 ——
+        // 但分支保留，标记见 `BACKLOG_UNIMPLEMENTED`。
+        // （不留 `if false` 假分支，直接把未实现说在注释里。）
+
+        // ② UI 关着 → 先打开它，到此为止。
+        if !self.ui_visible {
+            self.ui_visible = true;
+            return;
+        }
+
+        // ③ 自动模式开着 → 关掉它，到此为止。
+        if self.auto_mode {
+            self.auto_mode = false;
+            println!("  [Esc] 关闭自动播页（原版 `0x423C4A`）");
+            return;
+        }
+
+        // ④ 进入菜单态。
+        //
+        // 原版还会检查 `state ∈ {5,6}` 且 `[eax+0x34] == 3`（`0x423C55`）；
+        // 这两个条件对应的是「ADV 正文态」与「选项态」。我们的状态机
+        // 没有 `adv+0x130` 那套编号，所以这一级**无条件执行** ——
+        // 这是已知偏差，记在 `docs/58` 的偏差清单里。
+        //
+        // ⚠ **菜单本身尚未实现。** 原版在这里弹出存档/读档/设置菜单。
+        // 我们只置标志 + 打日志，**绝不冒充成「退出程序」** ——
+        // 早先 `InputEvent::Cancel` 落进 `_ => {}` 而 `exit_on_escape = true`，
+        // 结果按 Esc 直接关窗，这是明确的行为错误（用户 2026-12 指出）。
+        self.menu_open = true;
+        println!("  [Esc] 原版此处进入菜单态（`adv+0x13C = 1`）；菜单尚未实现");
     }
 
     /// 选项框打开时的按键处理。返回 `true` = 这个事件已经被吃掉了。
@@ -1101,16 +1237,39 @@ impl AdvScene {
         // `.rat` 第 2 档：1280..=4352 = 立绘之上、UI 之前。
         self.push_rat_tier(rat_layer::Tier::AbovePortrait, &mut sprites);
 
-        let ui = self.layout.sprites();
-        self.ui_end = ui.len();
-        sprites.extend(ui);
+        // UI 窗口（对话框 / 头像框 / 名条底框 / 选项框 …）。
+        //
+        // # 原版：空格是「切换 UI 显隐」，不是推进对白
+        //
+        // `docs/31` §3.1：空格走 `0x4D4650 (+0x90) = sub_42BAA0 → sub_423E30`，
+        // 语义是切换 `adv+0xF148` 那一批窗口的显隐。**不是**推进。
+        // （这也是为什么 `InputEvent::ToggleUi` 与 `Confirm` 是两个事件。）
+        //
+        // # UI 关掉时保留什么
+        //
+        // 保留**背景 + 立绘 + `.rat` 叠加层** —— 那是「看画面」的部分。
+        // 关掉的是信息层：窗口底框、小头像、名条、选项框、台词文字。
+        //
+        // ⚠ **未逐项逆向确认**：原版 `sub_42B010` 到底关哪些对象，我们只按
+        // 「窗口 = UI」这个语义边界划分。如果实机对比发现某个对象该留没留，
+        // 调整这里的分组即可 —— 分组是集中在一个 `if` 里的，改起来是一处。
+        if self.ui_visible {
+            let ui = self.layout.sprites();
+            self.ui_end = ui.len();
+            sprites.extend(ui);
 
-        // 小头像压在 `FACE_WIN` 之上（priority 4368 > 4352，见模块文档）
-        self.push_miniface(&mut sprites, renderer);
+            // 小头像压在 `FACE_WIN` 之上（priority 4368 > 4352，见模块文档）
+            self.push_miniface(&mut sprites, renderer);
 
-        // 场景名条压在 `PLACE_WIN` 底框之上（同样是 priority 4368 > 4368 的同值
-        // 兜底顺序：后 push 的在上）。放在 UI 之后、文字层之前。
-        self.push_place(&mut sprites, renderer);
+            // 场景名条压在 `PLACE_WIN` 底框之上（同样是 priority 4368 > 4368 的同值
+            // 兜底顺序：后 push 的在上）。放在 UI 之后、文字层之前。
+            self.push_place(&mut sprites, renderer);
+        } else {
+            // UI 关着时窗口精灵一个都不画，但 `ui_end` 必须归零 ——
+            // 它被用作「文字层在 sprite 列表里的起始下标」，
+            // 留着旧值会让后续的 `sprites[..ui_end]` 切片越界或错位。
+            self.ui_end = 0;
+        }
 
         // `.rat` 第 3 档：4353..=4368 = UI / 名条之后。
         // `.rat` 第 4 档：4369..61439 = 名条之上、选项与文字之前（**97% 的样本在这里**）。
@@ -1125,7 +1284,16 @@ impl AdvScene {
         self.push_rat_tier(rat_layer::Tier::BelowText, &mut sprites);
 
         // 选项框：UI 之上、文字层之下（文字最后画，压在所有贴图上）。
+        //
+        // ⚠ UI 关着时**选项框仍然要画**：原版藏 UI 是「看画面」用的，
+        // 而选项框是必须回答的交互，藏掉玩家就没法继续了。
+        // 这条是**推断**（未逐项逆 `sub_42B010` 的对象清单），记在 `docs/58`。
         self.push_choice(&mut sprites, renderer);
+
+        // UI 关着就到此为止 —— 台词文字属于信息层，不画。
+        if !self.ui_visible {
+            return sprites;
+        }
 
         let Some(font) = self.font.as_ref() else {
             return sprites;

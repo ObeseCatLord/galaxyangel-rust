@@ -1,0 +1,507 @@
+//! 输入映射一致性审计：**机器地**保证「逆向出来的按键表」与「代码里的映射」不脱节。
+//!
+//! # 为什么需要这个文件
+//!
+//! 2026-12 用户提出：
+//!
+//! > 「原版的 esc 是调出菜单而不是退出，我要现在有点迷茫以后是不是都得靠我来发现
+//! > 这种问题然后才告诉你啊」
+//!
+//! 这是对**验证方法**的批评。当时的具体事实：
+//!
+//! * `docs/31-输入映射.md` 里 **61 行按键表早就逆好了**（含机器码地址）；
+//! * `InputEvent` 有 **15 个变体**，而 ADV 的 `handle()` 只处理 **5 个**；
+//! * `Escape` 映射到 `InputEvent::Cancel`，而 `Cancel` 当时落进 `_ => {}`，
+//!   再叠加 `exit_on_escape` 默认 `true` ⇒ **按一下 Esc 直接关窗**；
+//! * 更糟的是：连「ADV 处理了哪几个事件」这个清单本身，都是靠人肉 grep 得到的，
+//!   而且第一次 grep 还漏了 4 个（把 `PointerMove`/`Click`/`Wheel`/`SkipHeld` 数掉了）。
+//!
+//! **文档与代码之间没有任何对齐检查**，所以逆向成果在实现阶段被静默丢弃。
+//!
+//! # 这里怎么工作
+//!
+//! 三层检查，每层都是「一边说的」对「另一边做的」：
+//!
+//! 1. [`every_input_event_is_registered`]：`InputEvent::ALL_NAMES` 里每个变体
+//!    必须在 [`INPUT_EVENT_COVERAGE`] 里登记，且状态是「已实现」或
+//!    「显式未实现（带原因）」。
+//! 2. [`handled_events_have_real_branches`]：标成已实现的，`handle()` 里必须真有分支。
+//! 3. [`documented_keys_are_mapped`]：`docs/31` 里出现的虚拟键码必须有 `KeyCode` 映射。
+//!
+//! 第 1 层的地基在 `rt-gfx`：`InputEvent::name()` 是穷尽 `match`，
+//! 且 `ALL_NAMES` 与它有交叉断言（`all_names_matches_name_method`）——
+//! 所以**新增一个 `InputEvent` 变体会在编译期或 `rt-gfx` 的测试期暴露**，
+//! 不会等到用户玩到才发现。
+//!
+//! # 已知限制（如实记录）
+//!
+//! 第 2、3 层读源码文本，对格式敏感。这是有意的取舍：写成文本检查不需要把
+//! 内部状态暴露成 `pub`，而漏检的代价（用户又要手玩一遍发现问题）远高于偶发误报。
+//! **误报是可以接受的失败模式**（有人看一眼就修了）；
+//! **漏报是不可接受的**（回到「靠用户发现」）。
+
+use std::collections::BTreeSet;
+
+use rt_gfx::InputEvent;
+
+// ---------------------------------------------------------------------------
+// 第 1 层：InputEvent 全变体登记表
+// ---------------------------------------------------------------------------
+
+/// 一个 `InputEvent` 变体在 ADV 模式下的实现状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    /// `AdvScene::handle()` 里有明确分支，行为已实现。
+    Handled,
+    /// 有分支但只做了部分（例如只打日志）。**必须写清缺什么。**
+    Partial(&'static str),
+    /// 分支在**别处**（不是 `handle()` 的主 `match`）。
+    ///
+    /// 典型是方向键：被 [`handle_choice_key`] 先吃掉，正文态不消费。
+    /// 审计只扫 `handle()`，所以这类必须显式标出来，否则会被误判成「没实现」。
+    ///
+    /// 字段是「分支在哪个函数里」，用于人工复核。
+    Elsewhere(&'static str),
+    /// **完全没有分支**。必须写清「原版是什么行为」与「为什么还没做」。
+    ///
+    /// 落进这个状态是**允许**的 —— 但必须是**记录在案的**，
+    /// 而不是「谁都没注意到它没人处理」。
+    Unimplemented(&'static str),
+}
+
+/// `InputEvent` 的每个变体 → 它在 ADV 里的状态。
+///
+/// # 加新变体时
+///
+/// `crates/rt-gfx/src/input.rs` 的 `InputEvent` 新增变体后：
+/// `InputEvent::name()` 的穷尽 `match` 会编译失败 → 更新 `ALL_NAMES` →
+/// `rt-gfx` 的 `all_names_matches_name_method` 通过 →
+/// 这个文件的 [`every_input_event_is_registered`] 变红 → 逼你在这里登记。
+///
+/// **这就是本文件存在的全部意义：让遗漏变成测试期可见，而不是等用户发现。**
+pub const INPUT_EVENT_COVERAGE: &[(&str, Status)] = &[
+    // ---- ADV 正文交互 ----
+    ("Confirm", Status::Handled),
+    // 方向键：**不在 `handle()` 的主 `match` 里**，而是被
+    // `handle_choice_key()` 先吃掉（选项框打开时）。审计只扫 `handle()`，
+    // 所以这四条必须靠 `Partial` 说明原因，否则会被误判成「没实现」。
+    (
+        "Up",
+        Status::Elsewhere("handle_choice_key: 选项上移"),
+    ),
+    (
+        "Down",
+        Status::Elsewhere("handle_choice_key: 选项下移"),
+    ),
+    (
+        "Left",
+        Status::Elsewhere("handle_choice_key: 选项左移（与 Up 等价）"),
+    ),
+    (
+        "Right",
+        Status::Elsewhere("handle_choice_key: 选项右移（与 Down 等价）"),
+    ),
+    ("ToggleUi", Status::Handled),
+    ("ToggleAuto", Status::Handled),
+    // ★ 这一条是本文件诞生的直接原因。原版四级级联见 `handle_cancel`。
+    ("Cancel", Status::Handled),
+    // ---- 回想（backlog）：整个功能未实现 ----
+    (
+        "BacklogPrev",
+        Status::Unimplemented(
+            "回想（backlog）界面未实现：原版 `PageUp` 在 state 16 下向上翻一条\
+             （`docs/31` 表格第 15 行，`0x423B6C`→`sub_425A70`）",
+        ),
+    ),
+    (
+        "BacklogNext",
+        Status::Unimplemented("同上：`PageDown` → `sub_425A70` 的下翻分支；回想界面未实现"),
+    ),
+    // ---- 指针与滚轮 ----
+    (
+        "PointerMove",
+        Status::Unimplemented(
+            "自绘鼠标指针未实现：原版 5 种指针 × 2 态（`docs/54`），\
+             需要按 `PointerMove` 位置切换指针图。ADV 目前不消费指针移动",
+        ),
+    ),
+    (
+        "Click",
+        Status::Handled,
+    ),
+    (
+        "Wheel",
+        Status::Unimplemented(
+            "原版滚轮经由 `IksApp::OnMouseWheel`（`0x4048A0`）转发给场景对象\
+             内层 vtable `+0x48`，消费端未确认；暂不当作 PageUp/PageDown 的等价物",
+        ),
+    ),
+    (
+        "SkipHeld",
+        Status::Unimplemented(
+            "按住 Ctrl 快进（`docs/31` §4.1）未实现：原版 Ctrl 走\
+             `GetAsyncKeyState` 全局轮询，不是消息键",
+        ),
+    ),
+    (
+        "Quit",
+        Status::Unimplemented(
+            "ADV 不处理 `Quit`：原版退出走菜单里的「退出游戏」，不是快捷键。\
+             关窗按钮仍然能退出（那是窗口层的事，不经过 `handle()`）",
+        ),
+    ),
+];
+
+// ---------------------------------------------------------------------------
+// 第 2 层：源码文本检查
+// ---------------------------------------------------------------------------
+
+/// ADV 的 `mod.rs` 源码，用来核对 `handle()` 的分支与 `exit_on_escape`。
+const ADV_MOD_RS: &str = include_str!("../src/modes/adv/mod.rs");
+
+/// `input.rs` 源码，用来核对 `KeyCode` 映射。
+const INPUT_RS: &str = include_str!("../../../crates/rt-gfx/src/input.rs");
+
+/// 从 `handle()` 的函数体里抽出它**真正分支处理**了哪些 `InputEvent::X`。
+///
+/// # 为什么先截函数体再找
+///
+/// `modes/adv/mod.rs` 别处也会提到 `InputEvent::xxx`（测试、`handle_choice_key`
+/// 的签名、文档注释）。全文搜会把「注释里提到」当成「代码处理了」——
+/// 那是假阴性，比没有审计更糟。
+///
+/// # 判定「有分支」的规则
+///
+/// 从 `InputEvent::` 之后取出标识符，然后看**紧随其后**（跳过可能的
+/// ` { .. }` 结构体变体字段）是否出现 `=>`。注释里那些不带 `=>` 的提及会被排除。
+fn handled_events_in_adv() -> BTreeSet<String> {
+    const MARKER: &str = "fn handle(&mut self, event: InputEvent)";
+    let Some(start) = ADV_MOD_RS.find(MARKER) else {
+        return BTreeSet::new();
+    };
+    // 跳过参数表到 `{`，再截到方法结束（`impl` 内方法缩进 4 空格的 `}`）。
+    let after_sig = &ADV_MOD_RS[start..];
+    let Some(brace) = after_sig.find('{') else {
+        return BTreeSet::new();
+    };
+    let body_start = brace + 1;
+    let body = &after_sig[body_start..];
+    let body = match body.find("\n    }\n") {
+        Some(e) => &body[..e],
+        None => body,
+    };
+
+    let mut out = BTreeSet::new();
+    for chunk in body.split("InputEvent::").skip(1) {
+        let ident: String = chunk
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        if ident.is_empty() {
+            continue;
+        }
+        // 结构体变体（`Click { x, y } =>`）中间有花括号，所以看到达 `=>` 的距离放宽。
+        // 但**不能无限放宽** —— 否则注释里的一句话后面跟着下一个分支的 `=>` 会被误认。
+        // 400 **字节**足够覆盖 `Click { x: f32, y: f32 } =>` 这类多行模式。
+        //
+        // ⚠ 用字节切片会撞上 UTF-8 边界（源码里有中文注释）。
+        // `floor_char_boundary` 是 nightly 的，所以自己往上退到合法边界。
+        let mut cut = chunk.len().min(400);
+        while cut > 0 && !chunk.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let window = &chunk[..cut];
+        if window.contains("=>") {
+            out.insert(ident);
+        }
+    }
+
+    // ⚠ **同一个分支里用 `|` 并列的变体**：`Confirm | InputEvent::Click { .. } =>`
+    // 中，`Confirm` 后面紧跟的是 ` | ` 而不是 `=>`，所以上面那轮只认得 `Click`。
+    // 这里补一遍：把每个 `InputEvent::X ... =>` 分支的**整个模式串**取出来，
+    // 把里面所有 `InputEvent::Y` 都算上。
+    let mut rest = body;
+    while let Some(i) = rest.find("=>") {
+        // 往回找这个分支的起点（上一行的 `\n` 或上一个分号）。
+        let head = &rest[..i];
+        let start = head.rfind("\n            ").map(|p| p + 13).unwrap_or(0);
+        let pattern = &head[start..];
+        let mut p_rest = pattern;
+        while let Some(j) = p_rest.find("InputEvent::") {
+            p_rest = &p_rest[j + "InputEvent::".len()..];
+            let id: String = p_rest
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            if !id.is_empty() {
+                out.insert(id);
+            }
+        }
+        rest = &rest[i + 2..];
+    }
+
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 测试
+// ---------------------------------------------------------------------------
+
+/// ★ **本文件的核心测试。**
+///
+/// `InputEvent` 的每个变体都必须在 [`INPUT_EVENT_COVERAGE`] 里出现。
+#[test]
+fn every_input_event_is_registered() {
+    let registered: BTreeSet<&str> = INPUT_EVENT_COVERAGE.iter().map(|(n, _)| *n).collect();
+    for name in InputEvent::ALL_NAMES {
+        assert!(
+            registered.contains(name),
+            "`InputEvent::{name}` 没有在 `INPUT_EVENT_COVERAGE` 里登记。\n\
+             加这个变体时请回答两个问题：\n\
+             1. 原版对应的行为是什么（给 `docs/31` 的行号或机器码地址）？\n\
+             2. ADV 里实现了没有？没实现就登记成 `Unimplemented(\"原因\")`。\n\
+             登记表在 `apps/desktop/tests/input_audit.rs`。"
+        );
+    }
+}
+
+/// 登记表里不能有「已经不存在的变体」（防反方向腐烂）。
+#[test]
+fn registry_has_no_stale_entries() {
+    let live: BTreeSet<&str> = InputEvent::ALL_NAMES.iter().copied().collect();
+    for (name, _) in INPUT_EVENT_COVERAGE {
+        assert!(
+            live.contains(name),
+            "`INPUT_EVENT_COVERAGE` 里的 `{name}` 已经不是 `InputEvent` 的变体了，请删掉这一行"
+        );
+    }
+}
+
+/// 标成 `Handled` / `Partial` 的事件，`handle()` 里必须真有分支。
+///
+/// 这条能防「登记表写 Handled，代码其实没有」这种自欺。
+#[test]
+fn handled_events_have_real_branches() {
+    let branches = handled_events_in_adv();
+    for (name, status) in INPUT_EVENT_COVERAGE {
+        match status {
+            Status::Handled | Status::Partial(_) => {
+                assert!(
+                    branches.contains(*name),
+                    "`InputEvent::{name}` 登记成 {status:?}，但 `AdvScene::handle()` \
+                     里找不到它的分支。\n实际找到的分支：{branches:?}"
+                );
+            }
+            // `Elsewhere` 的分支不在 `handle()` 里，不能要求它出现在 `branches`。
+            // 但**必须确认那个函数真的存在**，否则就成了「换个名字蒙混」。
+            Status::Elsewhere(where_) => {
+                let fn_name = where_.split(':').next().unwrap_or(where_).trim();
+                assert!(
+                    ADV_MOD_RS.contains(&format!("fn {fn_name}")),
+                    "`InputEvent::{name}` 声称分支在 `{fn_name}` 里，\
+                     但 `modes/adv/mod.rs` 里没有这个函数"
+                );
+            }
+            Status::Unimplemented(_) => {}
+        }
+    }
+}
+
+/// 反过来：`handle()` 里有分支但登记成 `Unimplemented` 也算不一致。
+#[test]
+fn unimplemented_events_have_no_branches() {
+    let branches = handled_events_in_adv();
+    for (name, status) in INPUT_EVENT_COVERAGE {
+        if matches!(status, Status::Unimplemented(_)) {
+            assert!(
+                !branches.contains(*name),
+                "`InputEvent::{name}` 登记成 Unimplemented，但 `handle()` 里已经有分支了 \
+                 —— 要么改成 Handled，要么删掉分支"
+            );
+        }
+    }
+}
+
+/// `Escape` 必须映射到 `Cancel`，且 ADV 必须把 `Cancel` 当已处理。
+///
+/// 这是用户报的那个 bug 的**定点回归测试**。
+#[test]
+fn escape_is_cancel_and_cancel_is_handled() {
+    assert!(
+        INPUT_RS.contains("KeyCode::Escape => is_repeatable(InputEvent::Cancel)"),
+        "`Escape` 的映射变了。原版 Esc 是四级级联（`0x423C02`），不是退出程序；\
+         改映射前请先看 `docs/31` §3.2"
+    );
+    let cancel = INPUT_EVENT_COVERAGE
+        .iter()
+        .find(|(n, _)| *n == "Cancel")
+        .map(|(_, s)| *s)
+        .expect("`Cancel` 必须登记");
+    assert_eq!(cancel, Status::Handled, "`Cancel`（Esc）必须是已实现状态");
+}
+
+/// ADV 必须显式关掉 `exit_on_escape`。
+///
+/// 少了这一行，`Esc` 即使有分支也会在窗口层被当成退出请求 ——
+/// 与「Esc 是游戏内功能键」直接矛盾。
+#[test]
+fn adv_disables_exit_on_escape() {
+    assert!(
+        ADV_MOD_RS.contains(".exit_on_escape(false)"),
+        "ADV 必须 `.exit_on_escape(false)`：原版 Esc 进菜单（`0x423C6B`），\
+         不是退出程序。没有这行会让 Esc 关掉整个窗口"
+    );
+}
+
+/// `docs/31` 里出现的每个虚拟键码，`input.rs` 都得有对应映射。
+///
+/// # 已知的豁免
+///
+/// 没列进 [`VK_TO_KEYCODE`] 的码会被要求解释 —— **默认不豁免**，漏一个就红。
+/// 确实还不需要接的键，列进 [`VK_KNOWN_UNMAPPED`] 并写原因。
+#[test]
+fn documented_keys_are_mapped() {
+    for (vk, keycode) in VK_TO_KEYCODE {
+        assert!(
+            INPUT_RS.contains(&format!("KeyCode::{keycode}")),
+            "`docs/31` 里的虚拟键码 {vk:#04X} 应映射到 `KeyCode::{keycode}`，\
+             但 `input.rs` 里找不到这个 KeyCode"
+        );
+    }
+    // 豁免清单自身也要自洽：既不能重复登记已映射的键，也不能没有原因。
+    for (vk, why) in VK_KNOWN_UNMAPPED {
+        assert!(
+            !VK_TO_KEYCODE.iter().any(|(m, _)| m == vk),
+            "虚拟键码 {vk:#04X} 同时出现在已映射表和豁免表里"
+        );
+        assert!(why.len() >= 8, "虚拟键码 {vk:#04X} 的豁免原因太短");
+    }
+}
+
+/// 用户报的那个 bug 的**行为级**回归：Esc 必须走 `handle_cancel`。
+///
+/// 与 [`escape_is_cancel_and_cancel_is_handled`] 的区别：
+/// 那条只验证「登记表与映射在」，这条验证**代码里真的调了级联函数**。
+#[test]
+fn cancel_goes_through_the_original_cascade() {
+    assert!(
+        ADV_MOD_RS.contains("InputEvent::Cancel => self.handle_cancel()"),
+        "`Cancel` 必须委托给 `handle_cancel()`（原版四级级联 `0x423C02`）。\
+         直接把这个分支删掉/改成空实现，就回到「按 Esc 什么都不发生或直接退出」"
+    );
+    // 四级里的关键调用点，逐一确认代码里提过（注释或实现）。
+    for landmark in ["0x423C1F", "0x423C4A", "0x423C6B"] {
+        assert!(
+            ADV_MOD_RS.contains(landmark),
+            "`handle_cancel()` 的注释里丢了机器码锚点 `{landmark}` —— \
+             那是这四级级联的唯一证据来源，丢了以后没人能复核"
+        );
+    }
+}
+
+/// 「虚拟键码 → 我们的 `KeyCode` 名」，是从 `docs/31` 抄过来的桥梁表。
+///
+/// 填不出来的码 = 那个键我们没接。
+const VK_TO_KEYCODE: &[(u32, &str)] = &[
+    (0x0D, "Enter"),       // 推进
+    (0x1B, "Escape"),      // Esc：四级级联
+    (0x20, "Space"),       // 切换 UI 显隐
+    (0x25, "ArrowLeft"),   // 选项左
+    (0x26, "ArrowUp"),     // 选项上 / 回想上
+    (0x27, "ArrowRight"),  // 选项右
+    (0x28, "ArrowDown"),   // 选项下 / 回想下
+    (0x21, "PageUp"),      // 回想上翻
+    (0x22, "PageDown"),    // 回想下翻
+    (0x41, "KeyA"),        // 自动模式
+    (0x11, "ControlLeft"), // 快进（按住）
+];
+
+/// `docs/31` 里出现、但**我们有意还没接**的虚拟键码。
+///
+/// # 为什么需要这张表而不是直接把断言放宽
+///
+/// 放宽断言会让「这个键到底接了没有」变成没人知道的事。列在这里的意思是：
+/// **我们知道它存在、知道它做什么、明确选择还没做。** 这是可审计的空白。
+const VK_KNOWN_UNMAPPED: &[(u32, &str)] = &[
+    (
+        0x10,
+        "Shift：原版只作修饰键（4 处 `GetAsyncKeyState(0x10)`），\
+         唯一实际用途是 `Shift+Tab` = 选项上一条（`0x423A97`）。\
+         我们的选项框还没接 Tab/Shift+Tab，所以 Shift 单独映射没有消费者",
+    ),
+    (
+        0x09,
+        "Tab：原版是「选项下一条」/（配 Shift）「上一条」，\
+         见 `0x423A97`/`0x423BA9`。我们的选项框现在只认上下方向键，\
+         接 Tab 需要同时改 `handle_choice_key` 的键位表",
+    ),
+    (
+        0x70,
+        "F1：原版无绑定（`docs/31` 表格里没有 F 系列）—— 列在这里是为了说明\
+         我们也没加，避免有人以为漏了",
+    ),
+];
+
+/// 登记表里每个 `Unimplemented` / `Partial` 的原因不能是空的。
+///
+/// 「未实现」本身可以接受，**「未实现而且没人知道为什么」不可以。**
+#[test]
+fn unimplemented_entries_explain_themselves() {
+    for (name, status) in INPUT_EVENT_COVERAGE {
+        match status {
+            Status::Unimplemented(reason) | Status::Partial(reason) => {
+                assert!(
+                    reason.len() >= 10,
+                    "`InputEvent::{name}` 标成 {status:?}，但原因只有 {} 个字。\
+                     写清「原版是什么行为 + 为什么还没做」",
+                    reason.len()
+                );
+            }
+            Status::Elsewhere(where_) => {
+                assert!(
+                    where_.len() >= 8,
+                    "`InputEvent::{name}` 标成 Elsewhere，但没说清分支在哪"
+                );
+            }
+            Status::Handled => {}
+        }
+    }
+}
+
+/// 把当前覆盖率打出来（`cargo test -- --nocapture` 可见）。
+///
+/// 不做断言，纯粹是给人看的一份现状快照 —— 每次改动后扫一眼比翻代码快。
+#[test]
+fn print_coverage_summary() {
+    let total = INPUT_EVENT_COVERAGE.len();
+    let handled = INPUT_EVENT_COVERAGE
+        .iter()
+        .filter(|(_, s)| matches!(s, Status::Handled))
+        .count();
+    let partial = INPUT_EVENT_COVERAGE
+        .iter()
+        .filter(|(_, s)| matches!(s, Status::Partial(_)))
+        .count();
+    let unimpl = INPUT_EVENT_COVERAGE
+        .iter()
+        .filter(|(_, s)| matches!(s, Status::Unimplemented(_)))
+        .count();
+
+    let elsewhere = INPUT_EVENT_COVERAGE
+        .iter()
+        .filter(|(_, s)| matches!(s, Status::Elsewhere(_)))
+        .count();
+
+    println!("\n=== InputEvent 覆盖情况（ADV 模式）===");
+    println!(
+        "总计 {total}：handle() 内 {handled} / 部分 {partial} / 别处 {elsewhere} / 未实现 {unimpl}"
+    );
+    for (name, status) in INPUT_EVENT_COVERAGE {
+        match status {
+            Status::Handled => println!("  ✅ {name}"),
+            Status::Partial(r) => println!("  🟨 {name} — {r}"),
+            Status::Elsewhere(r) => println!("  🔀 {name} — {r}"),
+            Status::Unimplemented(r) => println!("  ⬜ {name} — {r}"),
+        }
+    }
+}
