@@ -4,11 +4,11 @@
 
 use std::process::ExitCode;
 
-use super::{check_no_unknown, present, value, DebugCmd};
+use super::{present, scan, value, DebugCmd};
 
 /// 解析 `--scene NAME` / `--tick N` / `--play`。
 pub(super) fn parse(args: &[String]) -> Result<DebugCmd, String> {
-    check_no_unknown("title", args, &["--scene", "--tick"], &["--play"], 0)?;
+    scan("title", args, &["--scene", "--tick"], &["--play"], 0)?;
 
     let scene = value(args, "--scene")?;
 

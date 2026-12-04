@@ -5,12 +5,12 @@
 
 use std::process::ExitCode;
 
-use super::{check_no_unknown, order, values, DebugCmd};
+use super::{scan, order, values, DebugCmd};
 use crate::ui_layout::DrawOrder;
 
 /// 解析 `--hide KEY`（可重复）/ `--by-priority`。
 pub(super) fn parse(args: &[String]) -> Result<DebugCmd, String> {
-    check_no_unknown("interactive", args, &["--hide"], &["--by-priority"], 0)?;
+    scan("interactive", args, &["--hide"], &["--by-priority"], 0)?;
     Ok(DebugCmd::Interactive {
         hide: values(args, "--hide"),
         order: order(args),

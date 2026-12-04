@@ -15,18 +15,29 @@
 //!
 //! # 坐标
 //!
-//! 全部用**屏幕像素坐标**，原点左上、Y 向下 —— 与原版 D3D8 的 2D 习惯一致。
-//! NDC 转换只在着色器里发生一次。
+//! 全部用**逻辑坐标**（游戏坐标），原点左上、Y 向下 —— 与原版 D3D8 的 2D 习惯一致。
 //!
-//! 这里说的「屏幕像素」是**游戏坐标（640×480）**：[`App`] 每帧用
-//! [`Viewport`] 把它换算成窗口物理像素再交给 [`Renderer`]。
-//! 窗口恰好 640×480 时换算退化成恒等，与改造前完全一致。
+//! 逻辑分辨率默认是 640×480（[`SCREEN_WIDTH`] / [`SCREEN_HEIGHT`]），
+//! 但它是**运行时可换的值**（[`set_logical_size`]）：将来的高清 / 超分 mod
+//! 只要把资源与布局换成 1280×960 再调一次，所有按逻辑坐标画的东西就整体
+//! 换到新分辨率，**调用方一行都不用改**。
+//!
+//! 「逻辑坐标 → 窗口/全屏的实际像素」由 [`renderer::ViewTransform`] 做
+//! **等比缩放 + 居中**（多出来的部分是黑边），换算只发生在顶点着色器里一次。
+//! 也就是说，窗口或全屏的像素尺寸**与游戏逻辑完全解耦**：
+//!
+//! ```text
+//! 640×480 窗口  → scale 1.00，无黑边（与改造前的画面逐位相同）
+//! 1920×1080 全屏 → scale 2.25，画面 1440×1080，左右各 240 黑边
+//! 2048×1152 全屏 → scale 2.40，画面 1536×1152，左右各 256 黑边
+//! ```
 //!
 //! # 输入
 //!
 //! [`InputEvent`] 是与 winit 解耦的语义事件层。上层（`apps/desktop`）通过
 //! [`App::on_input`] 接收它，**不需要依赖 winit**。鼠标坐标在进入上层之前
-//! 就已经换算成 640×480 的游戏坐标（[`to_game_coords`] / [`Viewport::to_game`]）。
+//! 就已经按**同一个** [`renderer::ViewTransform`] 换算成逻辑坐标，
+//! 所以「画到哪就能点到哪」；落在黑边上的点不产生事件。
 //!
 //! # 时间
 //!
@@ -76,10 +87,111 @@ pub mod window;
 
 pub use clock::{AutoPageSpeed, AutoPageTimer, Deadline};
 pub use input::{to_game_coords, InputEvent, Viewport};
-pub use renderer::{RenderError, Renderer, TextureId, Vertex};
+pub use renderer::{RenderError, Renderer, TextureId, Vertex, ViewTransform};
 pub use window::{App, FrameFn, InputFn, SetupFn, SpriteDraw};
 
-/// 原版画面的逻辑分辨率（`docs/11` §6 的矩形都对得上 640×480）。
+/// 原版画面的**默认**逻辑分辨率（`docs/11` §6 的矩形都对得上 640×480）。
+///
+/// # 这是「默认值」，不是「硬编码的屏幕尺寸」
+///
+/// 它有两个角色，别混：
+///
+/// 1. **资源与布局的坐标系**：`ui_layout` 的矩形、`bg` 的 640×480、
+///    打字机画布都是按这个坐标系写的，所以它必须保持 640×480 ——
+///    改了它，那些**已经写死的资源尺寸**就全错了。
+/// 2. **运行时逻辑分辨率的初值**：`Renderer` 建好时用它，
+///    之后可以被 [`set_logical_size`] 替换（高清 mod）。
+///
+/// 真正决定「画面在窗口/全屏里怎么铺」的是 [`ViewTransform`]，
+/// 与这两个常量无关 —— 窗口是 640×480 还是 4K，逻辑坐标都不变。
 pub const SCREEN_WIDTH: u32 = 640;
-/// 逻辑高度
+/// 默认逻辑高度（含义见 [`SCREEN_WIDTH`]）
 pub const SCREEN_HEIGHT: u32 = 480;
+
+/// 把**逻辑分辨率**换成 `(w, h)` —— 给将来的高清 / 超分 mod 留的入口。
+///
+/// # 它到底改了什么
+///
+/// 只改「逻辑坐标这一套有多大」，进而改「逻辑 → 表面」的缩放系数：
+/// 原本铺满 640×480 的画面，在 1280×960 逻辑下依然铺满同一块屏幕，
+/// 只是每个逻辑像素占的物理像素少一半（可以画下 4 倍细节）。
+///
+/// # 必须在开窗前调用
+///
+/// 本函数改的是**全局默认值**，由 [`App::run`] 建 [`Renderer`] 时读到。
+/// 窗口已经开起来之后再调，对**正在跑的那个渲染器无效** ——
+/// 那种情形要用 [`Renderer::set_logical_size`]（它立刻生效）。
+///
+/// # 为什么是 `AtomicU32` 而不是 `static mut`
+///
+/// 本 crate `#![forbid(unsafe_code)]`，而且 `App` 里没有任何地方能保证
+/// 「只有一个线程在读」。原子操作不需要 `unsafe`、也不需要锁，
+/// 换一次逻辑分辨率是两次独立的 `store`，代价可以忽略（启动期调用一次）。
+/// 先写宽再写高：两者之间存在极短的「宽已换、高没换」的窗口，
+/// 但 [`logical_size`] 会读这两个**不同的原子**——所以真正的消费方
+/// （`Renderer::new`）在同一线程里紧挨着调用，不存在并发观察者。
+///
+/// # 返回值
+///
+/// 尺寸为 0 时**忽略**（保持原值）并返回 `false`：0 会让缩放系数变成无穷大，
+/// 一帧之内整个画面消失，而且没有任何显式报错 —— 静默坏掉最难查。
+pub fn set_logical_size(w: u32, h: u32) -> bool {
+    if w == 0 || h == 0 {
+        return false;
+    }
+    LOGICAL_WIDTH.store(w, std::sync::atomic::Ordering::Relaxed);
+    LOGICAL_HEIGHT.store(h, std::sync::atomic::Ordering::Relaxed);
+    true
+}
+
+/// 当前逻辑分辨率 `(w, h)`。默认 `(640, 480)`，可被 [`set_logical_size`] 替换。
+pub fn logical_size() -> (u32, u32) {
+    (
+        LOGICAL_WIDTH.load(std::sync::atomic::Ordering::Relaxed),
+        LOGICAL_HEIGHT.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+/// 逻辑分辨率的运行时值。初值是编译期常量 [`SCREEN_WIDTH`] / [`SCREEN_HEIGHT`]。
+static LOGICAL_WIDTH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(SCREEN_WIDTH);
+/// 逻辑分辨率的运行时值（含义见 [`LOGICAL_WIDTH`]）
+static LOGICAL_HEIGHT: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(SCREEN_HEIGHT);
+
+#[cfg(test)]
+mod logical_size_tests {
+    use super::*;
+
+    /// 默认值就是 640×480 —— 「不破坏现有行为」的第一条。
+    #[test]
+    fn default_logical_size_is_640x480() {
+        // 注意：这条测试不能与改全局值的测试并行跑（见下面 `set_logical_size_round_trip`
+        // 的说明），所以放在同一个 `mod` 里、并且在断言前先重置一次。
+        assert!(set_logical_size(SCREEN_WIDTH, SCREEN_HEIGHT));
+        assert_eq!(logical_size(), (640, 480));
+        assert_eq!((SCREEN_WIDTH, SCREEN_HEIGHT), (640, 480));
+    }
+
+    /// `set_logical_size` 真的换掉了值，且 0 会被拒绝（不静默毁掉画面）。
+    ///
+    /// # 为什么要恢复现场
+    ///
+    /// 这两个原子是**进程全局**的（`cargo test` 默认多线程共享同一进程）。
+    /// 测试结束时恢复成 640×480，否则同进程里其它依赖默认值的测试会随机红。
+    /// 不能指望「先跑的测试恰好不是我」—— 那是最难复现的一类 flaky。
+    #[test]
+    fn set_logical_size_switches_and_rejects_zero() {
+        let saved = logical_size();
+        assert!(set_logical_size(1280, 960));
+        assert_eq!(logical_size(), (1280, 960), "高清 mod 的逻辑分辨率要真的生效");
+
+        // 0 一律拒绝，且**不改动**已有值
+        assert!(!set_logical_size(0, 960), "宽为 0 必须被拒绝");
+        assert!(!set_logical_size(1280, 0), "高为 0 必须被拒绝");
+        assert_eq!(logical_size(), (1280, 960), "被拒绝的调用不能改动现有值");
+
+        // 恢复现场
+        assert!(set_logical_size(saved.0, saved.1));
+        assert_eq!(logical_size(), saved);
+    }
+}

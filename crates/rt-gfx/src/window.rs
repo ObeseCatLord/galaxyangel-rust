@@ -47,15 +47,29 @@
 //!
 //! [`about_to_wait`]: ApplicationHandler::about_to_wait
 //!
-//! # 坐标：游戏坐标 ↔ 窗口像素
+//! # 坐标：逻辑坐标 ↔ 窗口像素
 //!
-//! [`SpriteDraw`] 里的 `x/y/size` 全部是**游戏坐标（640×480）**，
-//! 由 [`Viewport`] 每帧换算成窗口物理像素后才交给 [`Renderer`]。
-//! 鼠标走完全相同的换算（[`Viewport::to_game`]），所以**画到哪就能点到哪**。
+//! [`SpriteDraw`] 里的 `x/y/size` 全部是**逻辑坐标**（默认 640×480 那套），
+//! 直接原样交给 [`Renderer`] —— 「逻辑 → 表面像素」的等比缩放与居中
+//! 由顶点着色器一次算完（[`crate::ViewTransform`] 提供 `scale` / `offset`）。
 //!
-//! 窗口恰好 640×480 时视口缩放系数是 1.0、原点 (0,0)，换算退化成恒等，
-//! 绘制参数与改造前逐字节相同 —— 这是「不破坏现有行为」的保证。
-//! 窗口被拉大/压扁时才出现等比缩放与黑边（审计 `L27` 记的就是改动前的缺口）。
+//! 鼠标走**同一个**变换的反向（[`Viewport::from_view`] + [`Viewport::to_game`]），
+//! 所以**画到哪就能点到哪**，黑边上的点击不产生事件。
+//!
+//! 逻辑分辨率与窗口像素因此完全解耦：
+//!
+//! ```text
+//! 640×480 窗口   → scale 1.00，无黑边（绘制参数与改造前逐参数相同）
+//! 1280×960 窗口  → scale 2.00，无黑边
+//! 2048×1152 全屏 → scale 2.40，画面 1536×1152，左右各 256 黑边
+//! ```
+//!
+//! # 全屏
+//!
+//! [`set_start_fullscreen`] 设一个「下次开窗就全屏」的请求（命令行 `--fullscreen`
+//! 走这条路）；[`App::set_fullscreen`] 是运行时开关，F11 直接翻它。
+//! 两条路径都只改 winit 的窗口状态，**逻辑分辨率不变** —— 全屏能铺满靠的是
+//! 上面的等比缩放，而不是把游戏改成去画 1920×1080。
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -64,10 +78,37 @@ use winit::application::ApplicationHandler;
 use winit::event::{KeyEvent, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::window::{Window, WindowId};
+use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::input::{self, InputEvent, Viewport};
 use crate::renderer::{RenderError, Renderer, TextureId};
+
+/// 进程级的「开窗时是否直接全屏」标志。
+///
+/// # 为什么是全局而不是 `App` 的字段
+///
+/// 命令行 `--fullscreen` 是**进程启动参数**，而 `App::new` 在各模式里被调用
+/// （7 处），逐个加一个参数就要改 7 个签名 —— 且它们和「全屏」毫无业务关系。
+/// 用它当「下个窗口要全屏」的一次性请求，各模式一行都不用改。
+///
+/// # 为什么用 `AtomicBool` 而不是 `static mut`
+///
+/// 本 crate `#![forbid(unsafe_code)]`。原子读写的成本在这里可以忽略
+/// （只在开窗时读一次）。
+static START_FULLSCREEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 请求「下一次建窗时直接进入全屏」。
+///
+/// 必须在 `App::run()` **之前**调用（命令行解析完就调）。
+/// 已经开着的窗口要用 [`App::set_fullscreen`] 切换。
+pub fn set_start_fullscreen(yes: bool) {
+    START_FULLSCREEN.store(yes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 当前「开窗时是否全屏」的请求值。
+pub fn start_fullscreen() -> bool {
+    START_FULLSCREEN.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// 一帧要画的东西：贴图句柄 + **游戏坐标**位置。
 #[derive(Debug, Clone, Copy)]
@@ -319,14 +360,18 @@ pub struct App {
     clock: FrameClock,
     /// 启动失败时留给 `run` 返回的错误
     error: Option<RenderError>,
-    /// 当前视口（游戏画面在窗口里占哪块），`Resized` 时重算
+    /// 当前视口（逻辑画面在窗口里占哪块），`Resized` 时重算
     viewport: Viewport,
     /// 光标最后一次出现的**窗口物理像素**位置
     cursor: Option<(f32, f32)>,
-    /// 是否把 640×480 等比适配进窗口（`false` = 改造前的左上角 1:1）
+    /// 是否把逻辑画面等比适配进窗口（`false` = 改造前的左上角 1:1）
     scale_to_window: bool,
     /// Esc 是否直接退出（`true` = 改造前行为）
     exit_on_escape: bool,
+    /// 是否接受 F11 切换全屏（默认 `true`；无头/自动化场景可关掉）
+    fullscreen_key: bool,
+    /// 当前是否全屏（运行时状态，由 [`App::set_fullscreen`] / F11 维护）
+    fullscreen: bool,
 }
 
 impl App {
@@ -343,10 +388,14 @@ impl App {
             frame: None,
             clock: FrameClock::new(),
             error: None,
-            viewport: Viewport::pixel_exact(),
+            // 窗口还没建，先用「不缩放」的视口占位；`init` 里会换成渲染器算出的真实视口
+            viewport: Viewport::pixel_exact(crate::logical_size()),
             cursor: None,
             scale_to_window: true,
             exit_on_escape: true,
+            fullscreen_key: true,
+            // 起始全屏来自进程级请求（命令行 `--fullscreen`），见 `set_start_fullscreen`
+            fullscreen: start_fullscreen(),
         }
     }
 
@@ -417,17 +466,74 @@ impl App {
         self
     }
 
-    /// 是否把 640×480 等比适配进窗口（默认 `true`）。
+    /// 是否把逻辑画面等比适配进窗口（默认 `true`）。
     ///
-    /// * `true`（默认）：画面按 `min(win_w/640, win_h/480)` 等比缩放并居中，
-    ///   多出来的部分是黑边。鼠标换算用同一个视口，**所见即所点**。
+    /// * `true`（默认）：画面按 `min(win_w/logical_w, win_h/logical_h)`
+    ///   等比缩放并居中，多出来的部分是黑边。全屏能铺满靠的就是它。
+    ///   鼠标换算用同一个变换，**所见即所点**。
     /// * `false`：退回改造前的事实行为 —— 画面 1:1 贴在左上角、不缩放，
     ///   窗口放大后右下角空着。仅在需要逐像素对照旧行为时用。
     ///
-    /// 窗口恰好 640×480 时两种设置**完全等价**（缩放系数 1.0、原点 0）。
+    /// 窗口恰好等于逻辑分辨率时两种设置**完全等价**（缩放 1.0、偏移 0）。
     pub fn scale_to_window(mut self, yes: bool) -> Self {
         self.scale_to_window = yes;
         self
+    }
+
+    /// 是否接受 **F11** 切换全屏（默认 `true`）。
+    ///
+    /// 关掉它的场景：自动化截图 / 无人值守跑，不希望一个误按键把窗口
+    /// 变成全屏（全屏后截图脚本按标题找窗口仍然能work，但排版会变）。
+    pub fn fullscreen_key(mut self, yes: bool) -> Self {
+        self.fullscreen_key = yes;
+        self
+    }
+
+    /// 运行时切换全屏（`--fullscreen` 与 F11 都走这里）。
+    ///
+    /// # 只用 `Borderless(None)`，不用 `Exclusive`
+    ///
+    /// `Exclusive` 会**改显示模式**（分辨率/刷新率）。那对这个项目是坏事：
+    /// ① 640×480 时代就很常见的显示模式切换在现代驱动的宽屏上会黑屏几秒；
+    /// ② 我们的画面本来就是「任意表面尺寸都能等比铺满」，不需要独占模式
+    ///    来保证分辨率；③ `Exclusive` 失败时会 fallback，行为因驱动而异。
+    ///
+    /// `Borderless(None)`（无边框、当前显示器）只是把窗口铺到屏幕上，
+    /// surface 尺寸变成屏幕物理像素，然后由 [`crate::ViewTransform`] 等比铺满 ——
+    /// 这正是用户说的「真的全屏」，而不是「等倍数放大」。
+    ///
+    /// # 逻辑分辨率不变
+    ///
+    /// 这里**不动** `Renderer::set_logical_size`：全屏只改窗口尺寸，
+    /// 铺满由着色器里的 `scale/offset` 完成。
+    pub fn set_fullscreen(&mut self, on: bool) {
+        let Some(window) = self.window.as_ref() else {
+            // 窗口还没建（`resumed` 之前）：只记状态，`init` 里会带上
+            self.fullscreen = on;
+            return;
+        };
+        if self.fullscreen == on {
+            return;
+        }
+        self.fullscreen = on;
+        window.set_fullscreen(if on {
+            Some(Fullscreen::Borderless(None))
+        } else {
+            None
+        });
+        // 全屏切换后 `Resized` 会跟着来，但**不能只靠它**：某些平台上
+        // 切换是异步的，且 `Resized` 若因尺寸未变而不触发，视口就会停在旧值。
+        // 这里主动同步一次（`inner_size` 是切换后的即时值）。
+        let size = window.inner_size();
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.resize(size.width, size.height);
+        }
+        self.refresh_viewport();
+    }
+
+    /// 当前是否全屏。
+    pub fn is_fullscreen(&self) -> bool {
+        self.fullscreen
     }
 
     /// Esc 是否直接退出（默认 `true`，与改造前一致）。
@@ -455,17 +561,18 @@ impl App {
         self.viewport
     }
 
-    /// 按当前窗口尺寸重算视口。
+    /// 按渲染器**当前生效**的变换重算视口。
+    ///
+    /// # 为什么不再自己算一遍
+    ///
+    /// 画面（着色器里的 `scale/offset`）和鼠标（[`Viewport`]）必须是同一组数。
+    /// 这里直接读 `renderer.view()`，结构上就不可能漂移 ——
+    /// 旧实现在这里另写一份 `Viewport::fit`，`Renderer` 那边又自己算 NDC，
+    /// 两份数学一旦不同步就是「点歪」而不会报错。
     fn refresh_viewport(&mut self) {
-        let (w, h) = match self.renderer.as_ref() {
-            Some(r) => r.size(),
-            None => return,
-        };
-        self.viewport = if self.scale_to_window {
-            Viewport::fit(w, h)
-        } else {
-            Viewport::pixel_exact()
-        };
+        if let Some(renderer) = self.renderer.as_ref() {
+            self.viewport = Viewport::from_view(&renderer.view());
+        }
     }
 
     /// 把语义事件交给上层，并用返回的列表替换绘制列表。
@@ -519,12 +626,11 @@ impl App {
         //
         // `LogicalSize(640, 480)` 会被 winit 按系统 DPI 缩放换算成物理像素：
         // 125% 缩放的机器上就是 **800×600**，于是 640×480 的游戏画面被放大
-        // 1.25 倍。而 sprite 采样是 `Nearest`（像素画必须如此），
-        // 非整数倍下每个游戏像素映射到的屏幕像素数不等（有的 2 个、有的 1 个），
-        // 画面上就是一层不规则的颗粒/锯齿 —— 实测本机 DPI=120，正是这个情况。
+        // 1.25 倍 —— 而「逻辑坐标 = 物理像素」是这里所有换算的前提。
         //
-        // 用 `PhysicalSize` 则窗口**就是** 640×480 个物理像素，
-        // 配合 `Viewport::fit` 的整数倍缩放（此时倍数 = 1），像素一一对应。
+        // 用 `PhysicalSize` 则窗口**就是** 640×480 个物理像素，与逻辑分辨率
+        // 一一对应，缩放系数精确是 1（画面与改造前逐参数相同）。
+        // 窗口被拉大/全屏时才由着色器等比放大 —— 那时 DPI 完全不影响结果。
         let attrs = Window::default_attributes()
             .with_title(&self.title)
             .with_inner_size(winit::dpi::PhysicalSize::new(
@@ -533,6 +639,14 @@ impl App {
             ))
             .with_resizable(true);
 
+        // 起始全屏（`--fullscreen`）：在**建窗属性**里给，而不是建完再 `set_fullscreen`。
+        // 后者会让窗口先以 640×480 闪一下再变大，且部分驱动上会触发两次 Resized。
+        let attrs = if self.fullscreen {
+            attrs.with_fullscreen(Some(Fullscreen::Borderless(None)))
+        } else {
+            attrs
+        };
+
         let window = Arc::new(
             event_loop
                 .create_window(attrs)
@@ -540,6 +654,11 @@ impl App {
         );
 
         let mut renderer = Renderer::new(window.clone())?;
+        // 等比适配开关同步给渲染器（它才是算 scale/offset 的地方）
+        renderer.fit_to_surface(self.scale_to_window);
+        // 逻辑分辨率取运行时值（高清 mod 可能换过），不是写死的常量
+        let (lw, lh) = crate::logical_size();
+        renderer.set_logical_size(lw, lh);
 
         // 渲染器就绪 → 立刻上传贴图并拿到绘制列表
         if let Some(mut setup) = self.setup.take() {
@@ -549,11 +668,64 @@ impl App {
         self.window = Some(window);
         self.renderer = Some(renderer);
         self.refresh_viewport();
+        self.trace_view("init");
         Ok(())
     }
 
+    /// `GA_GFX_TRACE=1` 时打印当前「逻辑 → 表面」变换，一次 resize 一行。
+    ///
+    /// # 为什么值得留在产品代码里
+    ///
+    /// 「全屏到底铺对了没有」这件事无法在 `cargo test` 里验证到像素：单测能钉死
+    /// 算术，但「这组数真的进了着色器、表面真的这么大」只有真窗口知道。
+    /// 而本机实测 **DXGI flip 交换链的截图抓不到**（`CopyFromScreen` /
+    /// `PrintWindow` / `BitBlt` 四种方式拿到的都是无关的合成伪影），
+    /// 于是「读一行数字」成了唯一可靠的现场验证手段。
+    ///
+    /// 默认关闭（要显式设环境变量），开销是一次 `var_os` 查找，
+    /// 不开时不会产生任何输出。
+    fn trace_view(&self, tag: &str) {
+        if std::env::var_os("GA_GFX_TRACE").is_none() {
+            return;
+        }
+        let Some(r) = self.renderer.as_ref() else {
+            return;
+        };
+        let v = r.view();
+        eprintln!(
+            "[gfx] {tag} 窗口={}x{} 逻辑={}x{} scale={} offset=({}, {}) 画面={}x{} 全屏={}",
+            v.surface_w as u32,
+            v.surface_h as u32,
+            v.logical_w as u32,
+            v.logical_h as u32,
+            v.scale,
+            v.offset_x,
+            v.offset_y,
+            v.image_rect().w,
+            v.image_rect().h,
+            self.fullscreen
+        );
+    }
+
     /// 处理键盘：翻成语义事件，按 `exit_on_escape` 决定 Esc 的去向。
+    ///
+    /// F11 在这里被**就地**处理成全屏切换，不产生 [`InputEvent`]：
+    /// 它是窗口层的关心点（`rt-gfx` 的事），不该让每个模式自己实现一遍，
+    /// 也不该污染游戏语义层（原版根本没有全屏键，见 `docs/31`）。
     fn on_key(&mut self, event_loop: &ActiveEventLoop, key: KeyEvent) {
+        if self.fullscreen_key
+            && key.state == winit::event::ElementState::Pressed
+            && matches!(key.physical_key, PhysicalKey::Code(KeyCode::F11))
+        {
+            // 长按 F11 会被 winit 重复送 repeated 事件，逐次翻转会来回闪，
+            // 所以重复事件直接吃掉。
+            if !key.repeat {
+                let on = !self.fullscreen;
+                self.set_fullscreen(on);
+            }
+            return;
+        }
+
         let Some(semantic) = input::key_to_input(key.physical_key, key.state, key.repeat) else {
             return;
         };
@@ -642,6 +814,7 @@ impl ApplicationHandler for App {
                 }
                 // 视口依赖交换链尺寸，必须在 resize 之后重算
                 self.refresh_viewport();
+                self.trace_view("resize");
             }
 
             WindowEvent::RedrawRequested => {
@@ -667,9 +840,12 @@ impl ApplicationHandler for App {
                 };
                 Self::resolve_sprites(&mut self.sprites, frame_out);
 
-                let (sx, sy) = self.viewport.scale();
+                // 位置和尺寸**原样**交给渲染器：它们是逻辑坐标，而
+                // 「逻辑 → 表面像素」的等比缩放 + 居中在顶点着色器里做一次。
+                //
+                // 这里**绝不能**再乘一遍视口缩放 —— 那会把画面放大两次
+                // （窗口 1280×960 时变成 4 倍），而且黑边也会偏。
                 for sprite in &self.sprites {
-                    // 尺寸在游戏坐标里算好，再连同位置一起换算到窗口像素
                     let (gw, gh) = match sprite.size {
                         Some(sz) => sz,
                         None => match renderer.texture_size(sprite.texture) {
@@ -677,14 +853,13 @@ impl ApplicationHandler for App {
                             None => continue,
                         },
                     };
-                    let (wx, wy) = self.viewport.to_window(sprite.x, sprite.y);
                     // 用 `draw_uv_alpha` 而不是 `draw`，这样 `SpriteDraw::clipped`
                     // 设置的 UV 子区域才会生效（全图时 uv 就是 0..1，等价），
                     // 且 `SpriteDraw::with_alpha` 设的透明度才会落到顶点上
                     // （alpha 255 时换算系数精确是 1.0，与改造前逐位相同）。
                     renderer.draw_uv_alpha(
                         sprite.texture,
-                        crate::renderer::Rect::new(wx, wy, gw * sx, gh * sy),
+                        crate::renderer::Rect::new(sprite.x, sprite.y, gw, gh),
                         sprite.uv,
                         sprite.alpha,
                     );
@@ -1006,6 +1181,86 @@ mod tests {
         assert!(only_frame.frame.is_some());
         assert!(only_frame.setup.is_none());
         assert!(only_frame.input.is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // 全屏：进程级初值 + 初始状态
+    //
+    // 真窗口无法在单测里建（winit 只允许在 `resumed` 里创建），所以这里钉的是
+    // **窗口创建之前**就能确定的部分：进程级开关的语义、以及 `App` 的初始状态。
+    // 「全屏后表面多大、画面怎么摆」由 renderer 的 GPU 测试与真机 trace 覆盖。
+    // -----------------------------------------------------------------------
+
+    /// 这几条测试都改进程级静态量，必须串行（`cargo test` 默认多线程）。
+    static FULLSCREEN_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// `set_start_fullscreen` 是**粘性**的：设了就一直是 `true`，直到显式取消。
+    ///
+    /// 为什么不能做成「读一次就清掉」的一次性标志：各模式的 `App::new` 调用点
+    /// 分散在 `modes/` 里，一个进程里可能被调用多次。一次性的标志会让
+    /// 「第二次开窗就变回窗口模式」，而且只在多窗口路径下暴露。
+    #[test]
+    fn start_fullscreen_flag_is_sticky() {
+        let _guard = FULLSCREEN_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let original = start_fullscreen();
+        set_start_fullscreen(true);
+        assert!(start_fullscreen(), "设了就该读到 true");
+        assert!(start_fullscreen(), "再读一次仍然是 true（不是一次性）");
+        set_start_fullscreen(false);
+        assert!(!start_fullscreen(), "显式关掉才会变回 false");
+
+        set_start_fullscreen(original);
+    }
+
+    /// 新建的 `App` 默认是**窗口模式**，且 F11 开关默认开启。
+    #[test]
+    fn app_defaults_to_windowed_with_f11_enabled() {
+        let _guard = FULLSCREEN_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let original = start_fullscreen();
+        set_start_fullscreen(false);
+
+        let app = App::new("test", (SCREEN_WIDTH, SCREEN_HEIGHT));
+        assert!(!app.fullscreen, "默认不是全屏");
+        assert!(app.fullscreen_key, "F11 默认可用");
+        assert!(!app.is_fullscreen());
+        // 窗口未建时的视口：像素精确 = 逻辑分辨率本身
+        assert_eq!(app.viewport.w, SCREEN_WIDTH as f32);
+        assert_eq!(app.viewport.h, SCREEN_HEIGHT as f32);
+        assert_eq!(app.viewport.x, 0.0);
+        assert_eq!(app.viewport.y, 0.0);
+        assert_eq!(app.viewport.scale, 1.0);
+
+        set_start_fullscreen(original);
+    }
+
+    /// `App::new` 会跟随进程级 `set_start_fullscreen(true)`。
+    #[test]
+    fn app_follows_process_wide_fullscreen_flag() {
+        let _guard = FULLSCREEN_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let original = start_fullscreen();
+        set_start_fullscreen(true);
+
+        let app = App::new("test", (SCREEN_WIDTH, SCREEN_HEIGHT));
+        assert!(app.fullscreen, "`--fullscreen` 必须让 App 以全屏状态起步");
+        assert!(app.is_fullscreen());
+
+        set_start_fullscreen(original);
+    }
+
+    /// `fullscreen_key(false)` 能关掉 F11。
+    #[test]
+    fn fullscreen_key_can_be_disabled() {
+        let app = App::new("test", (SCREEN_WIDTH, SCREEN_HEIGHT)).fullscreen_key(false);
+        assert!(!app.fullscreen_key);
     }
 
     /// 两个 `dt` 常量要自洽：首帧是正的、是一个游戏帧、且**没被上限削掉**；

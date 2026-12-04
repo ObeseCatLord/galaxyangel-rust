@@ -5,11 +5,11 @@
 
 use std::process::ExitCode;
 
-use super::{check_no_unknown, present, value, DebugCmd};
+use super::{scan, present, value, DebugCmd};
 
 /// 解析 `--limit N` / `--verbose`。
 pub(super) fn parse(args: &[String]) -> Result<DebugCmd, String> {
-    check_no_unknown("sweep", args, &["--limit"], &["--verbose"], 0)?;
+    scan("sweep", args, &["--limit"], &["--verbose"], 0)?;
 
     // `--limit N`：解析失败报错而不是静默忽略（理由同 --tick/--route：
     // 一个打错的数字会让批量统计悄悄只跑一部分，而百分比看起来仍然"正常"）。

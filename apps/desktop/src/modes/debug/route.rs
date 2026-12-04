@@ -4,13 +4,13 @@
 
 use std::process::ExitCode;
 
-use super::{check_no_unknown, DebugCmd};
+use super::{scan, DebugCmd};
 
 /// 解析 `N`（位置参数）。
 pub(super) fn parse(args: &[String]) -> Result<DebugCmd, String> {
     // `route` 没有自己的开关，只收一个位置参数（按钮号）。
-    check_no_unknown("route", args, &[], &[], 1)?;
-    let Some(raw) = positional(args) else {
+    let positional = scan("route", args, &[], &[], 1)?;
+    let Some(raw) = positional.first() else {
         return Err("--debug route 需要一个整数按钮号（1..5）".to_owned());
     };
     // 解析失败时报错（同 --tick 的理由：打错的按钮号会打印一条「没有这个按钮」的
@@ -21,11 +21,6 @@ pub(super) fn parse(args: &[String]) -> Result<DebugCmd, String> {
             "--route 需要一个整数按钮号（1..5），拿到的是 {raw:?}"
         )),
     }
-}
-
-/// 取第一个不以 `-` 开头的 token —— 这条命令唯一的位置参数就是它。
-fn positional(args: &[String]) -> Option<String> {
-    args.iter().find(|a| !a.starts_with('-')).cloned()
 }
 
 /// 执行。按钮号越界时 `print_route` 返回 FAILURE 并打印实测区间（行为未变）。

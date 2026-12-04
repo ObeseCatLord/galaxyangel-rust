@@ -5,12 +5,12 @@
 
 use std::process::ExitCode;
 
-use super::{check_no_unknown, order, present, DebugCmd};
+use super::{scan, order, present, DebugCmd};
 use crate::ui_layout::DrawOrder;
 
 /// 解析 `--ui` / `--by-priority`。
 pub(super) fn parse(args: &[String]) -> Result<DebugCmd, String> {
-    check_no_unknown("headless", args, &[], &["--ui", "--by-priority"], 0)?;
+    scan("headless", args, &[], &["--ui", "--by-priority"], 0)?;
     Ok(DebugCmd::Headless {
         // 旧 CLI 里 `--ui` 是全局 bool，`--headless --ui` 才走 10 窗口那条路。
         ui: present(args, "--ui"),

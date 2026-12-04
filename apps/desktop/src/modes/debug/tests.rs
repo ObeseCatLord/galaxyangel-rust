@@ -261,6 +261,33 @@ fn ui_is_an_alias_of_windows() {
     );
 }
 
+/// 位置参数不能把「开关的值」抢走。
+///
+/// 这是最容易写错的一处：如果各子命令自己 `find(|a| !a.starts_with('-'))`，
+/// `--debug play-audio --audio-gain 700 title.wav` 会把 `"700"` 当成资源名，
+/// 然后报「找不到 700.wav」—— 一个完全误导人的错误。
+#[test]
+fn positional_is_not_taken_from_a_flag_value() {
+    assert_eq!(
+        parse(&["play-audio", "--audio-gain", "700", "title.wav"]).expect("应当解析成功"),
+        DebugCmd::PlayAudio {
+            name: "title.wav".to_owned(),
+            gain: Some(700),
+            fade_ms: None,
+            looping: false,
+            secs: None,
+        }
+    );
+    assert_eq!(
+        parse(&["dump-window", "--logical-size", "1280x960", "BS_WIN"]).expect("应当解析成功"),
+        DebugCmd::DumpWindow("BS_WIN".to_owned())
+    );
+    assert_eq!(
+        parse(&["route", "--fullscreen", "5"]).expect("应当解析成功"),
+        DebugCmd::Route(5)
+    );
+}
+
 /// 帮助节必须提到每一个子命令（防止「加了功能没写帮助」）。
 ///
 /// `print_help_section` 直接 `println!`，单测里抓不到 stdout，所以这里只断言

@@ -142,6 +142,158 @@ impl Rect {
     }
 }
 
+/// 「逻辑分辨率 → 实际表面像素」的**等比缩放 + 居中**变换（letterbox / pillarbox）。
+///
+/// # 为什么需要它（全屏与高清 mod 的地基）
+///
+/// 游戏里所有 sprite 坐标都是**逻辑坐标**：`ui_layout` 的矩形、`bg` 的 640×480、
+/// `adv_text` 的画布，全是按 640×480 这套写的，而且**不该改** ——
+/// 它们表达的是「在游戏画面的哪个位置」，不是「屏幕上的第几个像素」。
+///
+/// 而窗口/全屏的表面是**任意像素尺寸**（本机 125% DPI：窗口 640×480、
+/// 全屏 2560×1440）。两者之间只差一个固定的线性变换：
+///
+/// ```text
+/// scale  = min(surface_w / logical_w, surface_h / logical_h)   ← 等比，取更紧的一边
+/// offset = ((surface_w - logical_w * scale) / 2,
+///           (surface_h - logical_h * scale) / 2)              ← 居中，多出来的是黑边
+///
+/// 表面像素 = 逻辑坐标 * scale + offset
+/// ```
+///
+/// * 用 `min` 而不是 `max`、且 **x/y 共用一个 `scale`**，画面才不会被拉伸变形；
+/// * 取 `min` 的代价是多出来的一边变成黑边：
+///   表面比 4:3 **宽** → 左右黑边（pillarbox），例如 2048×1152：`scale` 2.4、
+///   画面 1536×1152、左右各 256；
+///   表面比 4:3 **高** → 上下黑边（letterbox），例如 1920×1080：`scale` 2.25、
+///   画面 1440×1080、左右各 240。
+///
+/// # 与改造前的关系（回归保证）
+///
+/// 表面恰好等于逻辑分辨率时 `scale = 1`、`offset = 0`，公式退化成**恒等**：
+/// 640×480 窗口下着色器算出的 NDC 与改造前逐位相同。
+///
+/// # 为什么 CPU 侧不做这个乘法
+///
+/// 变换只在顶点着色器里做一次（见 [`Globals`] 与 [`SHADER`]），所以
+/// ① 所有绘制路径不可能漏掉缩放；② 鼠标换算（[`ViewTransform::surface_to_logical`]）
+/// 与画面用同一组 `scale/offset`，画到哪就能点到哪。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ViewTransform {
+    /// 等比缩放系数（逻辑像素 → 表面像素）。x/y 共用、永远相同 —— 这是「不变形」的保证。
+    pub scale: f32,
+    /// 画面左上角在表面上的 X 偏移（像素）= 左边黑边宽度
+    pub offset_x: f32,
+    /// 画面左上角在表面上的 Y 偏移（像素）= 上边黑边高度
+    pub offset_y: f32,
+    /// 逻辑分辨率（宽，游戏坐标）
+    pub logical_w: f32,
+    /// 逻辑分辨率（高，游戏坐标）
+    pub logical_h: f32,
+    /// 实际表面宽（像素）
+    pub surface_w: f32,
+    /// 实际表面高（像素）
+    pub surface_h: f32,
+}
+
+impl ViewTransform {
+    /// 把逻辑画面**等比缩放并居中**装进表面（多出来的部分是黑边）。
+    ///
+    /// 尺寸为 0 时按 1 处理：最小化的窗口会送来 0×0，这里绝不能除 0 得到 NaN
+    /// （NaN 会让整帧顶点消失，表现是「最小化再恢复就黑屏」）。
+    pub fn letterbox(logical_w: u32, logical_h: u32, surface_w: u32, surface_h: u32) -> Self {
+        let lw = logical_w.max(1) as f32;
+        let lh = logical_h.max(1) as f32;
+        let sw = surface_w.max(1) as f32;
+        let sh = surface_h.max(1) as f32;
+        let scale = (sw / lw).min(sh / lh);
+        let (w, h) = (lw * scale, lh * scale);
+        Self {
+            scale,
+            offset_x: (sw - w) * 0.5,
+            offset_y: (sh - h) * 0.5,
+            logical_w: lw,
+            logical_h: lh,
+            surface_w: sw,
+            surface_h: sh,
+        }
+    }
+
+    /// 不缩放：逻辑坐标 1:1 贴在表面左上角（改造前的行为）。
+    ///
+    /// 只给 `App::scale_to_window(false)`（逐像素对照旧行为）与单测当参照用。
+    pub fn identity(logical_w: u32, logical_h: u32, surface_w: u32, surface_h: u32) -> Self {
+        Self {
+            scale: 1.0,
+            offset_x: 0.0,
+            offset_y: 0.0,
+            logical_w: logical_w.max(1) as f32,
+            logical_h: logical_h.max(1) as f32,
+            surface_w: surface_w.max(1) as f32,
+            surface_h: surface_h.max(1) as f32,
+        }
+    }
+
+    /// 画面在表面里占据的矩形（表面像素，左上角原点、Y 向下）。
+    ///
+    /// 黑边 = 表面矩形减去它。`w/h` 恰好等于 `logical * scale`，
+    /// 所以宽高比与逻辑分辨率相同 —— 可以直接拿来做「有没有变形」的断言。
+    pub fn image_rect(&self) -> Rect {
+        Rect::new(
+            self.offset_x,
+            self.offset_y,
+            self.logical_w * self.scale,
+            self.logical_h * self.scale,
+        )
+    }
+
+    /// 逻辑坐标 → 表面像素（与着色器里的 `pos * scale + offset` 同一公式）。
+    ///
+    /// 不做边界裁剪：越界的 sprite 本来就该被画出去然后被光栅化裁掉，
+    /// 而不是在这里被悄悄挪位置。
+    pub fn to_surface(&self, gx: f32, gy: f32) -> (f32, f32) {
+        (
+            gx * self.scale + self.offset_x,
+            gy * self.scale + self.offset_y,
+        )
+    }
+
+    /// 逻辑坐标 → NDC（-1..1，左上原点、Y 向下）。
+    ///
+    /// 这是**着色器公式的 CPU 副本**，存在的唯一理由是让它能被单测钉住：
+    /// 没有 GPU 的 CI 里，这是「画面到底铺在哪」唯一可自动验证的形式。
+    /// 运算顺序必须与 WGSL 逐字一致，否则「640×480 时逐位相同」的回归保证不成立。
+    pub fn to_ndc(&self, x: f32, y: f32) -> (f32, f32) {
+        let (sx, sy) = self.to_surface(x, y);
+        (
+            sx / self.surface_w * 2.0 - 1.0,
+            1.0 - sy / self.surface_h * 2.0,
+        )
+    }
+
+    /// 表面像素 → 逻辑坐标；落在黑边上返回 `None`。
+    ///
+    /// 用**半开区间** `[offset, offset+w)`：右/下边界那一列已经属于黑边，
+    /// 这样换算出的逻辑坐标严格小于 `logical_w/h`，正好是 640×480 缓冲区
+    /// 与 `Vec` 下标能接受的范围。与黑边语义一致：黑边不是「画面边缘的延伸」，
+    /// 在那里点一下**不该**变成贴着边缘的一次假点击（`Viewport::to_game` 同理，
+    /// 两者数值上也必须一致 —— 否则「画在哪」与「点到哪」会错位）。
+    pub fn surface_to_logical(&self, px: f32, py: f32) -> Option<(f32, f32)> {
+        let (right, bottom) = (
+            self.offset_x + self.logical_w * self.scale,
+            self.offset_y + self.logical_h * self.scale,
+        );
+        // 正向写法（而不是 `if !(…) { … }` 的取反）：NaN 坐标会落到 `None`，
+        // 不会变成一串 NaN 逻辑坐标传给游戏逻辑。
+        if px >= self.offset_x && px < right && py >= self.offset_y && py < bottom {
+            // scale 恒为正（尺寸都做了 max(1)），不必防 0 除
+            Some(((px - self.offset_x) / self.scale, (py - self.offset_y) / self.scale))
+        } else {
+            None
+        }
+    }
+}
+
 impl Vertex {
     const ATTRS: [wgpu::VertexAttribute; 3] =
         wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x4];
@@ -190,14 +342,57 @@ impl Vertex {
     }
 }
 
-/// 每帧共享的全局 uniform（目前只有屏幕尺寸）。
+/// 每帧共享的全局 uniform：表面尺寸 + 逻辑→表面的等比缩放/居中。
+///
+/// # 为什么缩放参数放在 uniform 里、而不是 CPU 侧预算顶点位置
+///
+/// 顶点位置是**逻辑坐标**（640×480 那套，由 `ui_layout` / `.rat` / 打字机画布产出），
+/// 它们在 CPU 侧不该关心窗口多大。把「逻辑 → 表面」这一步放到顶点着色器里，
+/// 得到两个性质：
+///
+/// 1. **不可能漏**：所有绘制 API 都走同一条管线，新增绘制路径自动获得缩放；
+/// 2. **鼠标不会错位**：`window.rs` 用同一个 [`ViewTransform`] 把光标换回逻辑坐标，
+///    画面与点击共用一组 `scale/offset`。
+///
+/// # 布局（与 [`SHADER`] 里的 `struct Globals` 必须逐字段一致）
+///
+/// | 偏移 | 字段 | 含义 |
+/// |---|---|---|
+/// | 0 | `screen` | 实际表面尺寸（像素） |
+/// | 8 | `scale` | 等比缩放系数（逻辑像素 → 表面像素） |
+/// | 12 | `_pad0` | 对齐填充（后面是 vec2<f32>，必须 8 字节对齐） |
+/// | 16 | `offset` | 画面左上角在表面上的偏移（像素） |
+/// | 24 | `_pad1` | 补到 uniform 的 16 字节整数倍 |
+///
+/// 32 字节：`size_of` 由单测 `globals_is_32_bytes` 钉死 —— WGSL 的
+/// `struct` 对齐规则与 Rust 的 `repr(C)` 在这个布局下一致，但两者靠人眼同步
+/// 太容易错位（写错就是画面整体偏移/消失，而不是 panic）。
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 struct Globals {
-    /// 屏幕宽高（像素）
+    /// 实际表面宽高（像素）—— **不是**逻辑分辨率
     screen: [f32; 2],
-    /// 对齐填充，uniform 缓冲要求 16 字节
-    _pad: [f32; 2],
+    /// 等比缩放系数：`min(screen_w / logical_w, screen_h / logical_h)`
+    scale: f32,
+    /// 对齐填充（`offset` 是 vec2，起点必须 8 字节对齐）
+    _pad0: f32,
+    /// 画面左上角在表面上的偏移（像素）：黑边宽度就是它
+    offset: [f32; 2],
+    /// 对齐填充（uniform 缓冲按 16 字节对齐）
+    _pad1: [f32; 2],
+}
+
+impl Globals {
+    /// 由视口变换与表面尺寸拼出 uniform。
+    fn from_view(view: &ViewTransform) -> Self {
+        Self {
+            screen: [view.surface_w, view.surface_h],
+            scale: view.scale,
+            _pad0: 0.0,
+            offset: [view.offset_x, view.offset_y],
+            _pad1: [0.0; 2],
+        }
+    }
 }
 
 /// 顶点缓冲的初始容量（顶点数），不够会自动扩容。
@@ -230,6 +425,17 @@ pub struct Renderer {
     globals_buffer: wgpu::Buffer,
     globals_bind_group: wgpu::BindGroup,
     texture_layout: wgpu::BindGroupLayout,
+
+    /// 逻辑分辨率（游戏坐标的宽高）。
+    ///
+    /// 默认取 [`crate::SCREEN_WIDTH`] / [`crate::SCREEN_HEIGHT`]（640×480），
+    /// 可用 [`Renderer::set_logical_size`] 换成高清 mod 的分辨率。
+    /// CPU 侧所有绘制坐标都以它为准，**与表面像素无关**。
+    logical: (u32, u32),
+    /// 当前「逻辑 → 表面」变换，`resize` / `set_logical_size` 时重算
+    view: ViewTransform,
+    /// 是否把逻辑画面等比装进表面（`false` = 改造前的左上角 1:1，仅供对照）
+    fit_to_surface: bool,
 
     vertex_buffer: wgpu::Buffer,
     /// 顶点缓冲当前容量（顶点数，不是字节）
@@ -362,6 +568,12 @@ impl Renderer {
 
         let pipeline = build_pipeline(&device, &globals_layout, &texture_layout, format);
 
+        // 逻辑分辨率默认 640×480（原版的画面尺寸），起始视口按当前表面算。
+        // 表面尺寸此刻已确定（窗口刚建好），所以第一帧就是正确的铺法 ——
+        // 不必等第一次 `Resized`，否则会先闪一帧左上角 1:1 的画面。
+        let logical = (crate::SCREEN_WIDTH, crate::SCREEN_HEIGHT);
+        let view = ViewTransform::letterbox(logical.0, logical.1, width, height);
+
         let renderer = Self {
             device,
             queue,
@@ -371,6 +583,9 @@ impl Renderer {
             globals_buffer,
             globals_bind_group,
             texture_layout,
+            logical,
+            view,
+            fit_to_surface: true,
             vertex_buffer,
             vertex_capacity: INITIAL_VERTEX_CAP,
             vertices: Vec::new(),
@@ -689,6 +904,9 @@ impl Renderer {
     }
 
     /// 窗口尺寸变化后调用：重配交换链并刷新 uniform。
+    ///
+    /// 逻辑分辨率**保持不变**：缩放/居中参数按新表面重算，所以窗口拉大 =
+    /// 画面等比放大，窗口压扁 = 上下留黑边，绝不会拉伸变形。
     pub fn resize(&mut self, width: u32, height: u32) {
         if width == 0 || height == 0 {
             return;
@@ -696,20 +914,89 @@ impl Renderer {
         self.config.width = width;
         self.config.height = height;
         self.surface.configure(&self.device, &self.config);
+        self.refresh_view();
         self.write_globals();
     }
 
-    /// 当前交换链尺寸。
+    /// 当前交换链尺寸（实际表面像素）。
     pub fn size(&self) -> (u32, u32) {
         (self.config.width, self.config.height)
     }
 
-    /// 把屏幕尺寸写进 uniform。
-    fn write_globals(&self) {
-        let globals = Globals {
-            screen: [self.config.width as f32, self.config.height as f32],
-            _pad: [0.0; 2],
+    /// 当前逻辑分辨率（游戏坐标的宽高）。
+    pub fn logical_size(&self) -> (u32, u32) {
+        self.logical
+    }
+
+    /// 替换**逻辑分辨率** —— 给将来的高清 / 超分 mod 留的入口。
+    ///
+    /// # 它改变了什么、没改变什么
+    ///
+    /// * **改变**：`logical → 表面` 的缩放系数（画面元素按新分辨率重新铺满），
+    ///   以及鼠标换算用的分母（[`Renderer::view`]）。
+    /// * **不改变**：任何调用方画的数字。`ui_layout` 的矩形、`bg` 的 640×480、
+    ///   `adv_text` 的画布全是逻辑坐标 —— 高清 mod 要换的是**那些资源的尺寸**
+    ///   （贴图与布局表本身），而不是让它们去关心窗口像素。
+    ///
+    /// 也就是说：换成 1280×960 后，原本 `(320, 240)` 的 sprite 仍然落在
+    /// **画面正中**（逻辑坐标），而屏幕上它是 2 倍大。
+    ///
+    /// # 尺寸为 0
+    ///
+    /// 按 1 处理（与 [`ViewTransform::letterbox`] 一致）：0 会让缩放系数变成
+    /// 无穷大，一帧之内整个画面消失，且没有任何显式报错 —— 静默坏掉最难查，
+    /// 所以这里直接不给它这个机会。
+    pub fn set_logical_size(&mut self, width: u32, height: u32) {
+        let next = (width.max(1), height.max(1));
+        if next == self.logical {
+            return;
+        }
+        self.logical = next;
+        self.refresh_view();
+        self.write_globals();
+    }
+
+    /// 当前「逻辑 → 表面」变换（含 `scale` / `offset` / 逻辑与表面尺寸）。
+    ///
+    /// 上层（[`crate::App`]）拿它把光标换回逻辑坐标，保证「画到哪就点到哪」。
+    pub fn view(&self) -> ViewTransform {
+        self.view
+    }
+
+    /// 关掉等比适配，退回改造前的「逻辑坐标 1:1 贴在左上角」。
+    ///
+    /// 只用于逐像素对照旧行为；正常路径永远开着（全屏靠它铺满）。
+    pub fn fit_to_surface(&mut self, yes: bool) {
+        if self.fit_to_surface == yes {
+            return;
+        }
+        self.fit_to_surface = yes;
+        self.refresh_view();
+        self.write_globals();
+    }
+
+    /// 按当前逻辑分辨率与表面尺寸重算视口变换。
+    fn refresh_view(&mut self) {
+        self.view = if self.fit_to_surface {
+            ViewTransform::letterbox(
+                self.logical.0,
+                self.logical.1,
+                self.config.width,
+                self.config.height,
+            )
+        } else {
+            ViewTransform::identity(
+                self.logical.0,
+                self.logical.1,
+                self.config.width,
+                self.config.height,
+            )
         };
+    }
+
+    /// 把表面尺寸与缩放/偏移写进 uniform。
+    fn write_globals(&self) {
+        let globals = Globals::from_view(&self.view);
         self.queue
             .write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(&globals));
     }
@@ -799,7 +1086,12 @@ fn build_pipeline(
     })
 }
 
-/// sprite 着色器：像素坐标 → NDC，纹理直接采样，再乘顶点颜色。
+/// sprite 着色器：**逻辑坐标** → 等比缩放 + 居中 → NDC，纹理直接采样，再乘顶点颜色。
+///
+/// 顶点位置永远是逻辑坐标（640×480 体系）；「逻辑 → 表面像素」的缩放与黑边偏移
+/// 来自 [`Globals`]，由 [`ViewTransform`] 算好。表面恰好等于逻辑分辨率时
+/// `scale == 1`、`offset == 0`，`pos * scale + offset` 与直接取 `pos` 逐位相同
+/// （IEEE 乘 1 加 0 是精确运算），所以 640×480 窗口下的画面与改造前完全一致。
 ///
 /// 顶点颜色是 `.rat` 的 `diffuse` 落到屏幕上的唯一通道（见 [`Vertex::color`]）。
 /// 输出用**非预乘** alpha，与管线上的 `BlendState::ALPHA_BLENDING` 配对：
@@ -807,7 +1099,10 @@ fn build_pipeline(
 const SHADER: &str = r#"
 struct Globals {
     screen: vec2<f32>,
-    _pad: vec2<f32>,
+    scale: f32,
+    _pad0: f32,
+    offset: vec2<f32>,
+    _pad1: vec2<f32>,
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -827,10 +1122,17 @@ fn vs_main(
     @location(2) color: vec4<f32>,
 ) -> VsOut {
     var out: VsOut;
-    // 左上原点、Y 向下 → NDC
+    // 顶点位置是**逻辑坐标**（640×480 那套），先等比缩放 + 居中换到表面像素，
+    // 再由表面像素换到 NDC（左上原点、Y 向下）。
+    //
+    // 这两步的顺序不能反过来：缩放的是「画面」，居中偏移也是表面像素，
+    // 两者必须先合成一个仿射变换，才能保证 x/y 共用同一个 scale（不变形）。
+    // 运算顺序与 `ViewTransform::to_ndc`（CPU 侧单测副本）逐字一致 ——
+    // 否则「640×480 时逐位相同」的回归保证不成立。
+    let surface = pos * globals.scale + globals.offset;
     let ndc = vec2<f32>(
-        pos.x / globals.screen.x * 2.0 - 1.0,
-        1.0 - pos.y / globals.screen.y * 2.0,
+        surface.x / globals.screen.x * 2.0 - 1.0,
+        1.0 - surface.y / globals.screen.y * 2.0,
     );
     out.clip = vec4<f32>(ndc, 0.0, 1.0);
     out.uv = uv;
@@ -865,10 +1167,282 @@ mod tests {
         );
     }
 
-    /// uniform 必须是 16 字节，满足 uniform 缓冲最小对齐。
+    /// uniform 必须是 16 字节的整数倍，满足 uniform 缓冲对齐；
+    /// 且 `scale` / `offset` 的**字节偏移**必须与 WGSL 的 `struct Globals` 一致。
+    ///
+    /// 加缩放参数后从 16 变成 32 字节。这个数字**同时**是
+    /// `create_buffer(size: size_of::<Globals>())` 的来源；写错会让
+    /// `write_buffer` 越界或 GPU 读到垃圾 —— 表现是画面整体偏移/消失而不是 panic，
+    /// 所以必须由测试钉死。
     #[test]
-    fn globals_is_16_bytes() {
-        assert_eq!(std::mem::size_of::<Globals>(), 16);
+    fn globals_is_32_bytes() {
+        assert_eq!(std::mem::size_of::<Globals>(), 32);
+        assert_eq!(
+            std::mem::size_of::<Globals>() % 16,
+            0,
+            "uniform 要求 16 字节对齐"
+        );
+
+        // 字段偏移与 WGSL 布局（vec2 / f32 / f32 / vec2 / vec2）逐一对应。
+        // 用字节视图而不是 `offset_of!`：后者要到 1.77 才稳定，而本 workspace
+        // 声明的 `rust-version` 是 1.75，测试不该比产品代码要求更高的编译器。
+        let g = Globals {
+            screen: [640.0, 480.0],
+            scale: 2.5,
+            _pad0: 0.0,
+            offset: [7.0, 9.0],
+            _pad1: [0.0; 2],
+        };
+        let bytes = bytemuck::bytes_of(&g);
+        let f32_at = |o: usize| f32::from_ne_bytes(bytes[o..o + 4].try_into().unwrap());
+        assert_eq!(f32_at(0), 640.0, "screen.x 必须在偏移 0");
+        assert_eq!(f32_at(4), 480.0, "screen.y 必须在偏移 4");
+        assert_eq!(f32_at(8), 2.5, "scale 必须在偏移 8");
+        assert_eq!(f32_at(16), 7.0, "offset.x 必须在偏移 16（vec2 要求 8 字节对齐）");
+        assert_eq!(f32_at(20), 9.0, "offset.y 必须在偏移 20");
+    }
+
+    // -----------------------------------------------------------------------
+    // 逻辑分辨率 ↔ 表面像素（全屏铺满的核心）
+    //
+    // 这些测试是「全屏到底铺得对不对」唯一能在 `cargo test` 里验证的形式：
+    // 真窗口 + 真 GPU 只能靠肉眼截图（`target\fullscreen_evidence.png`），
+    // 但**缩放系数、偏移、有没有拉伸**都是纯算术，可以逐位断言。
+    // -----------------------------------------------------------------------
+
+    fn close(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-4
+    }
+
+    /// 逻辑 640×480 → 表面 640×480：**恒等**（scale 1.0、offset 0）。
+    ///
+    /// 这是最重要的回归项：默认窗口尺寸下，着色器算出的 NDC 必须与改造前
+    /// 逐位相同。`pos * 1.0 + 0.0` 在 IEEE 下是精确运算，所以这里连
+    /// NDC 的浮点值都要一模一样——不是「差不多」。
+    #[test]
+    fn view_640x480_is_identity() {
+        let v = ViewTransform::letterbox(640, 480, 640, 480);
+        assert_eq!(v.scale, 1.0, "窗口等于逻辑分辨率时缩放必须是精确的 1.0");
+        assert_eq!((v.offset_x, v.offset_y), (0.0, 0.0), "不该有任何偏移");
+        assert_eq!(v.image_rect(), Rect::new(0.0, 0.0, 640.0, 480.0));
+
+        // 与改造前的公式 `pos / screen * 2 - 1` 逐点比对（含四角与中心）
+        for (x, y) in [(0.0, 0.0), (320.0, 240.0), (640.0, 480.0), (12.5, 7.25)] {
+            let want = (x / 640.0 * 2.0 - 1.0, 1.0 - y / 480.0 * 2.0);
+            let got = v.to_ndc(x, y);
+            assert_eq!(got, want, "({x},{y}) 的 NDC 必须与改造前逐位相同");
+        }
+    }
+
+    /// 逻辑 640×480 → 表面 1280×960：scale **2.0**，offset 0。
+    #[test]
+    fn view_1280x960_doubles() {
+        let v = ViewTransform::letterbox(640, 480, 1280, 960);
+        assert_eq!(v.scale, 2.0);
+        assert_eq!((v.offset_x, v.offset_y), (0.0, 0.0));
+        assert_eq!(v.image_rect(), Rect::new(0.0, 0.0, 1280.0, 960.0));
+        // 逻辑右下角正好落到表面右下角 → NDC (1, -1)
+        let (nx, ny) = v.to_ndc(640.0, 480.0);
+        assert!(close(nx, 1.0) && close(ny, -1.0), "实际 ({nx},{ny})");
+    }
+
+    /// 逻辑 640×480 → 表面 1920×1080（16:9）：等比 **2.25**，**上下或左右留黑边**。
+    ///
+    /// 1920/640 = 3.0，1080/480 = 2.25 → 取更紧的 2.25，画面 1440×1080：
+    /// 高度铺满、**左右各 240 px 黑边**（这是 pillarbox，因为表面比 4:3 更宽）。
+    /// 关键是**不能**用 3.0（那会把画面拉宽 3/2.25 = 1.33 倍，明显变形）。
+    #[test]
+    fn view_1920x1080_letterboxes_with_scale_2_25() {
+        let v = ViewTransform::letterbox(640, 480, 1920, 1080);
+        assert_eq!(v.scale, 2.25, "必须取 min(3.0, 2.25)，用 max 就会拉伸变形");
+        let r = v.image_rect();
+        assert_eq!(r, Rect::new(240.0, 0.0, 1440.0, 1080.0), "居中、上下无黑边");
+        // 左右黑边合计正好等于表面宽度减去画面宽度
+        assert_eq!(1920.0 - r.w, 480.0, "左右黑边合计 480（每边 240）");
+        assert_eq!(r.x, 1920.0 - (r.x + r.w), "左右黑边必须对称");
+        // 画面**没有**超出表面
+        assert!(r.x >= 0.0 && r.y >= 0.0);
+        assert!(r.x + r.w <= 1920.0 + 0.5 && r.y + r.h <= 1080.0 + 0.5);
+        // 宽高比仍是 4:3 —— 变形的直接判据
+        assert!(close(r.w / r.h, 640.0 / 480.0), "画面比例被改变了 —— 说明拉伸了");
+        // 左黑边上：没有画面（换算是 None）
+        assert_eq!(v.surface_to_logical(0.0, 540.0), None, "左黑边不属于画面");
+        assert_eq!(v.surface_to_logical(239.9, 540.0), None, "贴着画面左沿仍是黑边");
+        // 画面左上角就是逻辑原点
+        let (lx, ly) = v.surface_to_logical(240.0, 0.0).expect("画面内应当能换算");
+        assert!(close(lx, 0.0) && close(ly, 0.0));
+    }
+
+    /// 逻辑 640×480 → 表面 1920×1080 的**另一个方向**：本机真实全屏尺寸 2048×1152。
+    ///
+    /// lead 给的实测数据：屏幕 2048×1152（125% DPI 下的物理像素），
+    /// `min(2048/640, 1152/480) = min(3.2, 2.4) = 2.4`，
+    /// 画面 1536×1152、**左右各 256 px 黑边**、垂直铺满。
+    /// 这条比 1920×1080 更重要：它是**这台机器真跑全屏时**会走的路径。
+    #[test]
+    fn view_2048x1152_pillarboxes_256px_each_side() {
+        let v = ViewTransform::letterbox(640, 480, 2048, 1152);
+        assert_eq!(v.scale, 2.4, "min(3.2, 2.4) = 2.4");
+        assert_eq!(
+            v.image_rect(),
+            Rect::new(256.0, 0.0, 1536.0, 1152.0),
+            "居中 1536×1152，左右各 256 黑边，上下无黑边"
+        );
+        // 垂直方向一个像素都不留：全屏时高度必须顶满
+        assert_eq!(v.offset_y, 0.0);
+        assert_eq!(v.image_rect().h, 1152.0);
+        // 左右黑边宽度对称
+        assert_eq!(v.offset_x, (2048.0 - 1536.0) / 2.0);
+        // 逻辑右下角 → NDC：x 没到 1（黑边），y 到底（-1）。这是「铺满高度」的证据。
+        let (nx, ny) = v.to_ndc(640.0, 480.0);
+        assert!(nx < 1.0, "右侧有黑边，x 不该到 1，实际 {nx}");
+        assert!(ny < 0.0 && close(ny, -1.0), "高度应当铺满到 -1，实际 {ny}");
+    }
+
+    /// 逻辑 640×480 → 表面 640×1200（很窄）：scale **1.0**，**上下留黑边**。
+    ///
+    /// `min(1.0, 2.5) = 1.0`，画面 640×480，上下各 (1200-480)/2 = 360 黑边。
+    /// 这是 letterbox 方向（表面比 4:3 更高）。
+    #[test]
+    fn view_640x1200_letterboxes_top_and_bottom() {
+        let v = ViewTransform::letterbox(640, 480, 640, 1200);
+        assert_eq!(v.scale, 1.0, "宽度是限制边，缩放只能 1 倍");
+        assert_eq!(
+            v.image_rect(),
+            Rect::new(0.0, 360.0, 640.0, 480.0),
+            "上下各 360 黑边，左右铺满"
+        );
+        assert_eq!(v.offset_x, 0.0);
+        // 上黑边 / 下黑边都是「画面之外」
+        assert_eq!(v.surface_to_logical(320.0, 0.0), None, "上黑边不属于画面");
+        assert_eq!(v.surface_to_logical(320.0, 359.9), None, "贴着画面上沿仍是黑边");
+        assert_eq!(v.surface_to_logical(320.0, 1080.0), None, "下黑边不属于画面");
+        // 画面第一行是逻辑 y=0
+        let (_, ly) = v.surface_to_logical(320.0, 360.0).expect("画面内");
+        assert!(close(ly, 0.0));
+    }
+
+    /// 逻辑 1280×960（模拟高清 mod）→ 表面 1280×960：**恒等**。
+    ///
+    /// 换成高清逻辑分辨率后，表面与之相等时仍然不缩放、不留黑边 ——
+    /// 也就是说「逻辑分辨率」这个自由度是正交的，「铺满」逻辑不受它影响。
+    #[test]
+    fn view_hd_mod_1280x960_is_identity() {
+        let v = ViewTransform::letterbox(1280, 960, 1280, 960);
+        assert_eq!(v.scale, 1.0);
+        assert_eq!((v.offset_x, v.offset_y), (0.0, 0.0));
+        assert_eq!(v.image_rect(), Rect::new(0.0, 0.0, 1280.0, 960.0));
+        for (x, y) in [(0.0, 0.0), (640.0, 480.0), (1280.0, 960.0)] {
+            let want = (x / 1280.0 * 2.0 - 1.0, 1.0 - y / 960.0 * 2.0);
+            assert_eq!(v.to_ndc(x, y), want, "高清逻辑分辨率下也必须是恒等");
+        }
+    }
+
+    /// 高清 mod 的**另一面**：1280×960 逻辑装进 640×480 表面时缩到一半。
+    ///
+    /// 这条钉住「逻辑分辨率真的参与了换算」，而不是只被存着没人用
+    /// （那是这类改动最容易出现的假实现：接口有、行为没有）。
+    #[test]
+    fn hd_logical_shrinks_into_small_surface() {
+        let v = ViewTransform::letterbox(1280, 960, 640, 480);
+        assert_eq!(v.scale, 0.5);
+        assert_eq!(v.image_rect(), Rect::new(0.0, 0.0, 640.0, 480.0));
+        // 逻辑 (640,480) 是画面中心 → 表面 (320,240) → NDC (0,0)
+        let (nx, ny) = v.to_ndc(640.0, 480.0);
+        assert!(close(nx, 0.0) && close(ny, 0.0), "实际 ({nx},{ny})");
+    }
+
+    /// 任意表面尺寸下：画面比例恒等于逻辑比例（**永不拉伸**），且不出界。
+    ///
+    /// 这是「用 min 而不是 max、x/y 共用一个 scale」的总判据，
+    /// 扫一整个尺寸矩阵比逐个手写更能拦下回归。
+    #[test]
+    fn image_never_stretches_at_any_surface_size() {
+        for (sw, sh) in [
+            (640, 480),
+            (1280, 960),
+            (1920, 1080),
+            (2048, 1152),
+            (2560, 1440),
+            (640, 1200),
+            (800, 480),
+            (480, 480),
+            (1000, 1000),
+            (1366, 768),
+            (3840, 2160),
+            (1, 1),
+            (0, 0),
+        ] {
+            let v = ViewTransform::letterbox(640, 480, sw, sh);
+            let r = v.image_rect();
+            assert!(r.w.is_finite() && r.h.is_finite(), "{sw}×{sh}: 出现 NaN");
+            assert!(v.scale > 0.0, "{sw}×{sh}: 缩放必须为正，实际 {}", v.scale);
+            assert!(
+                close(r.w / r.h, 640.0 / 480.0),
+                "{sw}×{sh}: 画面比例 {} != 4:3，画面被拉伸了",
+                r.w / r.h
+            );
+            // 不超出表面（1 px 容差吸收浮点尾差）
+            assert!(r.x >= -0.5 && r.y >= -0.5, "{sw}×{sh}: 画面跑到表面外");
+            assert!(
+                r.x + r.w <= sw.max(1) as f32 + 0.5 && r.y + r.h <= sh.max(1) as f32 + 0.5,
+                "{sw}×{sh}: 画面 {}×{} 超出表面",
+                r.w,
+                r.h
+            );
+            // 至少有一个方向铺满（等比 + 居中 的定义）
+            let fills_w = close(r.w, sw.max(1) as f32);
+            let fills_h = close(r.h, sh.max(1) as f32);
+            assert!(
+                fills_w || fills_h,
+                "{sw}×{sh}: 画面 {}×{} 两个方向都没铺满 —— 不是等比适配",
+                r.w,
+                r.h
+            );
+        }
+    }
+
+    /// `to_surface` 与 `surface_to_logical` 必须互逆，否则「画到哪」与「点到哪」错位。
+    #[test]
+    fn surface_and_logical_mapping_round_trip() {
+        for (sw, sh) in [(640, 480), (1280, 960), (2048, 1152), (1920, 1080)] {
+            let v = ViewTransform::letterbox(640, 480, sw, sh);
+            for (gx, gy) in [(0.0, 0.0), (123.5, 45.25), (639.0, 479.0), (320.0, 240.0)] {
+                let (px, py) = v.to_surface(gx, gy);
+                let (bx, by) = v
+                    .surface_to_logical(px, py)
+                    .unwrap_or_else(|| panic!("{sw}×{sh}: 回算 ({gx},{gy}) 落到黑边"));
+                assert!(
+                    close(bx, gx) && close(by, gy),
+                    "{sw}×{sh}: ({gx},{gy}) → ({px},{py}) → ({bx},{by})"
+                );
+            }
+        }
+    }
+
+    /// 表面为 0×0（最小化）不能产出 NaN / 0 缩放 —— 否则恢复时整帧顶点消失。
+    #[test]
+    fn degenerate_surface_does_not_produce_nan() {
+        let v = ViewTransform::letterbox(640, 480, 0, 0);
+        assert!(v.scale.is_finite() && v.scale > 0.0, "实际 scale={}", v.scale);
+        assert!(v.surface_w >= 1.0 && v.surface_h >= 1.0);
+        let (nx, ny) = v.to_ndc(0.0, 0.0);
+        assert!(nx.is_finite() && ny.is_finite(), "NDC 不能是 NaN");
+        // 逻辑尺寸为 0 也一样（高清 mod 传错参数时不能静默消失）
+        let v = ViewTransform::letterbox(0, 0, 640, 480);
+        assert!(v.scale.is_finite() && v.scale > 0.0);
+    }
+
+    /// `identity`（`App::scale_to_window(false)` 用的旧行为）不缩放、不偏移。
+    #[test]
+    fn identity_transform_keeps_pre_change_behaviour() {
+        let v = ViewTransform::identity(640, 480, 1920, 1080);
+        assert_eq!(v.scale, 1.0);
+        assert_eq!((v.offset_x, v.offset_y), (0.0, 0.0));
+        // 画面只占左上角 640×480，右边下边空着 —— 正是改造前的样子
+        assert_eq!(v.image_rect(), Rect::new(0.0, 0.0, 640.0, 480.0));
+        let (nx, _) = v.to_ndc(640.0, 0.0);
+        assert!(close(nx, 1280.0 / 1920.0 - 1.0), "实际 {nx}");
     }
 
     /// `TextureId` 只是 newtype，不应当有额外开销。
@@ -1237,20 +1811,21 @@ mod tests {
             ],
         });
 
-        // ---- globals（屏幕尺寸 640x480，与真实渲染一致）----
+        // ---- globals（640×480 逻辑 → 640×480 表面：恒等变换）----
+        //
+        // 用恒等而不是随便编一组数：这个测试同时兼作「默认窗口下变换确实是恒等」
+        // 的端到端证据 —— 全屏铺满的方块正好铺满目标纹理，一个像素都不差。
+        let view = ViewTransform::letterbox(640, 480, 640, 480);
         let globals_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("test globals"),
-            size: 16,
+            size: std::mem::size_of::<Globals>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         queue.write_buffer(
             &globals_buf,
             0,
-            bytemuck::bytes_of(&Globals {
-                screen: [640.0, 480.0],
-                _pad: [0.0; 2],
-            }),
+            bytemuck::bytes_of(&Globals::from_view(&view)),
         );
         let globals_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("test globals layout"),
@@ -1407,5 +1982,404 @@ mod tests {
             r255 > r128 && r128 > r0,
             "alpha 与亮度必须单调：{r255} > {r128} > {r0}"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // GPU 离屏验证：等比缩放 + 居中**真的**作用到了像素上
+    //
+    // # 为什么这条测试不可替代
+    //
+    // 上面那些 `view_*` 测试算的是 CPU 侧的 `ViewTransform`，它们证明不了
+    // 「这组数真的进了着色器」。中间的接缝有三处，每一处写错都表现为
+    // **画面整体偏移或大小不对，但没有任何报错**：
+    //
+    //   1. `Globals` 的字段偏移与 WGSL 的 `struct Globals` 不一致
+    //      （`globals_is_32_bytes` 只验证了 Rust 侧，没验证 WGSL 侧）；
+    //   2. `write_globals` 没把新值写进去（例如忘了在 `resize` 后调用）；
+    //   3. 着色器里 `pos * scale + offset` 的运算顺序/符号写错。
+    //
+    // 这条测试用**生产管线**（`build_pipeline` + 真 `SHADER` + 真 `Globals`）
+    // 把整块逻辑画面画进离屏纹理，再把像素读回来，按 `ViewTransform` 算出的
+    // 期望边界逐像素比对。没有 GPU 的环境优雅跳过。
+    // -----------------------------------------------------------------------
+
+    /// 离屏渲染一次「铺满整个逻辑画面的白色方块」，返回 (像素, 行跨度, 宽, 高)。
+    ///
+    /// 抽出这个辅助函数是因为下面要对好几种表面尺寸重复同一条链路：
+    /// 建纹理 → 建 uniform → 画 → 读回。其中「每行 256 字节对齐」这类
+    /// wgpu 细节很容易在复制粘贴时漏掉一处，然后测试就静默读错行。
+    #[allow(clippy::too_many_arguments)]
+    fn render_full_quad_offscreen(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pipeline: &wgpu::RenderPipeline,
+        globals_bind: &wgpu::BindGroup,
+        tex_bind: &wgpu::BindGroup,
+        view: &ViewTransform,
+        w: u32,
+        h: u32,
+    ) -> (Vec<u8>, u32) {
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("letterbox target"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
+
+        // 顶点用**整个逻辑画面**（0,0)-(logical_w,logical_h)：这样画出来的
+        // 白色区域就是「画面矩形」，它在表面上的边界正是要验证的东西。
+        let quad = Vertex::quad(
+            Rect::new(0.0, 0.0, view.logical_w, view.logical_h),
+            [0.0, 0.0, 1.0, 1.0],
+            NO_TINT,
+        );
+        let vbuf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("letterbox vertices"),
+            size: std::mem::size_of_val(&quad) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&vbuf, 0, bytemuck::cast_slice(&quad));
+
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("letterbox encoder"),
+        });
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("letterbox pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        // 纯黑清屏 = 「黑边」。与真实 `end_frame` 的清屏色不同，
+                        // 但这里只关心「有没有被画到」，纯黑最没有歧义。
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, globals_bind, &[]);
+            pass.set_bind_group(1, tex_bind, &[]);
+            pass.set_vertex_buffer(0, vbuf.slice(..));
+            pass.draw(0..6, 0..1);
+        }
+
+        let unpadded = w * 4;
+        let padded = unpadded.div_ceil(256) * 256;
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("letterbox readback"),
+            size: (padded * h) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &target,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(Some(enc.finish()));
+
+        let slice = readback.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        device.poll(wgpu::Maintain::Wait);
+        let data = slice.get_mapped_range().to_vec();
+        readback.unmap();
+        (data, padded)
+    }
+
+    /// 等比缩放 + 居中在**真实渲染**里生效：黑边宽度与 `ViewTransform` 算出的一致。
+    ///
+    /// 五个 case 与任务书要求的表一一对应（外加本机全屏的 2048×1152）。
+    /// 每个 case 检查三件事：
+    ///
+    /// 1. 画面矩形**内部**是白的（确实画到了）；
+    /// 2. 画面矩形**外面**（黑边）是黑的（确实没拉伸出去）；
+    /// 3. 边界正好落在 `offset` 那一像素上（不是「差不多」）。
+    #[test]
+    fn gpu_letterbox_matches_computed_transform() {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let Some(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::default(),
+                force_fallback_adapter: false,
+                compatible_surface: None,
+            }))
+        else {
+            eprintln!("跳过：这台机器没有可用 GPU 适配器");
+            return;
+        };
+        let (device, queue) = pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("rt-gfx letterbox test"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::default(),
+                memory_hints: wgpu::MemoryHints::default(),
+            },
+            None,
+        ))
+        .expect("请求设备失败");
+
+        // 1x1 纯白贴图：白色全部来自「画到了哪里」，不掺任何采样杂音
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("1x1 white"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &[255, 255, 255, 255],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        let tex_view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor::default());
+        let tex_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("letterbox texture layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let tex_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("letterbox texture bind"),
+            layout: &tex_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&tex_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+            ],
+        });
+        let globals_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("letterbox globals layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let pipeline = build_pipeline(
+            &device,
+            &globals_layout,
+            &tex_layout,
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+
+        // 表面尺寸 → 期望的缩放/偏移由**产品代码**算，测试只验证「渲染结果与它一致」。
+        // 也就是说：这里不重复实现一遍数学（那只是自证），而是验证
+        // 「uniform → WGSL → 光栅化」这条链没有把算好的数弄丢。
+        let cases: [(u32, u32); 6] = [
+            (640, 480),   // 恒等（回归主 case）
+            (1280, 960),  // 2 倍
+            (1920, 1080), // 2.25 + 左右黑边
+            (2048, 1152), // 2.4 + 左右 256 黑边（本机全屏）
+            (640, 1200),  // 1.0 + 上下黑边
+            (1280, 960),  // 高清逻辑 1280×960 → 恒等（下面单独换 logical 再跑一次）
+        ];
+        let logical_override = [None, None, None, None, None, Some((1280u32, 960u32))];
+
+        for (idx, (sw, sh)) in cases.iter().copied().enumerate() {
+            let logical = logical_override[idx].unwrap_or((640, 480));
+            let view = ViewTransform::letterbox(logical.0, logical.1, sw, sh);
+
+            let globals_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("letterbox globals"),
+                size: std::mem::size_of::<Globals>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            queue.write_buffer(
+                &globals_buf,
+                0,
+                bytemuck::bytes_of(&Globals::from_view(&view)),
+            );
+            let globals_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("letterbox globals bind"),
+                layout: &globals_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: globals_buf.as_entire_binding(),
+                }],
+            });
+
+            let (data, padded) = render_full_quad_offscreen(
+                &device,
+                &queue,
+                &pipeline,
+                &globals_bind,
+                &tex_bind,
+                &view,
+                sw,
+                sh,
+            );
+            let px = |x: u32, y: u32| -> u8 {
+                data[(y * padded + x * 4) as usize]
+            };
+
+            let r = view.image_rect();
+            let (left, top) = (r.x as u32, r.y as u32);
+            let (right, bottom) = ((r.x + r.w) as u32, (r.y + r.h) as u32);
+            let mid_x = sw / 2;
+            let mid_y = sh / 2;
+
+            // 1) 画面中心必须是白的 —— 证明「画上了」，也证明 uniform 没写歪
+            assert!(
+                px(mid_x, mid_y) > 250,
+                "{sw}×{sh}(逻辑 {}×{}): 画面中心应当是白的，实际 {}",
+                logical.0,
+                logical.1,
+                px(mid_x, mid_y)
+            );
+
+            // 2) 黑边必须是黑的 —— 证明「没拉伸出去」
+            if left > 0 {
+                assert!(
+                    px(left - 1, mid_y) <= 2,
+                    "{sw}×{sh}: 左黑边最后一列 x={} 应当黑，实际 {}（画面左边跑了 {}）",
+                    left - 1,
+                    px(left - 1, mid_y),
+                    left - 1
+                );
+                assert!(
+                    px(0, mid_y) <= 2,
+                    "{sw}×{sh}: 最左列必须黑，实际 {}",
+                    px(0, mid_y)
+                );
+                assert!(
+                    px(left, mid_y) > 250,
+                    "{sw}×{sh}: 画面第一列 x={left} 应当白，实际 {}",
+                    px(left, mid_y)
+                );
+            }
+            if right < sw {
+                assert!(
+                    px(right - 1, mid_y) > 250,
+                    "{sw}×{sh}: 画面最后一列 x={} 应当白，实际 {}",
+                    right - 1,
+                    px(right - 1, mid_y)
+                );
+                assert!(
+                    px(right, mid_y) <= 2,
+                    "{sw}×{sh}: 右黑边第一列 x={right} 应当黑，实际 {}",
+                    px(right, mid_y)
+                );
+                assert!(
+                    px(sw - 1, mid_y) <= 2,
+                    "{sw}×{sh}: 最右列必须黑，实际 {}",
+                    px(sw - 1, mid_y)
+                );
+            }
+            if top > 0 {
+                assert!(
+                    px(mid_x, top - 1) <= 2,
+                    "{sw}×{sh}: 上黑边最后一行 y={} 应当黑，实际 {}",
+                    top - 1,
+                    px(mid_x, top - 1)
+                );
+                assert!(
+                    px(mid_x, top) > 250,
+                    "{sw}×{sh}: 画面第一行 y={top} 应当白，实际 {}",
+                    px(mid_x, top)
+                );
+            }
+            if bottom < sh {
+                assert!(
+                    px(mid_x, bottom - 1) > 250,
+                    "{sw}×{sh}: 画面最后一行应当白，实际 {}",
+                    px(mid_x, bottom - 1)
+                );
+                assert!(
+                    px(mid_x, bottom) <= 2,
+                    "{sw}×{sh}: 下黑边第一行应当黑，实际 {}",
+                    px(mid_x, bottom)
+                );
+            }
+
+            // 3) 画面必须顶满至少一个方向：否则就是「等倍数缩小」而不是「铺满」
+            let fills = right == sw || (bottom == sh && top == 0);
+            assert!(
+                fills,
+                "{sw}×{sh}(逻辑 {}×{}): 画面 {}×{} 没有铺满任何一个方向 —— 全屏会留黑边圈",
+                logical.0,
+                logical.1,
+                r.w,
+                r.h
+            );
+        }
     }
 }

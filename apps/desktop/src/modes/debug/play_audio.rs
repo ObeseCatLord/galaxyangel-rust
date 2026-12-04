@@ -5,11 +5,11 @@
 
 use std::process::ExitCode;
 
-use super::{check_no_unknown, present, value, DebugCmd};
+use super::{present, scan, value, DebugCmd};
 
 /// 解析 `NAME` 与 `--audio-*` 四个开关。
 pub(super) fn parse(args: &[String]) -> Result<DebugCmd, String> {
-    check_no_unknown(
+    let positional = scan(
         "play-audio",
         args,
         &["--audio-gain", "--audio-fade-ms", "--audio-secs"],
@@ -22,7 +22,7 @@ pub(super) fn parse(args: &[String]) -> Result<DebugCmd, String> {
     // 解析失败时报错而不是静默忽略（同 --tick/--route 的理由：一个打错的名字会走
     // 「找不到资源 → 播失败」的正常错误路径，看起来像「这个文件本来就不存在」
     // 而不是「参数写错了」）。
-    let Some(name) = args.iter().find(|a| !a.starts_with('-')).cloned() else {
+    let Some(name) = positional.first().cloned() else {
         return Err(
             "--debug play-audio 需要一个资源名，例如 --debug play-audio title.wav".to_owned(),
         );

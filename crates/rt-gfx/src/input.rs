@@ -10,27 +10,23 @@
 //!
 //! 1. [`InputEvent`] —— 与 winit 解耦的语义事件。**上层不用 import winit**
 //!    （`apps/desktop` 的 `Cargo.toml` 里确实没有 winit 依赖）。
-//! 2. [`Viewport`] / [`to_game_coords`] —— 窗口像素 ↔ 游戏坐标（640×480）换算。
+//! 2. [`Viewport`] / [`to_game_coords`] —— 窗口像素 ↔ 逻辑坐标换算。
 //!
 //! # 坐标换算的**事实依据**（不是猜的）
 //!
-//! 先看现在渲染到底怎么映射：
+//! 渲染侧的换算在顶点着色器里（`renderer.rs` 的 `SHADER`），参数由
+//! [`ViewTransform`] 算好：
 //!
-//! * `renderer.rs` 的着色器：`ndc = pos / globals.screen * 2 - 1`；
-//! * `globals.screen` 在 `Renderer::resize` 里被设成**交换链尺寸**，
-//!   也就是窗口的内区物理像素（`window.inner_size()`）。
+//! ```text
+//! 表面像素 = 逻辑坐标 * scale + offset
+//! scale    = min(surface_w / logical_w, surface_h / logical_h)
+//! offset   = 居中后剩下的黑边（左右或上下）
+//! ```
 //!
-//! 也就是说，今天的渲染是「**游戏坐标 = 窗口物理像素**，1:1、原点左上、
-//! 没有缩放也没有偏移」。窗口 640×480 时两者恰好重合，所以看不出问题；
-//! 一旦把窗口拉大（审计 `L27`），内容会贴着左上角不变大 —— 鼠标换算要是
-//! 直接照抄这个 1:1，在「游戏坐标必须是 0..640」的语义下就错了
-//! （拉大到 800 宽时鼠标右半边会给出 x>640 的非法游戏坐标）。
-//!
-//! 所以这里显式引入「视口」（[`Viewport`]）：**把 640×480 等比装进窗口内区，
-//! 多出来的部分留黑边**。`window.rs` 用同一个视口把绘制坐标缩放回窗口像素
-//! （`Renderer::draw_uv` 本来就收显式宽高），于是**画面与鼠标永远一致**，
-//! 而且窗口恰好 640×480 时视口就是整窗、缩放系数 1.0，
-//! 绘制调用与改造前逐参数相同 —— 默认尺寸下零视觉变化。
+//! 鼠标必须走**同一组** `scale/offset`，否则「画到哪」与「点到哪」会错位。
+//! 所以 [`Viewport`] 不是另写一份数学，而是 [`ViewTransform`] 的一个
+//! 「矩形视图」适配层（[`Viewport::from_view`]）——`window.rs` 直接拿
+//! 渲染器当前生效的那个变换来构造它，**单一事实来源**。
 //!
 //! # 为什么黑边外的点返回 `None` 而不是 clamp
 //!
@@ -43,7 +39,8 @@
 use winit::event::{ElementState, MouseButton, MouseScrollDelta};
 use winit::keyboard::{KeyCode, PhysicalKey};
 
-use crate::{SCREEN_HEIGHT, SCREEN_WIDTH};
+use crate::renderer::ViewTransform;
+use crate::logical_size;
 
 /// 物理像素里一行滚轮折算多少像素（`PixelDelta` 分支用）。
 ///
@@ -212,9 +209,16 @@ pub enum InputEvent {
 // 视口与坐标换算
 // ---------------------------------------------------------------------------
 
-/// 「640×480 游戏画面」在窗口内区里占据的矩形（窗口物理像素）。
+/// 「逻辑画面」在窗口内区里占据的矩形（窗口物理像素）。
 ///
 /// 等比缩放 + 居中，多出来的部分就是黑边。见模块文档「坐标换算的事实依据」。
+///
+/// # 与 [`ViewTransform`] 的关系
+///
+/// 这里**不重复**缩放数学：`x/y/w/h` 就是 [`ViewTransform::image_rect`] 的
+/// 逐字段拷贝，`scale()` 就是它的 `scale`。保留这个类型是为了让输入侧与渲染侧
+/// 的**数值来源唯一**（[`Viewport::from_view`]），同时不给调用方塞进
+/// `surface_w` / `logical_w` 这些它用不到的字段。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Viewport {
     /// 左上角 X（窗口物理像素）
@@ -225,115 +229,101 @@ pub struct Viewport {
     pub w: f32,
     /// 高（窗口物理像素）
     pub h: f32,
+    /// 等比缩放系数（逻辑像素 → 窗口物理像素），x/y 共用
+    pub scale: f32,
 }
 
 impl Viewport {
-    /// **改造前的事实行为**：游戏坐标 1:1 等于窗口物理像素、原点左上、不缩放。
+    /// 从渲染器当前生效的视口变换派生 —— **正常路径只有这一个构造方式**。
     ///
-    /// 与 [`Viewport::fit`] 的区别只在窗口不是 640×480 时：这里不缩放，
-    /// 画面永远只占窗口左上角 640×480 那一块（窗口拉大后右边和下边空着）。
+    /// `window.rs` 每帧用 `renderer.view()` 喂它，于是鼠标换算与画面
+    /// 用的是同一组 `scale/offset`：改了缩放/黑边，两边一起改，不可能漂移。
+    pub fn from_view(v: &ViewTransform) -> Self {
+        let r = v.image_rect();
+        Self {
+            x: r.x,
+            y: r.y,
+            w: r.w,
+            h: r.h,
+            scale: v.scale,
+        }
+    }
+
+    /// 按「逻辑分辨率 + 窗口尺寸」直接构造（等价于 `letterbox` 后取矩形）。
+    ///
+    /// `logical` 传当前逻辑分辨率（[`crate::logical_size`]），**不是**写死的 640×480 ——
+    /// 高清 mod 换了逻辑分辨率之后，这个参数必须跟着变，否则画面与鼠标会错位。
+    pub fn fit_with(logical: (u32, u32), window_w: u32, window_h: u32) -> Self {
+        Self::from_view(&ViewTransform::letterbox(
+            logical.0, logical.1, window_w, window_h,
+        ))
+    }
+
+    /// 用**当前全局逻辑分辨率**把 `(逻辑, 窗口宽, 窗口高)` 里的逻辑部分补上。
+    ///
+    /// 旧签名是 `Viewport::fit(window_w, window_h)`（隐含逻辑 640×480）。
+    /// 高清 mod 换了逻辑分辨率后那个隐含前提就不成立了 —— 所以默认值改成
+    /// 从 [`crate::logical_size`] 读：调用点不必改，行为自动跟着逻辑分辨率走。
+    pub fn fit(window_w: u32, window_h: u32) -> Self {
+        Self::fit_with(logical_size(), window_w, window_h)
+    }
+
+    /// **改造前的事实行为**：逻辑坐标 1:1 等于窗口物理像素、原点左上、不缩放。
+    ///
+    /// 与 [`Viewport::fit`] 的区别只在窗口不是逻辑尺寸时：这里不缩放，
+    /// 画面永远只占窗口左上角那一块（窗口拉大后右边和下边空着）。
     ///
     /// 保留它有两个用途：① `App::scale_to_window(false)` 能把缩放关掉、
     /// 退回改造前的老行为；② 测试里需要一个「不缩放」的显式参照。
-    pub fn pixel_exact() -> Self {
+    pub fn pixel_exact(logical: (u32, u32)) -> Self {
         Self {
             x: 0.0,
             y: 0.0,
-            w: SCREEN_WIDTH as f32,
-            h: SCREEN_HEIGHT as f32,
+            w: logical.0.max(1) as f32,
+            h: logical.1.max(1) as f32,
+            scale: 1.0,
         }
     }
 
-    /// 把 640×480 按**整数倍**装进窗口内区并居中（多出来的部分是黑边）。
+    /// 窗口像素 → 逻辑像素的缩放系数 `(sx, sy)`。
     ///
-    /// # 为什么必须是整数倍（这不是审美问题）
-    ///
-    /// 贴图采样用的是 [`FilterMode::Nearest`]（像素画必须这样，见
-    /// `renderer.rs` 的「sprite sampler」），在**非整数倍**下每个游戏像素
-    /// 映射到的屏幕像素数不等：1.25 倍时每 5 个游戏像素里有 4 个被复制成
-    /// 2 个、1 个保持 1 个，于是画面上出现**不规则的粗一行细一行**，
-    /// 看起来就是一层颗粒/锯齿。原版是 640×480 全屏、1:1 逐像素，
-    /// 所以根本没有这个问题 —— 要还原它的观感就必须整数倍。
-    ///
-    /// 本机实测过一次真实案例：DPI=120（125% 缩放），`LogicalSize(640,480)`
-    /// 被 winit 换算成物理 800×600，即 1.25 倍 ⇒ 整个画面全是锯齿。
-    /// 所以窗口尺寸也应该按**物理像素**给（见 `window.rs` 的 `init`）。
-    ///
-    /// 倍数取 `min(win_w / 640, win_h / 480)` 的**向下取整**，且至少 1
-    /// （窗口比 640×480 还小时只能退化成缩小，此时用小数倍，
-    /// 因为「显示不全」比「有锯齿」更糟）。
-    ///
-    /// # 参数
-    ///
-    /// `window_w` / `window_h` 必须是**物理**像素，不能是逻辑像素。
-    pub fn fit(window_w: u32, window_h: u32) -> Self {
-        let (win_w, win_h) = (window_w.max(1) as f32, window_h.max(1) as f32);
-        let game_w = SCREEN_WIDTH as f32;
-        let game_h = SCREEN_HEIGHT as f32;
-        let raw = (win_w / game_w).min(win_h / game_h);
-        // 整数倍：向下取整到 >=1 的整数；窗口装不下 1 倍时才允许小数
-        // （「显示不全」比「有锯齿」更糟）。
-        let (scale, integral) = if raw >= 1.0 {
-            (raw.floor(), true)
-        } else {
-            (raw, false)
-        };
-        let (w, h) = (game_w * scale, game_h * scale);
-        let (cx, cy) = ((win_w - w) * 0.5, (win_h - h) * 0.5);
-        // 居中偏移只在**整数倍**时向下取整：此时它是为了让吸附后的四边
-        // 落在整数像素上（否则 `Nearest` 在边缘会有一个像素的软边）。
-        // 小数倍是「窗口比 640×480 还小」的兜底路径，那里没有像素对齐可言，
-        // 取整反而会把视口边界挪进窗口内，让原本在外面的点变成「在里面」。
-        Self {
-            x: if integral { cx.floor() } else { cx },
-            y: if integral { cy.floor() } else { cy },
-            w,
-            h,
-        }
-    }
-
-    /// 窗口像素 → 游戏像素的缩放系数 `(sx, sy)`。
-    ///
-    /// 等比缩放时两者相等。分开返回是因为 [`Viewport::pixel_exact`] 的视口
-    /// 在超大窗口里只是一个固定的 640×480，两者仍是 1.0；
-    /// 而将来的「拉伸填满」用法会让它们不等。
+    /// 等比缩放时两者相等（本类型只有这一个 `scale` 字段，结构上不可能不等）。
+    /// 保留元组返回是因为有调用点按元组取用；将来做「拉伸填满」时这里会分叉。
     pub fn scale(&self) -> (f32, f32) {
-        (self.w / SCREEN_WIDTH as f32, self.h / SCREEN_HEIGHT as f32)
+        (self.scale, self.scale)
     }
 
     /// 该点是否落在视口内（黑边上返回 `false`）。
     ///
     /// 用**半开区间** `[x, x+w)`：右/下边界那一列像素已经属于黑边，
-    /// 这样换算出来的游戏坐标严格落在 `0..640` / `0..480`，
-    /// 正好是 `Vec` 下标与 640×480 缓冲区能接受的范围。
+    /// 这样换算出来的逻辑坐标严格落在 `0..logical_w` / `0..logical_h`，
+    /// 正好是 `Vec` 下标与逻辑缓冲区能接受的范围。
     pub fn contains(&self, px: f32, py: f32) -> bool {
         px >= self.x && px < self.x + self.w && py >= self.y && py < self.y + self.h
     }
 
-    /// 窗口像素 → 游戏坐标。落在黑边上返回 `None`（理由见模块文档）。
+    /// 窗口像素 → 逻辑坐标。落在黑边上返回 `None`（理由见模块文档）。
     pub fn to_game(&self, px: f32, py: f32) -> Option<(f32, f32)> {
         if !self.contains(px, py) {
             return None;
         }
-        let (sx, sy) = self.scale();
-        // scale 恒为正（w/h 来自 max(1) 与正系数），不必防 0 除
-        Some(((px - self.x) / sx, (py - self.y) / sy))
+        // scale 恒为正（来自 max(1) 与正系数），不必防 0 除
+        Some(((px - self.x) / self.scale, (py - self.y) / self.scale))
     }
 
-    /// 游戏坐标 → 窗口像素（画图时用，与 [`Viewport::to_game`] 互逆）。
+    /// 逻辑坐标 → 窗口像素（画图时用，与 [`Viewport::to_game`] 互逆）。
     ///
     /// **不**做越界检查：超出画面的 sprite（例如 `UiLayout` 里已经报告的
-    /// 「超出 640×480」窗口）本来就该被画出去然后被裁剪掉，
+    /// 「超出逻辑分辨率」窗口）本来就该被画出去然后被裁剪掉，
     /// 而不是在这里被悄悄丢掉位置。
     pub fn to_window(&self, gx: f32, gy: f32) -> (f32, f32) {
-        let (sx, sy) = self.scale();
-        (self.x + gx * sx, self.y + gy * sy)
+        (self.x + gx * self.scale, self.y + gy * self.scale)
     }
 }
 
-/// 窗口像素 → 游戏坐标（640×480）；落在黑边上返回 `None`。
+/// 窗口像素 → 逻辑坐标；落在黑边上返回 `None`。
 ///
-/// 这是给测试与单点换算用的**便捷函数**：内部按 [`Viewport::fit`] 从窗口
+/// 这是给测试与单点换算用的**便捷函数**：内部按 `Viewport::fit` 从窗口
 /// 内区尺寸推出视口。需要复用同一个视口（每帧都要用）时，
 /// 先建 [`Viewport`] 再调 [`Viewport::to_game`]，省掉重复计算。
 ///
@@ -505,7 +495,7 @@ mod tests {
 
     // ---- 1) 640×480：恒等映射 ----
 
-    /// 视口与窗口完全重合时，游戏坐标 == 窗口像素，一个数值都不许变。
+    /// 视口与窗口完全重合时，逻辑坐标 == 窗口像素，一个数值都不许变。
     ///
     /// 这是「默认窗口尺寸下零视觉/零行为变化」的保证。
     #[test]
@@ -517,7 +507,8 @@ mod tests {
                 x: 0.0,
                 y: 0.0,
                 w: 640.0,
-                h: 480.0
+                h: 480.0,
+                scale: 1.0,
             }
         );
 
@@ -536,7 +527,7 @@ mod tests {
 
     // ---- 2) 1280×960：坐标减半 ----
 
-    /// 整 2 倍窗口：游戏坐标 = 窗口像素 / 2，范围仍是 0..640。
+    /// 整 2 倍窗口：逻辑坐标 = 窗口像素 / 2，范围仍是 0..640。
     #[test]
     fn viewport_1280x960_halves_coords() {
         assert_eq!(
@@ -545,7 +536,8 @@ mod tests {
                 x: 0.0,
                 y: 0.0,
                 w: 1280.0,
-                h: 960.0
+                h: 960.0,
+                scale: 2.0,
             }
         );
         let (gx, gy) = to_game_coords(640.0, 480.0, 1280, 960).unwrap();
@@ -562,34 +554,71 @@ mod tests {
         assert!(close(gx, 639.5) && close(gy, 479.5), "实际 ({gx},{gy})");
     }
 
-    // ---- 2b) 整数倍缩放：倍率必须是整数，否则 Nearest 采样会出颗粒 ----
+    // ---- 2b) 等比缩放：允许小数倍（全屏必须真的铺满）----
 
-    /// 800×600（本机 DPI=120 时 `LogicalSize(640,480)` 的实际物理尺寸）
-    /// **不能**按 1.25 倍铺满，必须吸附到 1 倍 + 黑边。
+    /// 1920×1080（16:9 全屏）：等比 **2.25**，左右各 240 px 黑边。
     ///
-    /// 这是真实踩过的坑：1.25 倍下每 5 个游戏像素里有 4 个被复制成 2 个、
-    /// 剩下 1 个保持 1 个，画面上就是不规则的粗一行细一行（颗粒/锯齿）。
+    /// # 这条测试改写过（原来是「必须整数倍」）
+    ///
+    /// 旧实现把倍率**向下取整**（1920×1080 取 2 倍），理由是 `Nearest` 采样在
+    /// 非整数倍下会出现「粗一行细一行」的颗粒。代价是**全屏时画面只占
+    /// 1280×960，四周一大片黑边** —— 那正是用户投诉的「点进全屏他都没办法
+    /// 全屏」。现在优先保证铺满，像素颗粒是已知的、可接受的取舍。
     #[test]
-    fn integer_scale_rejects_125_percent() {
-        let vp = Viewport::fit(800, 600);
+    fn full_hd_uses_exact_ratio_2_25() {
+        let vp = Viewport::fit(1920, 1080);
         assert!(
-            close(vp.scale().0, 1.0),
-            "800×600 必须吸附到 1 倍，实际 {} 倍",
-            vp.scale().0
+            close(vp.scale, 2.25),
+            "1920×1080 必须等比 2.25，实际 {}",
+            vp.scale
         );
-        assert_eq!((vp.w, vp.h), (640.0, 480.0));
-        // 居中：左右各留 80，上下各留 60
-        assert!(
-            close(vp.x, 80.0) && close(vp.y, 60.0),
-            "实际 ({},{})",
-            vp.x,
-            vp.y
-        );
+        // 画面 1440×1080：高度铺满、左右各留 240
+        assert!(close(vp.w, 1440.0) && close(vp.h, 1080.0), "实际 {vp:?}");
+        assert!(close(vp.x, 240.0) && close(vp.y, 0.0), "实际 {vp:?}");
+        // 左黑边外的点不属于画面
+        assert_eq!(to_game_coords(0.0, 540.0, 1920, 1080), None);
+        // 画面内：坐标按 2.25 反算
+        let (gx, gy) = to_game_coords(240.0, 0.0, 1920, 1080).unwrap();
+        assert!(close(gx, 0.0) && close(gy, 0.0));
+        let (gx, gy) = to_game_coords(960.0, 540.0, 1920, 1080).unwrap();
+        assert!(close(gx, 320.0) && close(gy, 240.0), "实际 ({gx},{gy})");
     }
 
-    /// 任意窗口尺寸下倍率都必须是整数（或退化成 <1 的小数）。
+    /// 本机全屏尺寸 2048×1152（125% DPI）：等比 **2.4**，左右各 256 px 黑边。
+    ///
+    /// 这是**这台机器真跑全屏时会走的路径**，所以单独钉一条。
     #[test]
-    fn fitted_scale_is_always_integral() {
+    fn native_2048x1152_uses_exact_ratio_2_4() {
+        let vp = Viewport::fit(2048, 1152);
+        assert!(close(vp.scale, 2.4), "实际 {} 倍", vp.scale);
+        assert!(close(vp.w, 1536.0) && close(vp.h, 1152.0), "实际 {vp:?}");
+        assert!(close(vp.x, 256.0) && close(vp.y, 0.0), "实际 {vp:?}");
+        // 高度铺满：逻辑 y=480 落在屏幕最底行附近
+        let (_, gy) = to_game_coords(1024.0, 1151.0, 2048, 1152).unwrap();
+        assert!(gy < 480.0 && gy > 479.0, "实际 gy={gy}");
+    }
+
+    /// 800×600（本机 DPI=120 时 `LogicalSize(640,480)` 的实际物理尺寸）：
+    /// scale 1.5（不再是旧实现的吸附到 1 倍）。
+    ///
+    /// 这条钉的是**行为变更本身**：旧实现为了像素完美把倍率取整，
+    /// 新实现为了「窗口多大就铺多大」用精确倍率。画面仍然是 4:3、
+    /// 居中、不拉伸 —— 只是不再吸附。
+    #[test]
+    fn fractional_scale_is_used_instead_of_snapping() {
+        let vp = Viewport::fit(800, 600);
+        assert!(close(vp.scale, 1.25), "实际 {} 倍", vp.scale);
+        assert_eq!((vp.w, vp.h), (800.0, 600.0));
+        // 正好铺满，没有黑边
+        assert!(close(vp.x, 0.0) && close(vp.y, 0.0));
+    }
+
+    /// 任意窗口尺寸下画面比例都不变（**永不拉伸**），且至少铺满一个方向。
+    ///
+    /// 取代了旧实现「倍率必须是整数」的那条断言：现在钉的语义是
+    /// 「等比 + 居中 + 铺满」，比「倍数取整」更贴近用户要的「全屏」。
+    #[test]
+    fn viewport_always_keeps_aspect_and_fills_one_axis() {
         for (w, h) in [
             (640, 480),
             (800, 600),
@@ -597,35 +626,36 @@ mod tests {
             (1280, 960),
             (1366, 768),
             (1920, 1080),
+            (2048, 1152),
             (2560, 1440),
             (800, 480),
             (1000, 1000),
             (639, 479),
         ] {
             let vp = Viewport::fit(w, h);
-            let s = vp.scale().0;
-            if s >= 1.0 {
-                assert!(
-                    close(s, s.round()),
-                    "{w}×{h}: 倍率 {s} 不是整数，Nearest 采样会出颗粒"
-                );
-                // 且不能超出窗口
-                assert!(
-                    vp.w <= w as f32 + 0.5 && vp.h <= h as f32 + 0.5,
-                    "{w}×{h}: 视口 {}×{} 超出窗口",
-                    vp.w,
-                    vp.h
-                );
-            }
+            assert!(vp.scale > 0.0, "{w}×{h}: 倍率必须为正");
+            assert!(
+                close(vp.w / vp.h, 640.0 / 480.0),
+                "{w}×{h}: 画面比例 {} 不是 4:3，画面被拉伸了",
+                vp.w / vp.h
+            );
+            // 不超出窗口（1 px 容差吸收浮点尾差）
+            assert!(
+                vp.x >= -0.5 && vp.y >= -0.5,
+                "{w}×{h}: 视口跑到窗口外（{vp:?}）"
+            );
+            assert!(
+                vp.x + vp.w <= w as f32 + 0.5 && vp.y + vp.h <= h as f32 + 0.5,
+                "{w}×{h}: 视口 {}×{} 超出窗口",
+                vp.w,
+                vp.h
+            );
+            // 至少一个方向铺满
+            assert!(
+                close(vp.w, w as f32) || close(vp.h, h as f32),
+                "{w}×{h}: 两个方向都没铺满（{vp:?}）"
+            );
         }
-    }
-
-    /// 1920×1080 取 2 倍（1080/480 = 2.25 → 2），不是 2.25 倍。
-    #[test]
-    fn full_hd_uses_two_times() {
-        let vp = Viewport::fit(1920, 1080);
-        assert!(close(vp.scale().0, 2.0), "实际 {} 倍", vp.scale().0);
-        assert_eq!((vp.w, vp.h), (1280.0, 960.0));
     }
 
     // ---- 3) 非 4:3：黑边 ----
@@ -696,7 +726,7 @@ mod tests {
         let vp = Viewport::fit(1000, 1000);
         let (gx, gy) = vp.to_game(500.0, 500.0).unwrap();
         assert!(close(gx, 320.0) && close(gy, 240.0), "实际 ({gx},{gy})");
-        // 视口内每个采样点的游戏坐标都必须落在 0..640 / 0..480
+        // 视口内每个采样点的逻辑坐标都必须落在 0..640 / 0..480
         for px in (0..1000).step_by(37) {
             for py in (0..1000).step_by(37) {
                 if let Some((x, y)) = vp.to_game(px as f32, py as f32) {
@@ -707,6 +737,46 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// 视口必须与渲染器用的是**同一个**变换：`from_view` 与 `fit_with` 数值一致。
+    ///
+    /// 这条钉住「画面与鼠标不会漂移」这个结构性质：`window.rs` 走
+    /// `Viewport::from_view(&renderer.view())`，而测试里走 `fit_with`。
+    /// 两条路算出来不同，就说明有人在这里另写了一份数学。
+    #[test]
+    fn viewport_from_view_matches_fit() {
+        for (sw, sh) in [(640, 480), (1280, 960), (1920, 1080), (2048, 1152)] {
+            let v = crate::renderer::ViewTransform::letterbox(640, 480, sw, sh);
+            let a = Viewport::from_view(&v);
+            let b = Viewport::fit_with((640, 480), sw, sh);
+            assert_eq!(a, b, "{sw}×{sh}: 两条构造路径必须给出同一个视口");
+        }
+    }
+
+    /// 高清逻辑分辨率下，视口按**新逻辑尺寸**算，不是写死的 640×480。
+    #[test]
+    fn viewport_follows_logical_size() {
+        // 1280×960 逻辑装进 1280×960 窗口：恒等
+        let vp = Viewport::fit_with((1280, 960), 1280, 960);
+        assert_eq!(
+            vp,
+            Viewport {
+                x: 0.0,
+                y: 0.0,
+                w: 1280.0,
+                h: 960.0,
+                scale: 1.0,
+            }
+        );
+        // 同一块窗口，逻辑换回 640×480 → 2 倍
+        let vp = Viewport::fit_with((640, 480), 1280, 960);
+        assert_eq!(vp.scale, 2.0);
+        // 逻辑 1280×960 装进 1920×1080：min(1.5, 1.125) = 1.125，左右黑边
+        let vp = Viewport::fit_with((1280, 960), 1920, 1080);
+        assert!(close(vp.scale, 1.125), "实际 {}", vp.scale);
+        assert!(close(vp.w, 1440.0) && close(vp.h, 1080.0), "实际 {vp:?}");
+        assert!(close(vp.x, 240.0), "实际 {vp:?}");
     }
 
     // ---- 4) 互逆与退化 ----
@@ -734,6 +804,7 @@ mod tests {
     fn degenerate_window_does_not_produce_nan() {
         let vp = Viewport::fit(0, 0);
         assert!(vp.w.is_finite() && vp.h.is_finite() && vp.w > 0.0 && vp.h > 0.0);
+        assert!(vp.scale.is_finite() && vp.scale > 0.0);
         // 全部落在外面 → None，不会给出 NaN 坐标
         assert_eq!(vp.to_game(0.0, 0.0), None);
     }

@@ -54,7 +54,7 @@
 //! * 子命令表（[`SUBCOMMANDS`]）、解析分派（[`DebugCmd::parse`]）、执行分派（[`run`]）
 //! * `--debug` 在 `--help` 里的那一节（[`print_help_section`]）
 //! * 各子命令共用的参数小工具（[`value`] / [`values`] / [`present`] /
-//!   [`order`] / [`check_no_unknown`]）
+//!   [`order`] / [`scan`]）
 //!
 //! # 本模块不负责
 //!
@@ -384,27 +384,34 @@ pub(super) fn order(args: &[String]) -> DrawOrder {
     }
 }
 
-/// 子命令只接受自己声明过的开关，其余 token 一律报错。
+/// 扫一遍子命令参数：校验「没有未识别的 token」，并按顺序返回**位置参数**。
 ///
-/// 为什么不静默忽略：`--debug sweep --limit 10 --verbos`（少一个 e）在旧 CLI 里
-/// 会被悄悄当成「不加 --verbose」，输出看起来完全正常，人只会怀疑统计数据不对。
-/// 统一入口既然要「写错就报可用清单」，同一个原则就要贯穿到开关级别。
+/// 为什么不各子命令自己 `find(|a| !a.starts_with('-'))`：那样会把 `--audio-gain`
+/// 的**值**当成位置参数（`--debug play-audio --audio-gain 700 title.wav` 会拿到
+/// `"700"` 当资源名）。这里统一按「开关 → 跳过一个值」走，位置参数与开关值
+/// 不会混淆。
 ///
-/// `positional` 是这个子命令允许的位置参数个数（`dump-window KEY` / `route N`
-/// / `play-audio NAME` 各一个，其余为 0）。
-pub(super) fn check_no_unknown(
+/// 为什么要校验未知 token 而不是静默忽略：`--debug sweep --limit 10 --verbos`
+/// （少一个 e）在旧的平铺开关里会被悄悄当成「不加 --verbose」，输出看起来
+/// 完全正常，人只会去怀疑统计数据不对。统一入口既然承诺「写错就报可用清单」，
+/// 同一个原则就要贯穿到开关级别。
+///
+/// `positional` 是这个子命令最多接受的位置参数个数（`dump-window KEY` /
+/// `route N` / `play-audio NAME` 各一个，其余为 0）。
+pub(super) fn scan(
     sub: &str,
     args: &[String],
     value_flags: &[&str],
     bare_flags: &[&str],
     positional: usize,
-) -> Result<(), String> {
-    let mut positionals_left = positional;
+) -> Result<Vec<String>, String> {
+    let mut positionals: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         let token = args[i].as_str();
         if value_flags.contains(&token) {
-            // 连同值一起跳过。值缺失由 `value` / `values` 负责报错。
+            // 连同值一起跳过。值缺失由 `value` / `values` 负责报错，
+            // 这里不重复报（否则同一个错误会有两份文案）。
             i += 2;
             continue;
         }
@@ -412,8 +419,8 @@ pub(super) fn check_no_unknown(
             i += 1;
             continue;
         }
-        if !token.starts_with('-') && positionals_left > 0 {
-            positionals_left -= 1;
+        if !token.starts_with('-') && positionals.len() < positional {
+            positionals.push(token.to_owned());
             i += 1;
             continue;
         }
@@ -421,7 +428,7 @@ pub(super) fn check_no_unknown(
             "--debug {sub}: 未识别的参数 {token:?}（可用选项见 desktop --help 的调试节）"
         ));
     }
-    Ok(())
+    Ok(positionals)
 }
 
 /// 「缺少子命令 / 未知子命令」时的报错：**列出可用清单**，不要静默失败。

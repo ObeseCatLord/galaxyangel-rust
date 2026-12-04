@@ -4,12 +4,12 @@
 
 use std::process::ExitCode;
 
-use super::{check_no_unknown, DebugCmd};
+use super::{scan, DebugCmd};
 
 /// 解析 `KEY`（位置参数）。
 pub(super) fn parse(args: &[String]) -> Result<DebugCmd, String> {
-    check_no_unknown("dump-window", args, &[], &[], 1)?;
-    match args.iter().find(|a| !a.starts_with('-')) {
+    let positional = scan("dump-window", args, &[], &[], 1)?;
+    match positional.first() {
         Some(key) => Ok(DebugCmd::DumpWindow(key.clone())),
         // 报错文案与旧 CLI 一致（前缀补上新的入口名）。
         None => Err("--debug dump-window 需要一个窗口键，例如 BS_WIN".to_owned()),

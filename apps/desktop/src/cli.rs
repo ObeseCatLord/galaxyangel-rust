@@ -154,6 +154,13 @@ impl Cli {
             // `--adv`：跑真脚本，显示真台词（M3 整合模式）
             Action::Adv
         } else {
+            // 退化到默认入口之前先拦一道：旧的调试开关（`--ui` / `--title` …）
+            // 现在都挪进了 `--debug`。如果放任它们走到这里，`desktop --ui` 会
+            // **不报错地**打开一个只画 `pawwin.t32` 的窗口 —— 看起来像「--ui 的
+            // 效果变了」，其实参数根本没生效。这比报错难查得多，所以这里直接拒绝。
+            if let Some(message) = legacy_switch_error(args) {
+                return Err(message);
+            }
             Action::Default
         };
 
@@ -197,6 +204,70 @@ fn debug_action(args: &[String]) -> Result<Option<Action>, String> {
     Ok(None)
 }
 
+/// 旧（平铺）调试开关 → 新子命令。用于**给出迁移提示**，不用于执行。
+///
+/// 为什么需要这张表：改造之后 `desktop --ui` 这种旧写法如果被静默忽略，
+/// 会打开一个默认窗口 —— 现象是「画面变成只有对话框」，人不会想到是参数废了。
+/// 明确报错并告知新写法，是这次重构唯一新增的行为，且只影响**已经不再支持**的
+/// 调用方式（合法用法一条都不受影响）。
+const LEGACY_SWITCHES: &[(&str, &str)] = &[
+    ("--title", "title"),
+    ("--scene", "title --scene"),
+    ("--tick", "title --tick"),
+    ("--play", "title --play"),
+    ("--route", "route"),
+    ("--ui", "windows"),
+    ("--hide", "windows --hide"),
+    ("--by-priority", "windows --by-priority"),
+    ("--headless", "headless"),
+    ("--interactive", "interactive"),
+    ("--dump-window", "dump-window"),
+    ("--sweep", "sweep"),
+    ("--limit", "sweep --limit"),
+    ("--verbose", "sweep --verbose"),
+    ("--play-audio", "play-audio"),
+    ("--audio-gain", "play-audio --audio-gain"),
+    ("--audio-fade-ms", "play-audio --audio-fade-ms"),
+    ("--audio-loop", "play-audio --audio-loop"),
+    ("--audio-secs", "play-audio --audio-secs"),
+];
+
+/// 旧调试开关出现时报错，并给出新写法。`None` = 没有旧开关，正常走默认入口。
+fn legacy_switch_error(args: &[String]) -> Option<String> {
+    let found: Vec<(&&str, &str)> = LEGACY_SWITCHES
+        .iter()
+        .filter(|(old, _)| args.iter().any(|a| a == old))
+        .map(|(old, new)| (old, *new))
+        .collect();
+    if found.is_empty() {
+        return None;
+    }
+
+    // 两个形态的文案分开写：开发构建要把人指到 `--debug`（那里真能用），
+    // 发布构建里 `--debug` 根本不存在，指过去等于把人带进沟里。
+    #[cfg(feature = "debug-tools")]
+    {
+        let mut msg = String::from("调试功能已统一到 `--debug <子命令>`，以下旧开关不再支持：\n");
+        for (old, new) in &found {
+            msg.push_str(&format!("  {old}  →  --debug {new}\n"));
+        }
+        msg.push_str("\n全部子命令：desktop --debug （不带子命令会列出可用清单）\n");
+        msg.push_str("或看帮助：desktop --help");
+        Some(msg)
+    }
+    #[cfg(not(feature = "debug-tools"))]
+    {
+        let mut msg = String::from("以下开关在本构建里不存在：\n");
+        for (old, _) in &found {
+            msg.push_str(&format!("  {old}\n"));
+        }
+        msg.push_str("\n本构建是**发布形态**，调试功能（场景预览、窗口导出、批量统计、");
+        msg.push_str("单曲播放等）在编译期就已经剔除了，发布版刻意不带。\n");
+        msg.push_str("可用开关见：desktop --help");
+        Some(msg)
+    }
+}
+
 /// 解析 `WxH`（也接受 `W*H` 与 `W,H`）形式的尺寸。
 ///
 /// 三种分隔符都收：命令行里 `1280x960` 最常见，但 `*` 与 `,` 也常被写成
@@ -227,7 +298,10 @@ pub(crate) fn print_help() {
     println!("用法: desktop [选项]");
     println!();
     println!("游戏:");
-    println!("  (无参数)       开 {SCREEN_WIDTH}x{SCREEN_HEIGHT} 窗口，绘制初始画面");
+    println!(
+        "  (无参数)       开 {SCREEN_WIDTH}x{SCREEN_HEIGHT} 窗口，绘制 {}",
+        crate::modes::TALK_WIN
+    );
     println!("  --adv          开窗，跑真脚本并显示真台词（M3 整合模式）");
     println!("  --adv --script HASH");
     println!("                 指定脚本的容器 hash（十六进制）；默认取一份已知的");
@@ -352,6 +426,81 @@ mod tests {
         assert_eq!(cli.action, Action::Adv);
         assert_eq!(cli.script.as_deref(), Some("0x1234"));
         assert_eq!(cli.mode, GameMode::ShipWalk);
+    }
+
+    /// 旧的平铺调试开关必须**明确报错**并给出新写法，不能静默退化成默认窗口。
+    ///
+    /// 静默退化的现象是「画面变成只有对话框」—— 人只会去怀疑渲染，
+    /// 不会想到是参数搬了家。
+    /// 旧的平铺调试开关必须**明确报错**，不能静默退化成默认窗口。
+    ///
+    /// 静默退化的现象是「画面变成只有对话框」—— 人只会去怀疑渲染，
+    /// 不会想到是参数搬了家。
+    ///
+    /// 两个构建的文案不同（开发构建给 `--debug` 写法，发布构建说明功能已剔除），
+    /// 所以新写法的断言只在带 feature 时成立。
+    #[test]
+    fn legacy_debug_switches_are_rejected() {
+        for old in [
+            "--ui",
+            "--title",
+            "--headless",
+            "--sweep",
+            "--dump-window",
+            "--interactive",
+            "--play-audio",
+        ] {
+            let err = parse(&[old]).expect_err("旧调试开关应当报错");
+            assert!(err.contains(old), "{old} 的报错应当点名它：{err}");
+        }
+        // 带值的旧开关同样拦下
+        let err = parse(&["--scene", "ptscr00.rat"]).expect_err("旧 --scene 应当报错");
+        assert!(err.contains("--scene"), "实际：{err}");
+    }
+
+    /// 开发构建里应当把旧开关**指到新写法**上（否则只知道错了不知道该怎么改）。
+    #[cfg(feature = "debug-tools")]
+    #[test]
+    fn dev_build_hint_points_at_new_subcommand() {
+        for (old, new) in [
+            ("--ui", "--debug windows"),
+            ("--title", "--debug title"),
+            ("--headless", "--debug headless"),
+            ("--sweep", "--debug sweep"),
+            ("--dump-window", "--debug dump-window"),
+        ] {
+            let err = parse(&[old]).expect_err("旧调试开关应当报错");
+            assert!(err.contains(new), "{old} 的报错应当给出新写法 {new}：{err}");
+        }
+        let err = parse(&["--scene", "ptscr00.rat"]).expect_err("旧 --scene 应当报错");
+        assert!(err.contains("--debug title --scene"), "实际：{err}");
+    }
+
+    /// 发布形态里不许把人指到不存在的 `--debug` 入口。
+    #[cfg(not(feature = "debug-tools"))]
+    #[test]
+    fn release_build_hint_does_not_point_at_debug() {
+        let err = parse(&["--ui"]).expect_err("旧调试开关应当报错");
+        assert!(
+            err.contains("发布形态"),
+            "发布构建应当说明这是发布形态：{err}"
+        );
+        assert!(
+            !err.contains("--debug"),
+            "发布构建不该把人指向不存在的 --debug：{err}"
+        );
+    }
+
+    /// 只给显示开关（不带模式）仍然合法，走默认入口 —— 不能被上面的旧开关拦截误伤。
+    #[test]
+    fn display_only_invocation_still_works() {
+        let cli = parse(&["--fullscreen"]).expect("应当解析成功");
+        assert!(cli.fullscreen);
+        assert_eq!(cli.action, Action::Default);
+
+        let cli = parse(&["--logical-size", "1280x960"]).expect("应当解析成功");
+        assert_eq!(cli.logical_size, Some((1280, 960)));
+        assert_eq!(cli.action, Action::Default);
     }
 
     /// `-h` / `--help` 优先于一切（包括 `--debug`）：帮助永远要能打出来。
