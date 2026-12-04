@@ -622,9 +622,20 @@ impl Vm {
                     self.pc += 1;
                     self.stats.dialogues += 1;
                     self.stats.dialogue_lines += block.lines.len();
+                    // `block.id` 是 `@` 与 `(` 之间的原文（`"0"` / `"1"` / …）。
+                    // 全库只有三种形态（`docs/73`）：
+                    //   `@1(` ×17717 / `@(ss` ×253（走 Choice，不经这里）/ `@0(` ×29。
+                    // 按块类型分别计数，便于验证「29 次 `@0` 确实被我们看到了」
+                    // —— 见 `stats` 的 `dialogue_by_kind`。
+                    *self
+                        .stats
+                        .dialogue_by_kind
+                        .entry(block.id.clone())
+                        .or_default() += 1;
                     return Ok(Action::Dialogue {
                         speaker: self.speaker,
                         lines: block.lines,
+                        kind: block.id,
                     });
                 }
 

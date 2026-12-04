@@ -37,6 +37,7 @@ fn main() {
                 Ok(Action::Dialogue {
                     speaker: sp,
                     lines: ls,
+                    kind: _,
                 }) => {
                     if !ls.is_empty() {
                         if first.is_none() {

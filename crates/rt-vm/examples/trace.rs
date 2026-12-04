@@ -95,9 +95,13 @@ fn main() {
         let pc = vm.pc();
         match vm.step() {
             Ok(a) => match &a {
-                Action::Dialogue { speaker, lines } => {
+                Action::Dialogue {
+                    speaker,
+                    lines,
+                    kind,
+                } => {
                     let joined: Vec<String> = lines.iter().map(|l| l.trim().to_string()).collect();
-                    println!("{i:>5} [{scene:?}@{pc}] Dialogue(speaker={speaker:?}) {joined:?}");
+                    println!("{i:>5} [{scene:?}@{pc}] Dialogue(@{kind} speaker={speaker:?}) {joined:?}");
                 }
                 Action::Choice { options } => {
                     println!(

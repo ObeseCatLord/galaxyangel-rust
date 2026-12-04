@@ -9,7 +9,7 @@ use std::fmt;
 /// 脚本要求引擎执行的一次动作。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
-    /// 一段对白（`@1(` … `@@)` 块，一次返回整块的**所有行**）。
+    /// 一段对白块（`@N(` … `@@)`，一次返回整块的**所有行**）。
     Dialogue {
         /// 说话人编号，来自最近一次 `\Speaker(n)`。
         ///
@@ -19,6 +19,30 @@ pub enum Action {
         speaker: Option<u32>,
         /// 正文各行，逐字节保留（Latin-1 映射的 GBK 原文），含空行与行首缩进。
         lines: Vec<String>,
+        /// 块头类型码原文，即 `@` 与 `(` 之间的部分：`"0"` / `"1"` / `"ss"` / …
+        ///
+        /// # 为什么必须透传（`docs/73`）
+        ///
+        /// `scn-parser` 已经把它解析进 [`scn_parser::ast::DialogueBlock::id`]，
+        /// 但**原先在 `Action` 这一层被丢弃**，导致渲染层无法区分块类型。
+        /// 实测全库 `@` 只有三种形态：
+        ///
+        /// | 形态 | 次数 | 含义 |
+        /// |---|---:|---|
+        /// | `@1(` | 17717 | 普通台词 |
+        /// | `@(ss` | 253 | 选项块（与 `\SelStart` 次数一一对应，走 `ChoiceBlock`） |
+        /// | `@0(` | 29 | 旁白/叙述：无 `\Speaker` 前缀、多行、含大量空行 |
+        ///
+        /// # ⚠ 目前**只透传，不解释**
+        ///
+        /// `@0` 是否渲染到**独立的旁白窗口**仍**未确认**（`docs/72` 在查）。
+        /// 在拿到证据前，渲染层**一律按普通台词排版** ——
+        /// 即本字段存在不等于本字段已经被正确处理。
+        ///
+        /// 这样做的价值：将来改渲染时不必再动解析层与 VM 层，
+        /// 且「29 次 `@0` 被当 `@1` 画」这个事实**在代码里是可见的**，
+        /// 而不是隐没在一个丢字段的动作里。
+        kind: String,
     },
 
     /// 换小头像：`\Face(a,b,c,d)`。
@@ -462,8 +486,16 @@ impl Action {
 impl fmt::Display for Action {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Dialogue { speaker, lines } => {
-                write!(f, "Dialogue(speaker={speaker:?}, {} 行)", lines.len())
+            Self::Dialogue {
+                speaker,
+                lines,
+                kind,
+            } => {
+                write!(
+                    f,
+                    "Dialogue(@{kind}: speaker={speaker:?}, {} 行)",
+                    lines.len()
+                )
             }
             Self::ShowFace { id, slots } => {
                 // 三槽全空时只报小头像，否则把立绘槽一起打出来 ——
@@ -546,6 +578,7 @@ mod tests {
             Action::Dialogue {
                 speaker: None,
                 lines: vec![],
+                kind: "1".to_string(),
             },
             Action::ShowFace {
                 id: 1,

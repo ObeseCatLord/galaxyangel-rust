@@ -257,6 +257,20 @@ pub struct AdvState {
     pub speaker: Option<u32>,
     /// 当前这一屏的对白行（**UTF-8**，已按原版 46 字节规则换好行）。
     pub lines: Vec<String>,
+    /// 当前对白块的**块头类型码**（`@` 与 `(` 之间的原文，`"0"` / `"1"` / …）。
+    ///
+    /// # 现在只是记录，**不参与排版**
+    ///
+    /// 实测全库只有三种形态（`docs/73`）：
+    /// `"1"` 普通台词 17717 / `"0"` 旁白 29 / `"ss"` 选项（走 `ChoiceBlock`）。
+    ///
+    /// `@0` 是否渲染到**独立旁白窗口**未确认（`docs/72`），
+    /// 所以在拿到证据前，`@0` 与 `@1` **排版完全相同**。
+    ///
+    /// 留这个字段是为了让「已知缺口」在代码里**可见**，
+    /// 而不是隐没在「反正画出来一样」里。
+    /// 空串 = 还没遇到过对白块。
+    pub dialogue_kind: String,
     /// 当前立绘编号（`\Face(a,...)` 的 `a`）。
     pub face_id: Option<u32>,
     /// 立绘三槽当前该显示谁（`\Face` 的 arg2/arg3/arg4，`\SceneChg` 的 arg5/6/7）。
@@ -614,10 +628,25 @@ impl AdvDriver {
                 }
             };
             match action {
-                Action::Dialogue { speaker, lines } => {
+                // `kind` 是块头类型码（`@0` / `@1` / …）。
+                //
+                // ⚠ **目前不区分** —— `@0`（旁白，全库 29 次）仍按普通台词排版。
+                // 「`@0` 是否渲染到独立旁白窗口」未确认（`docs/72` 在查），
+                // 没有证据就不猜版式（`docs/01` §3.0 规则 3）。
+                //
+                // 但这里把它记进 `state.dialogue_kind`，这样：
+                //   1. 调试输出能看出当前这句是什么块
+                //   2. 将来改渲染时不必再动解析层/VM 层
+                //   3. 「29 次 `@0` 被当 `@1` 画」这个事实在代码里可见
+                Action::Dialogue {
+                    speaker,
+                    lines,
+                    kind,
+                } => {
                     if let Some(n) = speaker {
                         self.state.speaker = Some(n);
                     }
+                    self.state.dialogue_kind = kind.clone();
                     self.state.lines = self.layout_lines(&lines);
                     self.state.waiting = true;
                     return Ok(Advance::NextLine);

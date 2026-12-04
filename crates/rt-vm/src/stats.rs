@@ -34,6 +34,21 @@ pub struct VmStats {
     pub dialogues: usize,
     /// 对白正文总行数。
     pub dialogue_lines: usize,
+    /// 按**块头类型码**分的对白块数（`@` 与 `(` 之间的原文）。
+    ///
+    /// 实测全库只有三种形态（`docs/73`）：
+    /// `"1"`（普通台词 17717）/ `"0"`（旁白 29）/ `"ss"`（选项，走 `ChoiceBlock`
+    /// 不经 `Dialogue`，故这里通常为 0）。
+    ///
+    /// # 为什么单独计数
+    ///
+    /// `Action::Dialogue` 之前把块类型码丢掉了，渲染层一律按普通台词排版。
+    /// 有了这张表，任何一次全库跑都能**直接看出** `"0"` 出现了多少次 ——
+    /// 如果它是 0 而全库有 29 次 `@0`，说明解析链路断了；
+    /// 如果它是 29，说明我们**看见了**这些块，只是渲染层还没区别对待。
+    ///
+    /// 这个区分很重要：前者是 bug，后者是已知缺口。
+    pub dialogue_by_kind: BTreeMap<String, usize>,
     /// 选项块数。
     pub choices: usize,
     /// 选项文本总条数。
@@ -86,6 +101,9 @@ impl VmStats {
         self.returns_empty_stack += other.returns_empty_stack;
         self.dialogues += other.dialogues;
         self.dialogue_lines += other.dialogue_lines;
+        for (k, v) in &other.dialogue_by_kind {
+            *self.dialogue_by_kind.entry(k.clone()).or_default() += v;
+        }
         self.choices += other.choices;
         self.choice_options += other.choice_options;
         self.duplicate_scenes += other.duplicate_scenes;
@@ -144,6 +162,15 @@ impl VmStats {
             self.unresolved_targets,
             self.errors
         ));
+        if !self.dialogue_by_kind.is_empty() {
+            s.push_str("  对白块按类型：");
+            let mut v: Vec<_> = self.dialogue_by_kind.iter().collect();
+            v.sort_by_key(|(_, n)| std::cmp::Reverse(**n));
+            for (kind, n) in v {
+                s.push_str(&format!("@{kind}={n} "));
+            }
+            s.push('\n');
+        }
         if !self.command_names.is_empty() {
             s.push_str("  指令分布：");
             let mut v: Vec<_> = self.command_names.iter().collect();
