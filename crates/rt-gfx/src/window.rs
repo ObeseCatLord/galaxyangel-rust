@@ -299,6 +299,62 @@ impl ExitHandle {
     }
 }
 
+/// 可以从**回调闭包**里调用的逐帧开关（见 [`App::animate_handle`]）。
+///
+/// # 为什么需要单独一个类型
+///
+/// 与 [`ExitHandle`] 完全同一个理由：[`App::set_animate`] 要 `&mut self`，
+/// 而 `on_frame` / `on_input` 的闭包执行时 `App` 已被可变借用，拿不到。
+///
+/// 而「这一帧画完还有没有东西在动」只有**帧回调自己**知道（它持有打字机、
+/// 淡变、`.rat` 槽位、倒计时）。所以判据必须写在回调里，开关就也得能在
+/// 回调里设。
+///
+/// # 典型用法
+///
+/// ```no_run
+/// # use rt_gfx::window::App;
+/// let mut app = App::new("demo", (640, 480));
+/// let anim = app.animate_handle();
+/// app = app.on_frame(Box::new(move |dt, _r| {
+///     // 这一帧画完之后，下一轮还跑不跑
+///     anim.set(self_busy());
+///     Vec::new()
+/// }));
+/// # fn self_busy() -> bool { true }
+/// ```
+///
+/// # 🔴 自锁风险（漏一项 = 永久卡死）
+///
+/// 设成 `false` 之后，`on_frame` 就不再被调用 —— **包括负责把它设回 `true`
+/// 的回调自己**。所以任何靠 `dt` 推进的状态都必须出现在判据里：
+///
+/// | 状态 | 靠什么推进 | 漏了会怎样 |
+/// |---|---|---|
+/// | `\Wait` 倒计时 | `dt` 累减 | **脚本永久停住** |
+/// | 淡变 | `dt` 累加 | 画面停在半透明 |
+/// | 打字机 | `dt` 累加 | 字打一半不动 |
+/// | `.rat` 动画 | `dt` | 动画冻住 |
+///
+/// 反过来，「等玩家按键」这种**不由 `dt` 推进**的状态不该进判据 ——
+/// 它由窗口事件唤醒，正是要省掉的那种空转。
+#[derive(Clone, Debug)]
+pub struct AnimateHandle {
+    flag: Arc<AtomicBool>,
+}
+
+impl AnimateHandle {
+    /// 这一帧画完之后，下一轮要不要继续跑。
+    pub fn set(&self, yes: bool) {
+        self.flag.store(yes, Ordering::Relaxed);
+    }
+
+    /// 当前值。调试与测试用。
+    pub fn get(&self) -> bool {
+        self.flag.load(Ordering::Relaxed)
+    }
+}
+
 /// 每帧的第一帧 `dt`。
 ///
 /// # 为什么是「一帧」而不是 0，也不是真实墙钟差值
@@ -412,8 +468,9 @@ pub struct App {
     /// 是否要**逐帧**跑（默认 `true`）。`false` 时事件循环进等待态，
     /// 只在有输入/需重绘时醒一次。见 [`App::animate`]。
     ///
-    /// 由帧回调**自己**在每帧末尾通过 [`App::set_animate`] 决定下一轮要不要继续跑。
-    animate: bool,
+    /// 用 `Arc<AtomicBool>` 而非 `bool`：回调里要通过 [`AnimateHandle`] 改它，
+    /// 而回调拿不到 `&mut App`（理由同 [`ExitHandle`]）。
+    animate_flag: Arc<AtomicBool>,
     /// 空闲时的唤醒间隔（见 [`App::idle_interval`]）
     idle_interval: Duration,
     /// 外部请求退出。用 `Arc<AtomicBool>` 而不是 `bool`，
@@ -444,7 +501,7 @@ impl App {
             // 起始全屏来自进程级请求（命令行 `--fullscreen`），见 `set_start_fullscreen`
             fullscreen: start_fullscreen(),
             hide_system_cursor: false,
-            animate: true,
+            animate_flag: Arc::new(AtomicBool::new(true)),
             idle_interval: Duration::from_millis(16),
             exit_flag: Arc::new(AtomicBool::new(false)),
         }
@@ -696,21 +753,55 @@ impl App {
     /// 有动画的模式要**自己判断**：这一帧画完还有没有东西在动？
     ///
     /// ```text
-    /// 还要跑 ⟺ 打字机没打完 ‖ 淡变没结束 ‖ .rat 动画有活槽 ‖ 等待倒计时未完
+    /// 还要跑 ⟺ 等待倒计时未完 ‖ 打字机没打完 ‖ 淡变没结束 ‖ .rat 动画有活槽
     /// ```
     ///
-    /// 判断写在各模式的 `tick()` 里（那是它唯一知道的地方），
-    /// 每帧末尾调一次 `set_animate(...)`。
+    /// 判断写在各模式的 `tick()` 里（那是它唯一知道的地方），每帧末尾设一次。
     ///
     /// ⚠ **默认是 `true`**（保持改造前行为）——关掉逐帧会让所有依赖
     /// `on_frame` 的动画停住，默认 `false` 会静默弄坏现有模式。
+    ///
+    /// # ⚠ 在 `on_frame` / `on_input` 里请用 [`App::animate_handle`]
+    ///
+    /// 这个方法要 `&mut self`，回调执行时 `App` 已被可变借用，拿不到。
+    /// 回调里请用 [`App::animate_handle`] 取得的句柄（与 [`ExitHandle`] 同理）。
     pub fn set_animate(&mut self, yes: bool) {
-        self.animate = yes;
+        self.animate_flag.store(yes, Ordering::Relaxed);
     }
 
     /// 当前是否逐帧跑。调试与测试用。
     pub fn animate(&self) -> bool {
-        self.animate
+        self.animate_flag.load(Ordering::Relaxed)
+    }
+
+    /// 取一个可以从回调里调用的逐帧开关句柄。
+    ///
+    /// # 用法
+    ///
+    /// ```no_run
+    /// # use rt_gfx::window::App;
+    /// let mut app = App::new("demo", (640, 480));
+    /// let anim = app.animate_handle();
+    /// app = app.on_frame(Box::new(move |dt, _r| {
+    ///     let busy = dt > 0.0;      // 换成真正的「还有东西在动」判据
+    ///     anim.set(busy);           // 这一帧画完之后，下一轮跑不跑
+    ///     Vec::new()
+    /// }));
+    /// ```
+    ///
+    /// # 🔴 漏设会导致永久卡死
+    ///
+    /// 一旦设成 `false`，`on_frame` 就不再被调用 —— **包括负责把它设回
+    /// `true` 的那个回调自己**。所以任何靠 `dt` 推进的状态（倒计时、淡变、
+    /// 打字机）都必须出现在 `busy` 判据里，否则该状态永远推不完，
+    /// 于是 `busy` 永远是 `false`，自锁。
+    ///
+    /// 例：`\Wait` 倒计时靠 `dt` 累减 —— 漏了 `wait_left > 0.0` 这一项，
+    /// 等待一开始就把自己锁死，脚本永久停住。
+    pub fn animate_handle(&self) -> AnimateHandle {
+        AnimateHandle {
+            flag: self.animate_flag.clone(),
+        }
     }
 
     /// 空闲时的唤醒间隔（默认 16 ms）。
@@ -1122,7 +1213,7 @@ impl ApplicationHandler for App {
         // 按下回车触发了淡变），若事件循环睡得太久，第一帧的 `dt` 会被
         // `MAX_FRAME_DT` 截断，动画一开头就跳一截。16 ms 的唤醒保证
         // `dt` 始终在一帧量级。
-        if self.animate {
+        if self.animate_flag.load(Ordering::Relaxed) {
             window.request_redraw();
             event_loop.set_control_flow(ControlFlow::WaitUntil(
                 Instant::now() + self.idle_interval,
@@ -1533,5 +1624,79 @@ mod tests {
             (stalled - 0.1).abs() < 1e-6,
             "上限应当是 0.1 秒，得到 {stalled}"
         );
+    }
+
+    /// `AnimateHandle` 必须与 `App` 看到同一个值。
+    ///
+    /// # 为什么这条必须有
+    ///
+    /// 句柄是 `Arc<AtomicBool>` 的克隆。如果哪天有人「优化」成
+    /// `App` 存 `bool`、句柄存另一份，两边就会各说各话：
+    /// `about_to_wait` 读 `App` 的（永远 `true`）⇒ 优化白做、CPU 又回去，
+    /// 且**不报错**。这类退化只能靠测试钉住。
+    #[test]
+    fn animate_handle_shares_state_with_app() {
+        let app = App::new("t", (64, 64));
+        assert!(app.animate(), "默认必须逐帧，否则现有动画全停");
+
+        let h = app.animate_handle();
+        assert!(h.get());
+
+        // 句柄改 → App 必须看得见
+        h.set(false);
+        assert!(!app.animate(), "句柄设 false 后 App 必须也是 false");
+
+        h.set(true);
+        assert!(app.animate(), "句柄设 true 后 App 必须也是 true");
+    }
+
+    /// 句柄克隆出去之后仍然指向同一份状态。
+    ///
+    /// 真实用法就是 `let h = app.animate_handle();` 然后 `move` 进闭包 ——
+    /// 所以克隆语义必须正确。
+    #[test]
+    fn animate_handle_clone_shares_state() {
+        let app = App::new("t", (64, 64));
+        let a = app.animate_handle();
+        let b = a.clone();
+
+        a.set(false);
+        assert!(!b.get(), "克隆必须共享同一份 Arc");
+        assert!(!app.animate());
+
+        b.set(true);
+        assert!(a.get());
+        assert!(app.animate());
+    }
+
+    /// `ExitHandle` 同理：请求位必须被 `App` 看到，且可重复请求。
+    #[test]
+    fn exit_handle_shares_state_with_app() {
+        let app = App::new("t", (64, 64));
+        let h = app.exit_handle();
+        assert!(!h.is_requested(), "初始不该是「已请求退出」");
+
+        h.request_exit();
+        assert!(h.is_requested());
+        assert!(
+            app.exit_flag.load(Ordering::Relaxed),
+            "句柄请求退出后，App 的退出位必须已置"
+        );
+
+        // 幂等：重复请求不出错、也不改变后果
+        h.request_exit();
+        h.request_exit();
+        assert!(h.is_requested());
+    }
+
+    /// 空闲间隔默认 16 ms（约一帧）。
+    ///
+    /// 这个值的意义：`animate == false` 时事件循环用 `WaitUntil(+idle_interval)`
+    /// 唤醒，恢复动画时首帧的 `dt` 才不会被 `MAX_FRAME_DT` 截断。
+    /// 改成 0 会让静止时又变回空转；改太大动画一开头就会跳一截。
+    #[test]
+    fn idle_interval_defaults_to_one_frame() {
+        let app = App::new("t", (64, 64));
+        assert_eq!(app.idle_interval, Duration::from_millis(16));
     }
 }
