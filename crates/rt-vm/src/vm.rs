@@ -886,14 +886,27 @@ impl Vm {
                 ],
             },
             // `\Bgm(a,b,c,d,e)`：第 2 个实参是 `BGM_Axx.wav` 的编号（docs/04 §7.3）
+            // `\Bgm(a,b,c,d,e)` = 3 int + 2 float（`docs/64` §2.14，机器码逐项证实）。
+            //
+            // 参数编号 0-based：
+            //   arg0 = 开关（0 → 查询/停播分支，非 0 → 正常播）
+            //   arg1 = BGM 编号
+            //   arg2 = 音量系数（传给 sub_41FB00 的通道 3）
+            //   arg3 = 淡入秒数（float）
+            //   arg4 = 淡出秒数（float）
             "BGM" => Action::PlayBgm {
-                    id: arg_int(args, 1).unwrap_or(0) as u32,
-                    // 第 4/5 参是**浮点秒**的淡入/淡出时长。
-                    // 依据：`0x41F350` 内部调 `0x495948`（atof），
-                    // 且 `0x41F7F9` / `0x41F84C` 两次调它 —— 见 `docs/60` §三 H5。
-                    fade_in_x10: arg_float_x10(args, 3),
-                    fade_out_x10: arg_float_x10(args, 4),
-                },
+                // arg0：`0041F8BD cmp [ebx+0x2E3C], ebp` —— 等于 0 走 sub_403520
+                // （内部 CDS::IsPlaying），即查询/停播。非 0 才继续播。
+                enabled: arg_int(args, 0).unwrap_or(0) != 0,
+                id: arg_int(args, 1).unwrap_or(0) as u32,
+                // arg2：音量系数。实测全是 3，引擎传给 sub_41FB00(this, arg2, 3)。
+                volume: arg_int(args, 2).unwrap_or(0) as i32,
+                // 第 4/5 参是**浮点秒**的淡入/淡出时长。
+                // 依据：`0x41F350` 内部调 `0x495948`（atof），
+                // 且 `0x41F7F9` / `0x41F84C` 两次调它 —— 见 `docs/60` §三 H5。
+                fade_in_x10: arg_float_x10(args, 3),
+                fade_out_x10: arg_float_x10(args, 4),
+            },
             // `\Voice(name,n)`：第 1 个实参是文件名基名（docs/04 §7.3）
             "VOICE" => Action::PlayVoice {
                 name: arg_text(args, 0),

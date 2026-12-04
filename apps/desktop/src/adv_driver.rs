@@ -208,7 +208,16 @@ fn parse_arg_int(s: &str) -> Option<i64> {
 /// 缺失/解析不出 → `None`（= 空槽），不 panic。
 ///
 /// # ADV 当前画面状态。
-#[derive(Debug, Default, Clone)]
+///
+/// # 为什么 `PartialEq`
+///
+/// 表现层要用它做**脏检查**：`modes/adv` 每帧会把这一份状态重新排版、
+/// 光栅化、上传一张 640×480 的纹理 —— 实测 1.2 MB/帧。
+/// 状态没变时那三件事全都是白做（见 `modes/adv` 里 `text_dirty` 的文档）。
+///
+/// 有了 `PartialEq` 就能问「这一屏和上一屏是不是同一份」，
+/// 而不是靠调用点自己维护一对标志位（那种写法一定会漏分支）。
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct AdvState {
     /// 当前说话人编号（`\Speaker(n)`），`None` = 还没遇到过。
     pub speaker: Option<u32>,
@@ -605,11 +614,35 @@ impl AdvDriver {
                     self.state.waiting = false;
                     return Ok(Advance::End);
                 }
-                Action::PlayBgm { id, fade_in_x10, fade_out_x10 } => {                    // `\Bgm` 的第 2 参才是 BGM 号（`arg_int(args, 1)`，
-                    // 见 `crates/rt-vm/src/vm.rs`）。表把编号映射成文件名，
-                    // **不能**自己拼 `BGM_A{id}.wav` —— 编号 35 对应 A16。
+                Action::PlayBgm {
+                    enabled,
+                    id,
+                    volume,
+                    fade_in_x10,
+                    fade_out_x10,
+                } => {
+                    // `\Bgm` = 3 int + 2 float（`docs/64` §2.14 机器码逐项证实）：
+                    //   arg0 开关 / arg1 编号 / arg2 音量 / arg3 淡入 / arg4 淡出
+                    //
+                    // 表把编号映射成文件名，**不能**自己拼 `BGM_A{id}.wav`
+                    // —— 编号 35 对应 A16。
+                    //
+                    // 🔴 `enabled == false` 时原版走的是**查询/停播分支**
+                    // （`0x41F8C8 call 0x403520` → `CDS::IsPlaying`），
+                    // 不是「播放 BGM 编号 0」。旧实现把它当正常播放，是已确证缺陷。
                     if let Some(ch) = self.audio_mut() {
-                        ch.play_bgm_with_fade(id, fade_in_x10, fade_out_x10);
+                        if enabled {
+                            ch.play_bgm_with_fade(id, fade_in_x10, fade_out_x10);
+                            let _ = volume; // 音量系数：音频层暂未接（见下）
+                        } else {
+                            // 查询/停播分支：原版在此判定「BGM 在播吗」。
+                            // 我们的音频层目前没有对外暴露 IsPlaying，
+                            // 保守做法是**不动当前 BGM**（不误停、不误播）。
+                            //
+                            // ⚠ 这不是完整实现：`\Bgm(0,...)` 的「停播」语义
+                            //   需要等音频层提供 `is_playing()` 后再补。
+                            //   已登记为 `docs/64` §3 B1 的残留。
+                        }
                     }
                     // 计数器仍然照旧 +1：`--sweep` 一类统计依赖这个数，
                     // 而「静音时它也涨」是既有行为，不能因为接了音频就变。

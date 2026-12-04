@@ -42,16 +42,45 @@ pub enum Action {
     },
 
     /// 播放 BGM：`\Bgm(a,b,c,d,e)`。
+    ///
+    /// # 🔴 2026-12 结构更正：`\Bgm` 有 **5 个参数**，我们曾经丢掉两个
+    ///
+    /// 旧实现只取了「第 2 个实参当编号」+ 两个淡入淡出，**丢掉了 arg0 和 arg2**。
+    /// `docs/64-VM指令逐条核实.md` §2.14 用机器码补全后改为 4 个字段。
     PlayBgm {
-        /// `docs/04` §7.3 已注明「`\BGM` 的第二个参数（`020`/`034`/`042`）对应
-        /// `BGM_Axx.wav` 的编号」⇒ 取**第 2 个实参**的数值，不是第 1 个。
+        /// **arg0：开关**。`0` = 查询/停播分支，非 `0` = 正常播放。
         ///
-        /// 第 1 个实参实测只有 0/1（`0,020,3,0,0` ×261 / `1,020,3,0,0` ×110），
-        /// 语义未验证，不进 [`Action`]，但可通过 [`crate::Action::Other`] 之外的
-        /// 统计接口看到（见 [`crate::VmStats`]）。
+        /// # 机器码证据（`docs/64` §2.14）
+        ///
+        /// ```text
+        /// 0041F8BD  39 AB 3C 2E 00 00   cmp  [ebx + 0x2E3C], ebp   ; arg0 == 0 ?
+        /// 0041F8C3  75 57                jne  0x41F91C            ; ≠0 → 继续播
+        /// 0041F8C5  8B 4B 04             mov  ecx, [ebx + 4]
+        /// 0041F8C8  E8 53 3C FE FF       call 0x403520             ; ==0 → 查 BGM 是否在播
+        /// ```
+        ///
+        /// `[ebx+0x2E3C]` 就是 arg0：传递链 `VM+0x2E3C+4i` → `状态槽+0xB8+4i`
+        /// → `AdvScene+0x214+4i`，`i = 0` 即 arg0。
+        ///
+        /// `0x403520` 内部调 `CDS::IsPlaying`，即「当前 BGM 在播吗」的查询。
+        ///
+        /// **实测取值**：`0` ×261、`1` ×110。把 `\Bgm(0,...)` 当正常播放是
+        /// 已确证的行为差异（`docs/64` §3 B1）。
+        enabled: bool,
+
+        /// **arg1：BGM 编号**。对应 `BGM_Axx.wav` 的编号（`docs/04` §7.3）。
+        ///
+        /// ⚠ 引擎以 **16 位** 写入（`66 8B 8B 40 2E 00 00` = `mov cx, word [ebx+0x2E40]`），
+        /// 见 `docs/64` §2.14。这里仍用 `u32` 承载，因为脚本里是十进制文本。
         id: u32,
 
-        /// 第 4 个实参：淡入时长，单位 **0.1 秒**（脚本里是浮点秒，这里避开浮点）。
+        /// **arg2：音量系数**，传给 `sub_41FB00(this, arg2, 3)`（通道号 3）。
+        ///
+        /// 旧实现**完全丢弃**了这个参数（`docs/64` §3 B1）。
+        /// 实测取值全是 `3`。
+        volume: i32,
+
+        /// 第 4 个实参（arg3）：淡入时长，单位 **0.1 秒**（脚本里是浮点秒，这里避开浮点）。
         ///
         /// # 依据（`docs/60` §三 H5，机器码证实）
         ///
@@ -72,7 +101,7 @@ pub enum Action {
         /// `None` = 脚本没给该参数（多数调用是短形式）。
         fade_in_x10: Option<i64>,
 
-        /// 第 5 个实参：淡出时长，单位 **0.1 秒**。依据同 [`Self::PlayBgm::fade_in_x10`]。
+        /// 第 5 个实参（arg4）：淡出时长，单位 **0.1 秒**。依据同 [`Self::PlayBgm::fade_in_x10`]。
         fade_out_x10: Option<i64>,
     },
 
@@ -445,9 +474,16 @@ impl fmt::Display for Action {
                     write!(f, "ShowFace({id};立绘 {},{},{})", slots[0], slots[1], slots[2])
                 }
             }
-            Self::PlayBgm { id, fade_in_x10, fade_out_x10 } => write!(
+            Self::PlayBgm {
+                enabled,
+                id,
+                volume,
+                fade_in_x10,
+                fade_out_x10,
+            } => write!(
                 f,
-                "PlayBgm({id}, fade {fade_in_x10:?}->{fade_out_x10:?} @0.1s)"
+                "PlayBgm({} id={id} vol={volume}, fade {fade_in_x10:?}->{fade_out_x10:?} @0.1s)",
+                if *enabled { "播" } else { "查询/停" }
             ),
             Self::PlayVoice { name, arg2 } => write!(f, "PlayVoice({name},{arg2:?})"),
             Self::PlaySe { slot, id } => write!(f, "PlaySe(槽{slot},{id})"),
@@ -516,7 +552,9 @@ mod tests {
                 slots: [0, 0, 0],
             },
             Action::PlayBgm {
+                enabled: true,
                 id: 20,
+                volume: 3,
                 fade_in_x10: None,
                 fade_out_x10: None,
             },
