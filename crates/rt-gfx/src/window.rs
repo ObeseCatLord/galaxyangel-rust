@@ -2221,4 +2221,175 @@ mod tests {
         let app = App::new("t", (64, 64));
         assert_eq!(app.key_repeat.repeat().active(), None);
     }
+
+    /// 「按一下只翻一条」的契约：`on_press` 会返回一条，但 `on_key_at`
+    /// **必须把它丢掉**（由 `key_to_input` 负责那一条）。
+    ///
+    /// 这条钉住 `on_key_at` 文档里「隐式耦合」一节的**前提**：
+    /// 调度器首次按下确实会给出事件，所以 `let _ =` 丢弃它是有意义的；
+    /// 若哪天 `on_press` 改成返回空，这个前提就变了，这条会红。
+    #[test]
+    fn pressed_contract_is_not_double_fired() {
+        let base = Instant::now();
+        let mut router = KeyRepeatRouter::idle();
+
+        // 调度器首次按下**确实**给出一条（这是它被丢弃的前提）
+        let from_router = router.on_press(RepeatKey::PageUp, base);
+        assert_eq!(
+            from_router,
+            vec![InputEvent::BacklogPrev],
+            "on_press 首次按下应当给出一条；若这里变空，`on_key_at` 里的 `let _ =` \
+             就必须改成真的转发，否则点按会失效"
+        );
+
+        // 同一时刻 800ms 还没到 ⇒ tick 不给东西；也就是说「按一下」的
+        // 那一条**只能**来自 key_to_input，不可能来自 tick
+        assert!(
+            router.on_tick(base).is_empty(),
+            "按下瞬间 tick 不该产出 —— 否则加上 key_to_input 就成两条"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // 接线存在性：`RedrawRequested` 里那行 `route_key_repeat` 不能被删
+    //
+    // 上面所有 e2e 测试走的都是 `KeyRepeatRouter`，**没有一条经过
+    // `App::route_key_repeat` 这个包装**（它要 `&mut self` + `App`，而单测
+    // 造不出 `Renderer`）。后果是：如果有人删掉 `RedrawRequested` 里那行
+    // `self.route_key_repeat(Instant::now());`，**全部测试仍然全绿**，
+    // 而长按连翻会静默失效。
+    //
+    // 这是 `docs/01` 教训 20「遍历 ≠ 覆盖」的同构变体：
+    // **测了 A 不代表测了「A 被 B 调用」**。
+    //
+    // 所以这里退一步做**源码级断言**。比「抽函数」诚实：抽走只把调用挪到
+    // 更好测的地方，挪走之后同样可以再删；而源码断言直接钉住
+    // 「调用存在」这个事实本身。
+    // -----------------------------------------------------------------------
+
+    /// 取出**生产代码**部分（`#[cfg(test)] mod tests` 之前）。
+    ///
+    /// # 为什么不能直接 `contains` 整个文件
+    ///
+    /// `include_str!` 读到的是**整个** `window.rs`，而本测试自己的注释里也写着
+    /// `route_key_repeat` / `self.on_focus_lost()` —— 只做 `contains` 会**假绿**。
+    /// 所以必须先把测试模块切掉，只在生产代码里找。
+    ///
+    /// # 为什么按行切而不是按 `"\n#[cfg(test)]\n"` 切
+    ///
+    /// 本文件的换行是 **CRLF**（Windows，且编辑器会规范化），
+    /// 写死 `\n` 的分隔符会**匹配不上**，于是 `split().next()` 返回整个文件，
+    /// 断言就退化成「在整个文件（含测试自己）里找」—— 仍然是假绿。
+    /// 所以这里逐行判断、两种换行都认。
+    fn production_source() -> String {
+        const SRC: &str = include_str!("window.rs");
+        let mut out = String::new();
+        let mut in_tests = false;
+        for line in SRC.lines() {
+            let t = line.trim_end();
+            if t == "#[cfg(test)]" {
+                in_tests = true;
+            }
+            if in_tests {
+                break;
+            }
+            out.push_str(t);
+            out.push('\n');
+        }
+        out
+    }
+
+    /// `App` 的帧循环**确实**调用了 `route_key_repeat`。
+    ///
+    /// # 这个测试拦的是什么
+    ///
+    /// 把 `RedrawRequested` 里的 `self.route_key_repeat(Instant::now());` 删掉
+    /// ⇒ 本测试红。没有它，那次删除是**静默**的（所有 e2e 测试直接测 router，
+    /// 根本不经过 `App`）。
+    #[test]
+    fn app_frame_loop_actually_routes_key_repeat() {
+        const SRC: &str = include_str!("window.rs");
+        let prod = production_source();
+
+        // ⓪ 切分自检：必须真的切掉了测试模块，否则下面的 contains 全是假绿
+        assert!(
+            prod.len() < SRC.len(),
+            "切分失败：生产代码段应当短于整个文件（{} vs {}）",
+            prod.len(),
+            SRC.len()
+        );
+        assert!(
+            !prod.contains("mod tests {"),
+            "切分失败：生产代码段里不该还有 `mod tests {{`"
+        );
+
+        // ① 定义存在
+        assert!(
+            prod.contains("fn route_key_repeat("),
+            "`App::route_key_repeat` 的定义不见了"
+        );
+
+        // ② **调用**存在 —— 这是真正的缺口
+        let call = "self.route_key_repeat(Instant::now());";
+        assert!(
+            prod.contains(call),
+            "帧循环（RedrawRequested）里没有调用 `{call}` —— \
+             长按连翻会静默失效，而所有 e2e 测试仍然全绿（它们直接测 router）"
+        );
+
+        // ③ 调用点必须在 `RedrawRequested` 分支里，而不是别的什么地方。
+        let call_pos = prod.find(call).expect("② 已经确认存在");
+        let branch_pos = prod
+            .rfind("WindowEvent::RedrawRequested =>")
+            .expect("找不到 RedrawRequested 分支");
+        assert!(
+            branch_pos < call_pos,
+            "`{call}` 不在 `RedrawRequested` 分支里（分支在 {branch_pos}，调用在 {call_pos}）"
+        );
+        // 且不能跑到下一个分支去（下一个是 `_ => {}`）
+        let after_call = &prod[call_pos..];
+        assert!(
+            !after_call[..after_call.len().min(400)].contains("_ => {}"),
+            "调用点跑出了 `RedrawRequested` 分支"
+        );
+    }
+
+    /// 失焦断链的**调用**也存在（同上的盲点，一并钉住）。
+    ///
+    /// # 必须检查「在 `Focused(false)` 分支里」
+    ///
+    /// 第一版只做了 `prod.contains("self.on_focus_lost();")`，
+    /// 变异验证时发现**删掉那行调用后测试仍然绿** —— 因为
+    /// `App::on_focus_lost` 的方法体里也有 `self.key_repeat.on_focus_lost();`，
+    /// 那句恰好`contains`匹配得上。所以这里改成定位**分支内的调用点**，
+    /// 并且要求它出现的位置在 `WindowEvent::Focused(false)` 之后、
+    /// 下一个 `WindowEvent::` 之前。
+    #[test]
+    fn app_focus_lost_actually_clears_key_repeat() {
+        let prod = production_source();
+
+        // ① 分支存在
+        let branch = "WindowEvent::Focused(false) =>";
+        let branch_pos = prod
+            .find(branch)
+            .unwrap_or_else(|| panic!("找不到 `{branch}` 分支 —— 失焦断链的入口没了"));
+
+        // ② 该分支体（到下一个 WindowEvent 分支为止）里必须真的有调用
+        let body = &prod[branch_pos..];
+        let end = body[1..]
+            .find("WindowEvent::")
+            .map_or(body.len(), |p| p + 1);
+        let body = &body[..end];
+        assert!(
+            body.contains("self.on_focus_lost();"),
+            "`WindowEvent::Focused(false)` 分支里没有调用 `self.on_focus_lost()` —— \
+             切走窗口后连发不会停\n分支体：{body}"
+        );
+
+        // ③ 断链逻辑本身确实连着 `KeyRepeatRouter`（方法体那一层，单独查）
+        assert!(
+            prod.contains("self.key_repeat.on_focus_lost()"),
+            "`App::on_focus_lost` 没有真正调 `KeyRepeatRouter::on_focus_lost`"
+        );
+    }
 }
