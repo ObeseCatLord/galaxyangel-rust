@@ -103,13 +103,32 @@ impl SpeakerNames {
 /// GBK 解码。用 `fmt_font` 已有的解码器，不重复实现。
 ///
 /// 失败时退回 Latin-1（不丢信息），这样至少不会 panic。
+///
+/// # 🔴 只裁 ASCII 空白，**不能**用 `str::trim()`
+///
+/// `str::trim()` 按 Unicode `White_Space` 裁，而 **U+3000（表意空格）属于该集合**。
+///
+/// 实测（`rustc` 直接跑）：`"\u{3000}".trim().len() == 0`，即**整串被吃光**。
+///
+/// 而 `adv_sys.tbl` 的 **`094` 号说话人的值就是单个 U+3000**
+/// （GBK `A1 A1`，语义是「旁白」）—— 用 `trim()` 会把这条记录变成空串，
+/// 后续 `names.get(94)` 拿到 `None`，于是 **119 次旁白（分布在 67 个脚本里）
+/// 会在说话人栏显示字面的 `#94`**。
+///
+/// 这个 bug 存在了很久没被发现，因为单元测试用的是
+/// `assert!(sp.len() >= 60)` 这种宽松断言 —— 69 条也满足 `>= 60`。
+/// 见 `docs/61-Speaker键范围核查.md` §6。
+///
+/// 现在改成只裁 ASCII 空白与 NUL：那些是真实的填充字节，
+/// 而 U+3000 是**内容**，必须保留。
 fn decode_gbk(bytes: &[u8]) -> String {
     let (s, _consumed) = fmt_font::gbk::decode_script_text(bytes);
     if s.is_empty() && !bytes.is_empty() {
         // 全解码失败：退回 Latin-1 保证不丢字节
         return bytes.iter().map(|&b| b as char).collect();
     }
-    s.trim().to_string()
+    s.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\0')
+        .to_string()
 }
 
 #[cfg(test)]
@@ -136,8 +155,28 @@ mod tests {
             panic!("adv_sys.tbl 的 SPEAKER 段应能解析");
         };
 
-        // 70 条记录（实测）
-        assert!(sp.len() >= 60, "应有约 70 个名字，实际 {}", sp.len());
+        // 70 条记录（实测）。
+        //
+        // 🔴 这里原来是 `assert!(sp.len() >= 60)` —— **宽松断言掩盖了真 bug**：
+        // `094` 号的值是单个 U+3000，被 `str::trim()` 吃掉后整条消失，
+        // 于是只有 69 条，但仍然满足 `>= 60`，测试照样绿。
+        // 现在钉死为**精确 70**，少一条就红。
+        assert_eq!(
+            sp.len(),
+            70,
+            "adv_sys.tbl 的 SPEAKER 段实测 70 条（docs/61 §2），实际 {}",
+            sp.len()
+        );
+
+        // 🔴 `094` = 单个 U+3000，语义是「旁白」，用了 119 次（67 个脚本）。
+        // 这条专门防 `decode_gbk` 里那个 `trim()` 回归。
+        assert_eq!(
+            sp.get(94),
+            Some("\u{3000}"),
+            "094 号说话人的值是单个表意空格 U+3000（旁白）。\
+             若这里拿不到，说明 decode_gbk 又用了 str::trim() —— \
+             那会让 119 次旁白显示成字面的 #94"
+        );
 
         // 前 5 个主角
         assert_eq!(sp.get(1), Some("塔克特"));
