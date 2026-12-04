@@ -557,7 +557,14 @@ impl AdvScene {
         // 换了（含首次出现）就重新取图
         if want != self.bg_shown {
             self.bg_shown = want;
-            self.bg_tex = None;
+            // **不清 `bg_tex`**：句柄要跨背景保留，才能用 `update_texture`
+            // 原地覆盖同一张贴图（否则每次都 `upload` 就泄漏，理由见下面
+            // `Ok(img)` 分支的注释）。
+            //
+            // `bg_tex` 的语义因此是「手上有没有一张可画的贴图」，
+            // 而「这一屏该不该画背景」由 `want` 决定 —— 两者本来就分开存
+            // （见字段 `bg_shown` 的注释）。没有新背景时 `want` 是 `None`，
+            // 下面照样 `return`，不会拿旧图冒充新图。
             let Some(sc) = want else { return };
             let Some(table) = self.bg_table.as_ref() else {
                 return;
@@ -571,11 +578,33 @@ impl AdvScene {
                     // 背景是整张不透明的底图：直接用直通 alpha 上传即可。
                     // **不做** `unpremultiply` —— 那是字体层的问题
                     // （`fmt-font` 出预乘像素），贴图解码出来的是直通值。
-                    let tex = renderer.upload(&img.surface);
+                    //
+                    // # 为什么要复用贴图而不是每次都 `upload`
+                    //
+                    // `Renderer::upload` 每次都会新建 `Texture` + `Sampler` +
+                    // `BindGroup`，而 `rt-gfx` **没有回收 API**（只有 `upload`
+                    // 和 `update_texture`，见 `renderer.rs:386/490`）。
+                    // 每换一次背景就泄漏约 1.2 MB（640×480×4）GPU 资源，
+                    // 换得多了会把显存耗光。
+                    //
+                    // 背景**全是 640×480**（`docs/33` §0：204/204 可达背景
+                    // 尺寸一致），而 `update_texture` 恰好要求宽高完全一致
+                    // （`renderer.rs:496`），所以可以原地覆盖同一张贴图。
+                    // 尺寸万一不同的图，`update_texture` 返回 `false`，
+                    // 这时才退回 `upload` —— 那种情况下泄漏一次，但有日志可查。
+                    let reused = match self.bg_tex {
+                        Some(id) => renderer.update_texture(id, &img.surface),
+                        None => false,
+                    };
+                    let tex = if reused {
+                        self.bg_tex.expect("刚判断过 Some")
+                    } else {
+                        renderer.upload(&img.surface)
+                    };
                     // 日志里把「哪个包的哪一条」写全（`full_path` 同时含容器与条目）：
                     // 换图出问题时，这正是判断「取错容器」还是「取错文件」的证据。
                     println!(
-                        "  背景 BG {:03} → {}（{}×{}，{}）",
+                        "  背景 BG {:03} → {}（{}×{}，{}，{}）",
                         sc.bg_id,
                         img.full_path,
                         img.surface.width,
@@ -584,7 +613,8 @@ impl AdvScene {
                             "位置 (0,0)".to_string()
                         } else {
                             format!("位置 ({},{})", sc.x, sc.y)
-                        }
+                        },
+                        if reused { "复用贴图" } else { "新建贴图" }
                     );
                     self.bg_tex = Some(tex);
                 }
