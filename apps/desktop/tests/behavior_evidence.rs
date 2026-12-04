@@ -46,6 +46,25 @@
 //!   防止扫描器坏掉之后一片绿。
 //! * 它**不判断证据本身对不对**。把一句「这是编造的」当成「已确认」引用，
 //!   它只能靠 [`doc_cross_validation`] 抓到一部分，人力审阅仍然不可替代。
+//! # 已知盲点（按优先级）
+//!
+//! ## 1. `RepeatKey` 家族不在扫描器白名单里
+//!
+//! `crates/rt-gfx/src/repeat.rs` 的 `RepeatKey` 是**键位映射枚举**
+//! （`PageUp`/`PageDown` 各对应一个 VK），但 `INPUT_FAMILIES` 只认
+//! `KeyCode`/`MouseButton`/`WindowEvent`/`InputEvent`，所以扫不到它。
+//!
+//! 后果：**将来有人给 `RepeatKey` 加第三个变体（比如 `Left`），
+//! 不会被任何测试拦下。** 而 `repeat.rs` 里那条
+//! `only_page_keys_can_repeat` 只守住「不能有方向键」，
+//! 守不住「加了必须有证据」。
+//!
+//! 修法：把 `RepeatKey` 加进 `INPUT_FAMILIES`，然后给现有两个变体
+//! 在 `BEHAVIORS` 里登记（证据指向 `docs/75` §0：
+//! 「只有 PageUp / PageDown 走这套」）。预计新增 2 条台账 + 改 1 个常量。
+//!
+//! 注：`window.rs:517/518/534/535` 那四处接线**已经登记**在 `BEHAVIORS`里了，
+//! 盲点只在 `repeat.rs` 自己那两个变体的**定义处**。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -294,14 +313,14 @@ pub const BEHAVIORS: &[Behavior] = &[
     // 二、窗口事件 → InputEvent（`crates/rt-gfx/src/window.rs`）
     // =====================================================================
     Behavior {
-        location: "crates/rt-gfx/src/window.rs:1015",
+        location: "crates/rt-gfx/src/window.rs:1243",
         what: "F11 → 切换全屏",
         evidence: Evidence::Unverified {
             reason: "docs/31 的「原版不认的键」表（182-184 行）把 F1~F12 列为「无证据」，而 window.rs:749-751 自己也承认「原版根本没有全屏键」。这是移植侧加的便利功能，属于 docs/01 的 C 类（表现层），但没有把差异写进任何文档。",
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/window.rs:1032",
+        location: "crates/rt-gfx/src/window.rs:1260",
         what: "Esc 的去向判定：`semantic == Cancel` 且物理键是 Escape 且 `exit_on_escape`",
         // 这条是窗口层的**分叉点**：满足就走 Quit（见下一条），不满足就把
         // Cancel 原样交给模式层（ADV 的四级级联在 `adv/mod.rs:1299`）。
@@ -311,21 +330,21 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/window.rs:1034",
+        location: "crates/rt-gfx/src/window.rs:1262",
         what: "Esc 且 `exit_on_escape` 为真 → 再发一个 InputEvent::Quit",
         evidence: Evidence::Unverified {
             reason: "docs/31:371 只确认「Esc = 退出游戏」在标题/根菜单那一层成立，同一份文档 584-585 行又明确写「根层 sub_412290 之后做什么没继续跟」。exit_on_escape 默认 true 意味着没显式关掉它的模式一律 Esc=退出，这个默认值没有逐模式证据。",
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/window.rs:1033",
+        location: "crates/rt-gfx/src/window.rs:1261",
         what: "上面那条退出的键位限定：只认物理 Escape，不认右键",
         evidence: Evidence::Unverified {
             reason: "把「退出」限定在物理 Escape 上是移植侧的决定，目的是不让右键（参考 Cancel 语义）也触发退出。原版这一层在根菜单之后是什么，docs/31:584-585 明说没跟完，所以这个限定的边界没有文档依据。",
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/window.rs:1036",
+        location: "crates/rt-gfx/src/window.rs:1264",
         what: "发出 InputEvent::Quit 并请求退出事件循环",
         evidence: Evidence::Unverified {
             reason: "Quit 这个事件的产生条件全部依赖 exit_on_escape 的默认值，而该默认值本身缺乏逐模式证据（见同文件 1034 行那条）。原版「退出进程」的确切触发点没有被逆向出来，docs/31:584-585 是明确的自认缺口。",
@@ -335,14 +354,14 @@ pub const BEHAVIORS: &[Behavior] = &[
         // `ControlFlow::Poll` → `Wait` 之后必须补的：静止时没人请求重绘，
         // 窗口被盖住再露出来会保持空白。这条是**渲染正确性**，
         // 不是玩家输入，登记它是为了让扫描器有对应条目。
-        location: "crates/rt-gfx/src/window.rs:1128",
+        location: "crates/rt-gfx/src/window.rs:1362",
         what: "窗口从被遮挡恢复（`Occluded(false)`）→ 请求重绘，避免空白",
         evidence: Evidence::Unverified {
             reason: "这是把事件循环从 Poll 改成 Wait 之后**必须补回来**的一条，属于移植侧的窗口管理，原版是 SDK 内部固定帧率循环、没有对应概念。它没有也不可能有逆向证据，登记它只是让扫描器有台账条目、让重绘路径被显式记录。",
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/window.rs:1066",
+        location: "crates/rt-gfx/src/window.rs:1294",
         what: "点窗口关闭按钮 → 走退出路径",
         evidence: Evidence::MachineCode {
             doc: "42-对白推进语义.md",
@@ -351,7 +370,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/window.rs:1068",
+        location: "crates/rt-gfx/src/window.rs:1296",
         what: "关窗 → InputEvent::Quit（代码注释称这是唯一的无条件退出路径）",
         evidence: Evidence::MachineCode {
             doc: "42-对白推进语义.md",
@@ -360,7 +379,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/window.rs:1072",
+        location: "crates/rt-gfx/src/window.rs:1300",
         what: "WindowEvent::KeyboardInput → 交给 `key_to_input` 翻译",
         evidence: Evidence::MachineCode {
             doc: "39-Iks基础层核对.md",
@@ -369,7 +388,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/window.rs:1076",
+        location: "crates/rt-gfx/src/window.rs:1310",
         what: "WindowEvent::CursorMoved → 计算视口内坐标",
         evidence: Evidence::MachineCode {
             doc: "39-Iks基础层核对.md",
@@ -378,7 +397,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/window.rs:1082",
+        location: "crates/rt-gfx/src/window.rs:1316",
         what: "光标在视口内 → InputEvent::PointerMove{x,y}（黑边上不发）",
         evidence: Evidence::MachineCode {
             doc: "39-Iks基础层核对.md",
@@ -387,14 +406,14 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/window.rs:1086",
+        location: "crates/rt-gfx/src/window.rs:1320",
         what: "WindowEvent::CursorLeft → 清掉光标缓存坐标",
         evidence: Evidence::Unverified {
             reason: "清缓存是为了让「窗口刚建好就点」不发出假坐标 (0,0)，属于移植侧的防御性处理。原版里鼠标离开客户区的行为（是否有 WM_MOUSELEAVE 追踪）没有逆向过，docs/39 的虚表表也没有对应槽位。",
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/window.rs:1091",
+        location: "crates/rt-gfx/src/window.rs:1325",
         what: "WindowEvent::MouseInput → 交给 `button_to_input` 翻译",
         evidence: Evidence::MachineCode {
             doc: "39-Iks基础层核对.md",
@@ -403,7 +422,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/window.rs:1099",
+        location: "crates/rt-gfx/src/window.rs:1333",
         what: "WindowEvent::MouseWheel → 折算成行数",
         // 注意：这里与 `docs/31:181` 直接冲突。`docs/39` §8.1 说 doc31 的
         // 「不认滚轮」是**双重错误**，并给出真函数 `0x004048A0`。
@@ -415,7 +434,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/window.rs:1104",
+        location: "crates/rt-gfx/src/window.rs:1338",
         what: "滚动增量非零 → InputEvent::Wheel{delta}",
         evidence: Evidence::MachineCode {
             doc: "39-Iks基础层核对.md",
@@ -424,17 +443,75 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/window.rs:1108",
+        location: "crates/rt-gfx/src/window.rs:1342",
         what: "窗口尺寸变化 → 重算视口（等比缩放 + 黑边）",
         evidence: Evidence::Unverified {
             reason: "等比缩放与黑边策略是移植侧选的呈现方案。docs/01 把这类归到 C 类（表现层，允许现代化但必须记录差异），而仓库里没有任何文档写下「我们选择了等比缩放 + 黑边」这个决定及其与原版的差异。",
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/window.rs:1134",
+        location: "crates/rt-gfx/src/window.rs:1368",
         what: "重绘请求 → 走渲染（不是玩家输入，但在窗口事件表里）",
         evidence: Evidence::Unverified {
             reason: "重绘节流完全由 winit 的 RedrawRequested 驱动，原版是 SDK 内部的消息循环加固定帧率，两者机制不同，无法逐条对照。这里登记是让扫描器有对应条目，不代表需要逆向。",
+        },
+    },
+
+    // =====================================================================
+    // 二·B、按键重复（长按连翻）—— `crates/rt-gfx/src/repeat.rs` + window.rs 接线
+    //
+    // 原版**不用**键盘自带的自动重复，而是自己挂 Windows 一次性定时器链：
+    // 首次 800ms，之后每 20ms 一次，靠 KEYUP 删定时器来停。
+    // **只有 PageUp / PageDown 走这套，四个方向键没有重复定时器。**
+    // 证据：`docs/75` §0/§1（`0x423DCE push 0x320` = 800ms、`0x425F77 push 0x14` = 20ms）。
+    // =====================================================================
+    Behavior {
+        location: "crates/rt-gfx/src/window.rs:517",
+        what: "长按连翻：`RepeatKey::PageUp` → 每次触发补发一个 InputEvent::BacklogPrev（上一条）",
+        evidence: Evidence::MachineCode {
+            doc: "75-按键重复定时器.md",
+            line: 61,
+            addr: "0x425970",
+        },
+    },
+    Behavior {
+        location: "crates/rt-gfx/src/window.rs:518",
+        what: "长按连翻：`RepeatKey::PageDown` → 每次触发补发一个 InputEvent::BacklogNext（下一条）",
+        evidence: Evidence::MachineCode {
+            doc: "75-按键重复定时器.md",
+            line: 63,
+            addr: "0x425A70",
+        },
+    },
+    Behavior {
+        location: "crates/rt-gfx/src/window.rs:534",
+        what: "只有物理 PageUp 会被喂给重复调度器（方向键**不**连发）",
+        evidence: Evidence::MachineCode {
+            doc: "75-按键重复定时器.md",
+            line: 60,
+            addr: "cmp  eax,0x21",
+        },
+    },
+    Behavior {
+        location: "crates/rt-gfx/src/window.rs:535",
+        what: "只有物理 PageDown 会被喂给重复调度器（方向键**不**连发）",
+        evidence: Evidence::MachineCode {
+            doc: "75-按键重复定时器.md",
+            line: 62,
+            addr: "cmp  eax,0x22",
+        },
+    },
+    Behavior {
+        location: "crates/rt-gfx/src/window.rs:1304",
+        what: "窗口失焦（`Focused(false)`）→ 显式断掉按键重复链",
+        // 原版靠「KEYUP 一定会来」断链；winit 不保证失焦时还收得到 KEYUP，
+        // 所以这里必须显式断，否则切出去再回来会持续自动翻页。
+        // 「失焦兜底断链」本身是移植侧补充，但**原版的 KEYUP 断链机制**有证据，
+        // 我们只是换了一个等价触发点。
+        evidence: Evidence::MachineCode {
+            doc: "75-按键重复定时器.md",
+            line: 179,
+            addr: "Focused(false)",
         },
     },
 
@@ -632,12 +709,17 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/adv_driver.rs:874",
-        what: "驱动层：`\\Wait(t)` → 报出 `Advance::Wait{ms}` 并**立刻返回**，不让脚本越过停顿",
+        location: "apps/desktop/src/adv_driver.rs:1012",
+        what: "驱动层：`\\Wait(t)` 且 `ms > 0` → 报出 `Advance::Wait{ms}` 并**立刻返回**，不让脚本越过停顿",
         // 这条曾经是缺陷：`Action::Wait` 落在 `| Action::Other { .. }` 分支里
         // 被 `..` 吃掉，全库 771 次 `\\Wait` 的停顿全部无声消失。
         // 「停顿按秒计时」的证据在 docs/64（`GetTickCount()+秒×1000`），
         // 但「VM 停住 vs 表现层倒计时」谁负责，是移植侧的结构选择。
+        //
+        // 2026-12 细化：现在多了 `ms > 0` 前置判断（`adv_driver.rs:1009`）——
+        // `ms == 0` 是「不用等」，报出去反而让调用方白起一个倒计时。
+        // 这是**行为细化，不是漂移**：`ms > 0` 那支的语义（报出并返回）没变，
+        // 所以这里改的是行号 + 把新条件写进 `what`，而不是换一条行为。
         evidence: Evidence::MachineCode {
             doc: "64-VM指令逐条核实.md",
             line: 670,
@@ -1154,7 +1236,7 @@ pub const DOC_CONFLICTS: &[DocConflict] = &[DocConflict {
 /// 所以再加一道：**HEAD 变了，台账就必须由人确认一次**。确认的动作就是
 /// 把 `LEDGER_BASELINE_COMMIT` 改成新 commit —— 改动本身出现在 diff 里，
 /// 审阅的人一眼就能看到「哦，他核对过了」。
-pub const LEDGER_BASELINE_COMMIT: &str = "e2366ca";
+pub const LEDGER_BASELINE_COMMIT: &str = "7b13107";
 
 /// 仓库根目录（`apps/desktop` 往上两级）。
 fn repo_root() -> PathBuf {
@@ -1974,16 +2056,24 @@ fn lexer_sees_code_but_not_comments() {
 // ---------------------------------------------------------------------------
 
 /// 一个 VM 动作变体的证据。
+///
+/// # 为什么复用 [`Evidence`] 而不是自己定义一套 `doc`/`line`/`token`
+///
+/// 一开始这张表有自己的三字段（`doc`/`line`/`token`），结果 `Action::Finished`
+/// 一出现就卡住了：它是**移植侧哨兵**，既没有机器码也没有资源行，
+/// 那三个字段一个都填不了。
+///
+/// 于是想把结构改成「可证明 / 不可证明」两种形态 —— 那就是在重新发明
+/// [`Evidence`]。所以直接复用：`Evidence::MachineCode` 的 `addr` 字段
+/// 本来就是「必须出现在那一行上的串」，语义与 `token` 完全一样。
+///
+/// 好处：`Finished` 用 `Evidence::Unverified` 就能表达，校验逻辑也不用写第二份。
 #[derive(Debug, Clone, Copy)]
 pub struct ActionEvidence {
     /// 变体名，**必须真的在 `action.rs` 的 `enum Action` 里**。
     variant: &'static str,
-    /// 证据：哪份文档哪一行能证明「脚本里有这条指令 / 原版会做这件事」。
-    doc: &'static str,
-    /// 1 基行号。
-    line: u32,
-    /// 那一行必须含有的串。**必须真的出现**，否则引用是假的。
-    token: &'static str,
+    /// 证据。`MachineCode{addr}` 里的 `addr` 就是「那一行必须含有的串」。
+    evidence: Evidence,
 }
 
 /// VM 动作变体的证据台账。
@@ -2006,25 +2096,41 @@ pub struct ActionEvidence {
 /// 因为它会让人以为查过了。所以这里坚持**盯行号 + 盯 token**，
 /// 而且是 IDA 反汇编地址或指令名这种撞不了车的东西。
 pub const ACTION_EVIDENCE: &[ActionEvidence] = &[
-    ActionEvidence { variant: "Dialogue", doc: "04-脚本与音频规格.md", line: 273, token: "@1(" },
-    ActionEvidence { variant: "ShowFace", doc: "07-脚本指令语义.md", line: 49, token: "\\Face(" },
-    ActionEvidence { variant: "PlayBgm", doc: "64-VM指令逐条核实.md", line: 262, token: "\\Bgm(" },
-    ActionEvidence { variant: "PlayVoice", doc: "04-脚本与音频规格.md", line: 307, token: "\\Voice" },
-    ActionEvidence { variant: "PlaySe", doc: "64-VM指令逐条核实.md", line: 264, token: "sub_41FD10" },
-    ActionEvidence { variant: "SeStateChg", doc: "64-VM指令逐条核实.md", line: 284, token: "sub_4209D0" },
-    ActionEvidence { variant: "Wait", doc: "04-脚本与音频规格.md", line: 313, token: "\\Wait" },
-    ActionEvidence { variant: "Choice", doc: "08-脚本控制流.md", line: 582, token: "@(ss" },
-    ActionEvidence { variant: "SceneChange", doc: "64-VM指令逐条核实.md", line: 248, token: "sub_41F460" },
-    ActionEvidence { variant: "SceneChg", doc: "64-VM指令逐条核实.md", line: 109, token: "sub_424010" },
-    ActionEvidence { variant: "GFade", doc: "64-VM指令逐条核实.md", line: 252, token: "sub_41F520" },
-    ActionEvidence { variant: "GCut", doc: "64-VM指令逐条核实.md", line: 116, token: "sub_429930" },
-    ActionEvidence { variant: "GFlash", doc: "64-VM指令逐条核实.md", line: 110, token: "sub_429660" },
-    ActionEvidence { variant: "GShakeStart", doc: "64-VM指令逐条核实.md", line: 111, token: "sub_429450" },
-    ActionEvidence { variant: "GShakeOff", doc: "64-VM指令逐条核实.md", line: 112, token: "sub_4295D0" },
-    ActionEvidence { variant: "Exit", doc: "INDEX-逆向索引.md", line: 28, token: "\\Exit" },
-    ActionEvidence { variant: "Other", doc: "04-脚本与音频规格.md", line: 340, token: "HideRat" },
-    ActionEvidence { variant: "Unknown", doc: "64-VM指令逐条核实.md", line: 29, token: "未登録" },
-];
+    ActionEvidence { variant: "Dialogue", evidence: Evidence::MachineCode { doc: "04-脚本与音频规格.md", line: 273, addr: "@1(" } },
+    ActionEvidence { variant: "ShowFace", evidence: Evidence::MachineCode { doc: "07-脚本指令语义.md", line: 49, addr: "\\Face(" } },
+    ActionEvidence { variant: "PlayBgm", evidence: Evidence::MachineCode { doc: "64-VM指令逐条核实.md", line: 262, addr: "\\Bgm(" } },
+    ActionEvidence { variant: "PlayVoice", evidence: Evidence::MachineCode { doc: "04-脚本与音频规格.md", line: 307, addr: "\\Voice" } },
+    ActionEvidence { variant: "PlaySe", evidence: Evidence::MachineCode { doc: "64-VM指令逐条核实.md", line: 264, addr: "sub_41FD10" } },
+    ActionEvidence { variant: "SeStateChg", evidence: Evidence::MachineCode { doc: "64-VM指令逐条核实.md", line: 284, addr: "sub_4209D0" } },
+    ActionEvidence { variant: "Wait", evidence: Evidence::MachineCode { doc: "04-脚本与音频规格.md", line: 313, addr: "\\Wait" } },
+    ActionEvidence { variant: "Choice", evidence: Evidence::MachineCode { doc: "08-脚本控制流.md", line: 582, addr: "@(ss" } },
+    ActionEvidence { variant: "SceneChange", evidence: Evidence::MachineCode { doc: "64-VM指令逐条核实.md", line: 248, addr: "sub_41F460" } },
+    ActionEvidence { variant: "SceneChg", evidence: Evidence::MachineCode { doc: "64-VM指令逐条核实.md", line: 109, addr: "sub_424010" } },
+    ActionEvidence { variant: "GFade", evidence: Evidence::MachineCode { doc: "64-VM指令逐条核实.md", line: 252, addr: "sub_41F520" } },
+    ActionEvidence { variant: "GCut", evidence: Evidence::MachineCode { doc: "64-VM指令逐条核实.md", line: 116, addr: "sub_429930" } },
+    ActionEvidence { variant: "GFlash", evidence: Evidence::MachineCode { doc: "64-VM指令逐条核实.md", line: 110, addr: "sub_429660" } },
+    ActionEvidence { variant: "GShakeStart", evidence: Evidence::MachineCode { doc: "64-VM指令逐条核实.md", line: 111, addr: "sub_429450" } },
+    ActionEvidence { variant: "GShakeOff", evidence: Evidence::MachineCode { doc: "64-VM指令逐条核实.md", line: 112, addr: "sub_4295D0" } },
+    ActionEvidence { variant: "Exit", evidence: Evidence::MachineCode { doc: "INDEX-逆向索引.md", line: 28, addr: "\\Exit" } },
+    ActionEvidence { variant: "Other", evidence: Evidence::MachineCode { doc: "04-脚本与音频规格.md", line: 340, addr: "HideRat" } },
+    ActionEvidence { variant: "Unknown", evidence: Evidence::MachineCode { doc: "64-VM指令逐条核实.md", line: 29, addr: "未登録" } },
+
+    // ---- 下面这条是**唯一**一个没有机器码证据的变体 ----
+    //
+    // `Finished` 不是原版脚本指令，而是 `Vm::step()` 的**控制流哨兵**。
+    // 原版 `\Exit` 不终止脚本（`docs/78` §4：出口 `0x4235D5` 是普通 `ret 4`，无 halt），
+    // 所以原版**不需要**「脚本跑完了」这个信号 —— 它根本没有这个概念。
+    //
+    // 它的**必要性由证据推出**：正因为 `\Exit` 不终止脚本，
+    // 我们才必须有一个独立信号区分「遇到 `\Exit` 指令」和「真的跑完了」。
+    //
+    // 但「推出必要」不等于「原版有」，所以标 `Unverified` 而不是伪造机器码。
+    ActionEvidence {
+        variant: "Finished",
+        evidence: Evidence::Unverified {
+            reason: "`Finished` **不是原版脚本指令**。原版 `\\Exit` 不终止脚本（docs/78 §4：出口 `0x4235D5` 是普通 `ret 4`，无 halt），所以原版**不需要**「脚本跑完了」这个信号。它是**移植侧哨兵**：`Vm::step()` 在「执行器状态已不是 Running」「`}/` 或裸 `/` 在调用栈为空时」返回它。它的必要性**由证据推出**：正因为 `\\Exit` 不终止脚本，我们才必须有一个独立信号区分「遇到 `\\Exit` 指令」和「真的跑完了」。但「推出必要」不等于「原版有」，所以标 Unverified 而不伪造机器码。",
+        },
+    },];
 
 /// `action.rs` 里 `enum Action` 的变体名（按源码顺序）。
 ///
@@ -2114,30 +2220,33 @@ fn action_evidence_citations_are_real() {
     let root = repo_root().join("docs");
     let mut bad = Vec::new();
     for e in ACTION_EVIDENCE {
-        let p = root.join(e.doc);
+        let (doc, line, token) = match e.evidence {
+            Evidence::MachineCode { doc, line, addr } => (doc, line, Some(addr)),
+            Evidence::Resource { doc, line } => (doc, line, None),
+            // 未验证条目没有引用可查；它自己的理由由
+            // `action_unverified_entries_explain_themselves` 守着。
+            Evidence::Unverified { .. } => continue,
+        };
+        let p = root.join(doc);
         if !p.exists() {
-            bad.push(format!("{}：文档 {} 不存在", e.variant, e.doc));
+            bad.push(format!("{}：文档 {doc} 不存在", e.variant));
             continue;
         }
         let lines = read_lines(&p);
-        if e.line == 0 || e.line as usize > lines.len() {
+        if line == 0 || line as usize > lines.len() {
             bad.push(format!(
-                "{}：{}:{} 行号越界（文件 {} 行）",
+                "{}：{doc}:{line} 行号越界（文件 {} 行）",
                 e.variant,
-                e.doc,
-                e.line,
                 lines.len()
             ));
             continue;
         }
-        let text = &lines[e.line as usize - 1];
-        if !text.contains(e.token) {
+        let Some(token) = token else { continue };
+        let text = &lines[line as usize - 1];
+        if !text.contains(token) {
             bad.push(format!(
-                "{}：{}:{} 里找不到 `{}`，实际内容是：{}",
+                "{}：{doc}:{line} 里找不到 `{token}`，实际内容是：{}",
                 e.variant,
-                e.doc,
-                e.line,
-                e.token,
                 text.trim()
             ));
         }
@@ -2152,6 +2261,32 @@ fn action_evidence_citations_are_real() {
 
 
 
+/// `ACTION_EVIDENCE` 里标 `Unverified` 的条目必须写足理由。
+///
+/// 目前只有 `Action::Finished` 一条。它是**移植侧哨兵**，
+/// 原版没有对应概念 —— 这种情况最容易被一句「TODO」混过去，
+/// 所以用和 `BEHAVIORS` 一样的长度下界卡住。
+#[test]
+fn action_unverified_entries_explain_themselves() {
+    let mut bad = Vec::new();
+    for e in ACTION_EVIDENCE {
+        if let Evidence::Unverified { reason } = e.evidence {
+            let n = reason.chars().count();
+            if n < MIN_UNVERIFIED_REASON_LEN {
+                bad.push(format!(
+                    "Action::{} 的理由只有 {} 字，至少要 {} 字",
+                    e.variant, n, MIN_UNVERIFIED_REASON_LEN
+                ));
+            }
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "有 {} 条 Action 未验证项没写清理由：\n  {}",
+        bad.len(),
+        bad.join("\n  ")
+    );
+}
 /// **右键不许再被映射成 `Cancel`。**
 ///
 /// 这是本次审计的起因本身，钉死成断言：`docs/63` 用机器码证明原版 ADV 里
