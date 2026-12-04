@@ -162,9 +162,20 @@ pub(crate) fn windowed_title(
         None
     };
 
-    let app = App::new(format!("GA — {scene}"), (SCREEN_WIDTH, SCREEN_HEIGHT))
-        .on_ready(Box::new(move |renderer: &mut Renderer| {
-            let loaded = match load_scene(&scene, renderer) {
+    // 先建 `App`、先取句柄，再挂回调 —— 因为回调闭包**拿不到 `&mut App`**
+    // （见 `rt_gfx::ExitHandle` 的文档：回调执行时 `App` 已被可变借用），
+    // 而 `App::new(...).on_ready(...)` 这样的链式调用是**消费 `self`** 的，
+    // 中间没有机会调 `app.exit_handle()`。
+    let app = App::new(format!("GA — {scene}"), (SCREEN_WIDTH, SCREEN_HEIGHT));
+
+    // 「退出」按钮的出口。为什么不在 `confirm()` 里直接退进程：
+    // 此刻可能已经 `begin_frame()` 还没 `end_frame()`，中途退会在不完整的帧上走。
+    // 所以只置位，由事件循环在这一帧画完之后干净地退。
+    let exiter = app.exit_handle();
+    let input_exiter = exiter.clone();
+
+    let app = app
+        .on_ready(Box::new(move |renderer: &mut Renderer| {            let loaded = match load_scene(&scene, renderer) {
                 Ok(s) => s,
                 Err(e) => {
                     eprintln!("加载场景 {scene} 失败：{e}");
@@ -185,11 +196,27 @@ pub(crate) fn windowed_title(
         .on_input(Box::new(
             move |event: InputEvent, renderer: &mut Renderer| {
                 let mut slot = input_shared.borrow_mut();
-                match slot.as_mut() {
-                    Some(state) => state.handle(event, renderer),
+                let sprites = match slot.as_mut() {
+                    Some(state) => {
+                        let s = state.handle(event, renderer);
+                        // 「退出」按钮：`confirm()` 只置位，退出在这里发起。
+                        //
+                        // # 为什么读状态而不是让闭包自己管一个标志
+                        //
+                        // `handle()` 已经知道「选中项是退出对话框」这件事
+                        // （它查的 `route_for_button` 就是 `--route` 用的同一条路径），
+                        // 让宿主再判一次等于把同一个判据写两遍 —— 一处改了另一处不知道，
+                        // 正是 `docs/01` 事故 7 的形状。
+                        if state.take_exit_request() {
+                            println!("  [退出] 已请求关闭窗口（帧末执行，不会截断当前帧）");
+                            input_exiter.request_exit();
+                        }
+                        s
+                    }
                     // 理论上走不到（输入只可能在窗口建好之后来）；给空列表即可
                     None => Vec::new(),
-                }
+                };
+                sprites
             },
         ))
         // `on_frame` 是**动画的唯一驱动**。

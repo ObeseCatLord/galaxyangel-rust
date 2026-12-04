@@ -1,0 +1,2150 @@
+//! 行为证据审计 —— 用户原话：**「以后是不是都得靠我来发现这种问题然后才告诉你啊」**。
+//!
+//! # 这个文件为什么存在
+//!
+//! 已经发生过的两次事故，根因是同一个：
+//!
+//! | # | 事故 | 代码里曾经的写法 | 真实情况 |
+//! |---|---|---|---|
+//! | 1 | Esc | 直接实现成「退出程序」 | 原版是**四级级联**（`0x423C02`）：关 backlog → 开 UI → 关自动 → 进菜单 |
+//! | 2 | 右键 | `MouseButton::Right => Some(InputEvent::Cancel)` | 原版 ADV 里右键**什么都不做**（`docs/63`） |
+//!
+//! 两次都不是「实现能力不够」，而是**「没查清就动手」**（`docs/01` §事故序列表）。
+//! 而且两次都是**用户玩的时候发现的** —— 这就是他问「是不是以后都得靠我来发现」的原因。
+//!
+//! 单靠人盯着不行：`docs/58:288` 与 `docs/59:517` 早就把「右键 → Cancel 未验证」
+//! 记在未确认清单里了 —— **记了，但没拦住**。所以要把「证据」变成**可执行的断言**。
+//!
+//! # 这个文件在管什么
+//!
+//! 它回答一个机械问题：**代码里每一个玩家可见的行为，在 `docs/` 里有没有证据？**
+//!
+//! 三件事，缺一不可：
+//!
+//! 1. **台账**（[`BEHAVIORS`]）：每条行为都标 `MachineCode` / `Resource` / `Unverified`。
+//!    标 `Unverified` 不是罪 —— **有理由地空着，比编一个证据好**。
+//!    标错才是罪：把没有证据的东西标成有证据。
+//! 2. **校验**（[`evidence_citations_are_real`]）：`docs/<文件>:<行>` 必须真的存在，
+//!    而且**那一行必须真的提到你宣称的地址/资源**。这一条专治「行号漂移」——
+//!    文档一改、代码一挪，行号就全错了，而错的行号看起来和没漂移的一模一样。
+//! 3. **扫描**（[`scanned_sites_are_all_registered`]）：台账只有人想得起来的时候才全。
+//!    扫描器从**源码**里把键鼠映射全部找出来，台账里没有就是红。
+//!    这条才是「以后不用靠用户发现」的真正机制 —— 新加一个键位映射，CI 立刻红。
+//!
+//! # 为什么 `Unverified` 必须写 ≥ 40 字理由
+//!
+//! 一句话就能写「TODO」「未确认」，那等于没写。40 字逼你说清**卡在哪**：
+//! 是没查到？文档没有？还是查了但结论矛盾？下一个人才知道从哪继续。
+//!
+//! # 已知限制（写在前面，不装）
+//!
+//! * 这是**静态**审计：它保证「行为有登记、登记的证据是真的」，
+//!   不保证运行期行为真的和证据一致。运行期由各模式的单元测试管。
+//! * 扫描器只看得到**字面量形态**的映射（`KeyCode::X` / `MouseButton::X` /
+//!   `InputEvent::X` / `WindowEvent::X`）。用变量中转的映射它看不到。
+//!   这条由 [`scan_is_not_blind`] 用「命中的文件数与符号下界」压着，
+//!   防止扫描器坏掉之后一片绿。
+//! * 它**不判断证据本身对不对**。把一句「这是编造的」当成「已确认」引用，
+//!   它只能靠 [`doc_cross_validation`] 抓到一部分，人力审阅仍然不可替代。
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+// ---------------------------------------------------------------------------
+// 数据结构
+// ---------------------------------------------------------------------------
+
+/// 一条证据。**宁可空着（[`Evidence::Unverified`]），也不猜测。**
+#[derive(Debug, Clone, Copy)]
+pub enum Evidence {
+    /// 有**机器码**证据：反汇编地址 + 它出现在哪份文档的哪一行。
+    MachineCode {
+        /// 文档文件名（含 `.md`），对应 `docs/` 下。
+        doc: &'static str,
+        /// 1 基行号。
+        line: u32,
+        /// 地址串（`0x423C02` / `sub_42B9F0`）。**必须真的出现在 `doc:line` 上。**
+        addr: &'static str,
+    },
+    /// 有**资源/数据**证据：这张表/这个资源里本来就有它。
+    Resource {
+        /// 文档文件名（含 `.md`）。
+        doc: &'static str,
+        /// 1 基行号。
+        line: u32,
+    },
+    /// **没有证据**，或证据不足以支撑当前实现。
+    ///
+    /// 这不是失败，**如实记录**才是正确姿势。理由见模块文档。
+    Unverified {
+        /// 卡在哪。**必须 ≥ [`MIN_UNVERIFIED_REASON_LEN`] 字**。
+        reason: &'static str,
+    },
+}
+
+impl Evidence {
+    /// 报告里用的短标签。
+    const fn tag(self) -> &'static str {
+        match self {
+            Self::MachineCode { .. } => "机器码",
+            Self::Resource { .. } => "资源",
+            Self::Unverified { .. } => "★未验证",
+        }
+    }
+
+    /// 有没有证据。`Unverified` ⇒ `false`。
+    const fn proven(self) -> bool {
+        !matches!(self, Self::Unverified { .. })
+    }
+}
+
+/// 一条玩家可见的行为。
+#[derive(Debug, Clone, Copy)]
+pub struct Behavior {
+    /// 代码位置，`文件:行`。**必须真的存在这个文件、真的有这一行。**
+    location: &'static str,
+    /// 这个行为是什么（一句话，玩家视角）。
+    what: &'static str,
+    /// 证据。
+    evidence: Evidence,
+}
+
+/// `Unverified` 的理由最短长度。
+///
+/// 见模块文档「为什么 `Unverified` 必须写 ≥ 40 字理由」。
+pub const MIN_UNVERIFIED_REASON_LEN: usize = 40;
+
+// ---------------------------------------------------------------------------
+// 台账：键鼠行为
+// ---------------------------------------------------------------------------
+
+/// 键鼠行为的台账。
+///
+/// 排列顺序：先底层（物理输入 → `InputEvent`），再各模式的消费者。
+/// 扫描器能找出来的每一处 `家族::名字`（`scanned_sites_are_all_registered` 守着），
+/// 要么在这里登记，要么在 [`NON_BEHAVIOR_SITES`] 里说明它为什么不是行为。
+pub const BEHAVIORS: &[Behavior] = &[
+    // =====================================================================
+    // 一、物理键 → InputEvent（`crates/rt-gfx/src/input.rs`）
+    // =====================================================================
+    Behavior {
+        location: "crates/rt-gfx/src/input.rs:429",
+        what: "Ctrl（左右任一，按住）→ InputEvent::SkipHeld(true)",
+        evidence: Evidence::MachineCode { doc: "31-输入映射.md", line: 160, addr: "Ctrl" },
+    },
+    Behavior {
+        location: "crates/rt-gfx/src/input.rs:430",
+        what: "Ctrl 松开 → InputEvent::SkipHeld(false)",
+        evidence: Evidence::MachineCode { doc: "31-输入映射.md", line: 160, addr: "Ctrl" },
+    },
+    Behavior {
+        location: "crates/rt-gfx/src/input.rs:455",
+        what: "方向键 ↑ → InputEvent::Up",
+        evidence: Evidence::MachineCode {
+            doc: "31-输入映射.md",
+            line: 153,
+            addr: "0x423BBD",
+        },
+    },
+    Behavior {
+        location: "crates/rt-gfx/src/input.rs:456",
+        what: "方向键 ↓ → InputEvent::Down",
+        evidence: Evidence::MachineCode {
+            doc: "31-输入映射.md",
+            line: 154,
+            addr: "0x423B9C",
+        },
+    },
+    Behavior {
+        location: "crates/rt-gfx/src/input.rs:457",
+        what: "方向键 ← → InputEvent::Left",
+        evidence: Evidence::MachineCode {
+            doc: "31-输入映射.md",
+            line: 153,
+            addr: "0x423BBD",
+        },
+    },
+    Behavior {
+        location: "crates/rt-gfx/src/input.rs:458",
+        what: "方向键 → → InputEvent::Right",
+        evidence: Evidence::MachineCode {
+            doc: "31-输入映射.md",
+            line: 154,
+            addr: "0x423B9C",
+        },
+    },
+    Behavior {
+        location: "crates/rt-gfx/src/input.rs:466",
+        what: "回车 / 小键盘回车 → InputEvent::Confirm",
+        evidence: Evidence::MachineCode {
+            doc: "31-输入映射.md",
+            line: 146,
+            addr: "0x423AE2",
+        },
+    },
+    Behavior {
+        location: "crates/rt-gfx/src/input.rs:469",
+        what: "空格 → InputEvent::ToggleUi（隐藏 / 显示 UI）",
+        evidence: Evidence::MachineCode {
+            doc: "31-输入映射.md",
+            line: 148,
+            addr: "0x423A47",
+        },
+    },
+    Behavior {
+        location: "crates/rt-gfx/src/input.rs:473",
+        what: "A → InputEvent::ToggleAuto（自动播页开关）",
+        evidence: Evidence::MachineCode {
+            doc: "31-输入映射.md",
+            line: 158,
+            addr: "0x423BD9",
+        },
+    },
+    Behavior {
+        location: "crates/rt-gfx/src/input.rs:477",
+        what: "PageUp → InputEvent::BacklogPrev（开 backlog / 上一条）",
+        evidence: Evidence::MachineCode {
+            doc: "31-输入映射.md",
+            line: 149,
+            addr: "0x423A4D",
+        },
+    },
+    Behavior {
+        location: "crates/rt-gfx/src/input.rs:479",
+        what: "PageDown → InputEvent::BacklogNext（backlog 下一条）",
+        evidence: Evidence::MachineCode {
+            doc: "31-输入映射.md",
+            line: 151,
+            addr: "sub_425A70",
+        },
+    },
+    Behavior {
+        location: "crates/rt-gfx/src/input.rs:481",
+        what: "Esc → InputEvent::Cancel（Esc 本身只发 Cancel，不在这一层决定退出）",
+        evidence: Evidence::MachineCode {
+            doc: "31-输入映射.md",
+            line: 159,
+            addr: "0x423C02",
+        },
+    },
+    Behavior {
+        location: "crates/rt-gfx/src/input.rs:485",
+        what: "W / S / D 故意不映射（落到 `_ => None`），与原版一致",
+        evidence: Evidence::MachineCode {
+            doc: "31-输入映射.md",
+            line: 179,
+            addr: "不认",
+        },
+    },
+    Behavior {
+        location: "crates/rt-gfx/src/input.rs:485",
+        what: "Backspace 故意不映射（落到 `_ => None`），与原版一致",
+        evidence: Evidence::MachineCode {
+            doc: "31-输入映射.md",
+            line: 180,
+            addr: "不认",
+        },
+    },
+    Behavior {
+        location: "crates/rt-gfx/src/input.rs:548",
+        what: "鼠标左键按下 → 进入 `Click` 分支（先取光标位置与视口坐标）",
+        evidence: Evidence::MachineCode {
+            doc: "31-输入映射.md",
+            line: 166,
+            addr: "sub_423EF0",
+        },
+    },
+    Behavior {
+        location: "crates/rt-gfx/src/input.rs:553",
+        what: "鼠标左键 -> InputEvent::Click{x,y}（落在黑边上不产生事件）",
+        evidence: Evidence::MachineCode {
+            doc: "31-输入映射.md",
+            line: 166,
+            addr: "sub_423EF0",
+        },
+    },
+    Behavior {
+        location: "crates/rt-gfx/src/input.rs:557",
+        what: "鼠标右键 → **空操作**（`None`，不产生任何 InputEvent）",
+        // 这条曾经是 `MouseButton::Right => Some(InputEvent::Cancel)` —— 编造的。
+        // 用户指出后被 `docs/63` 的机器码推翻，代码已改成 `None`。
+        // 现在它是**有证据的**，而且下面 `right_click_must_not_be_cancel` 会守住它。
+        evidence: Evidence::MachineCode {
+            doc: "63-鼠标右键语义.md",
+            line: 17,
+            addr: "什么都不做",
+        },
+    },
+
+    // =====================================================================
+    // 二、窗口事件 → InputEvent（`crates/rt-gfx/src/window.rs`）
+    // =====================================================================
+    Behavior {
+        location: "crates/rt-gfx/src/window.rs:1015",
+        what: "F11 → 切换全屏",
+        evidence: Evidence::Unverified {
+            reason: "docs/31 的「原版不认的键」表（182-184 行）把 F1~F12 列为「无证据」，而 window.rs:749-751 自己也承认「原版根本没有全屏键」。这是移植侧加的便利功能，属于 docs/01 的 C 类（表现层），但没有把差异写进任何文档。",
+        },
+    },
+    Behavior {
+        location: "crates/rt-gfx/src/window.rs:1032",
+        what: "Esc 的去向判定：`semantic == Cancel` 且物理键是 Escape 且 `exit_on_escape`",
+        // 这条是窗口层的**分叉点**：满足就走 Quit（见下一条），不满足就把
+        // Cancel 原样交给模式层（ADV 的四级级联在 `adv/mod.rs:1299`）。
+        // 原版没有这个「窗口层先截一道」的结构，所以它整体是移植侧设计。
+        evidence: Evidence::Unverified {
+            reason: "原版的 Esc 一进消息循环就交给游戏层做四级级联（docs/31:313-330），没有「窗口层先判断要不要退出、否则再往下传」这一道。我们为了兼容「根菜单 Esc=退出」而加了它（docs/31:371），但这一层的确切边界没有任何逆向证据。",
+        },
+    },
+    Behavior {
+        location: "crates/rt-gfx/src/window.rs:1034",
+        what: "Esc 且 `exit_on_escape` 为真 → 再发一个 InputEvent::Quit",
+        evidence: Evidence::Unverified {
+            reason: "docs/31:371 只确认「Esc = 退出游戏」在标题/根菜单那一层成立，同一份文档 584-585 行又明确写「根层 sub_412290 之后做什么没继续跟」。exit_on_escape 默认 true 意味着没显式关掉它的模式一律 Esc=退出，这个默认值没有逐模式证据。",
+        },
+    },
+    Behavior {
+        location: "crates/rt-gfx/src/window.rs:1033",
+        what: "上面那条退出的键位限定：只认物理 Escape，不认右键",
+        evidence: Evidence::Unverified {
+            reason: "把「退出」限定在物理 Escape 上是移植侧的决定，目的是不让右键（参考 Cancel 语义）也触发退出。原版这一层在根菜单之后是什么，docs/31:584-585 明说没跟完，所以这个限定的边界没有文档依据。",
+        },
+    },
+    Behavior {
+        location: "crates/rt-gfx/src/window.rs:1036",
+        what: "发出 InputEvent::Quit 并请求退出事件循环",
+        evidence: Evidence::Unverified {
+            reason: "Quit 这个事件的产生条件全部依赖 exit_on_escape 的默认值，而该默认值本身缺乏逐模式证据（见同文件 1034 行那条）。原版「退出进程」的确切触发点没有被逆向出来，docs/31:584-585 是明确的自认缺口。",
+        },
+    },
+    Behavior {
+        // `ControlFlow::Poll` → `Wait` 之后必须补的：静止时没人请求重绘，
+        // 窗口被盖住再露出来会保持空白。这条是**渲染正确性**，
+        // 不是玩家输入，登记它是为了让扫描器有对应条目。
+        location: "crates/rt-gfx/src/window.rs:1128",
+        what: "窗口从被遮挡恢复（`Occluded(false)`）→ 请求重绘，避免空白",
+        evidence: Evidence::Unverified {
+            reason: "这是把事件循环从 Poll 改成 Wait 之后**必须补回来**的一条，属于移植侧的窗口管理，原版是 SDK 内部固定帧率循环、没有对应概念。它没有也不可能有逆向证据，登记它只是让扫描器有台账条目、让重绘路径被显式记录。",
+        },
+    },
+    Behavior {
+        location: "crates/rt-gfx/src/window.rs:1066",
+        what: "点窗口关闭按钮 → 走退出路径",
+        evidence: Evidence::MachineCode {
+            doc: "42-对白推进语义.md",
+            line: 408,
+            addr: "窗口",
+        },
+    },
+    Behavior {
+        location: "crates/rt-gfx/src/window.rs:1068",
+        what: "关窗 → InputEvent::Quit（代码注释称这是唯一的无条件退出路径）",
+        evidence: Evidence::MachineCode {
+            doc: "42-对白推进语义.md",
+            line: 408,
+            addr: "窗口",
+        },
+    },
+    Behavior {
+        location: "crates/rt-gfx/src/window.rs:1072",
+        what: "WindowEvent::KeyboardInput → 交给 `key_to_input` 翻译",
+        evidence: Evidence::MachineCode {
+            doc: "39-Iks基础层核对.md",
+            line: 257,
+            addr: "OnKeyDown",
+        },
+    },
+    Behavior {
+        location: "crates/rt-gfx/src/window.rs:1076",
+        what: "WindowEvent::CursorMoved → 计算视口内坐标",
+        evidence: Evidence::MachineCode {
+            doc: "39-Iks基础层核对.md",
+            line: 263,
+            addr: "OnMouseMove",
+        },
+    },
+    Behavior {
+        location: "crates/rt-gfx/src/window.rs:1082",
+        what: "光标在视口内 → InputEvent::PointerMove{x,y}（黑边上不发）",
+        evidence: Evidence::MachineCode {
+            doc: "39-Iks基础层核对.md",
+            line: 263,
+            addr: "OnMouseMove",
+        },
+    },
+    Behavior {
+        location: "crates/rt-gfx/src/window.rs:1086",
+        what: "WindowEvent::CursorLeft → 清掉光标缓存坐标",
+        evidence: Evidence::Unverified {
+            reason: "清缓存是为了让「窗口刚建好就点」不发出假坐标 (0,0)，属于移植侧的防御性处理。原版里鼠标离开客户区的行为（是否有 WM_MOUSELEAVE 追踪）没有逆向过，docs/39 的虚表表也没有对应槽位。",
+        },
+    },
+    Behavior {
+        location: "crates/rt-gfx/src/window.rs:1091",
+        what: "WindowEvent::MouseInput → 交给 `button_to_input` 翻译",
+        evidence: Evidence::MachineCode {
+            doc: "39-Iks基础层核对.md",
+            line: 260,
+            addr: "OnLButtonDown",
+        },
+    },
+    Behavior {
+        location: "crates/rt-gfx/src/window.rs:1099",
+        what: "WindowEvent::MouseWheel → 折算成行数",
+        // 注意：这里与 `docs/31:181` 直接冲突。`docs/39` §8.1 说 doc31 的
+        // 「不认滚轮」是**双重错误**，并给出真函数 `0x004048A0`。
+        // 冲突本身由 `doc_cross_validation` 报出来，不藏。
+        evidence: Evidence::MachineCode {
+            doc: "39-Iks基础层核对.md",
+            line: 1103,
+            addr: "0x004048A0",
+        },
+    },
+    Behavior {
+        location: "crates/rt-gfx/src/window.rs:1104",
+        what: "滚动增量非零 → InputEvent::Wheel{delta}",
+        evidence: Evidence::MachineCode {
+            doc: "39-Iks基础层核对.md",
+            line: 1103,
+            addr: "0x004048A0",
+        },
+    },
+    Behavior {
+        location: "crates/rt-gfx/src/window.rs:1108",
+        what: "窗口尺寸变化 → 重算视口（等比缩放 + 黑边）",
+        evidence: Evidence::Unverified {
+            reason: "等比缩放与黑边策略是移植侧选的呈现方案。docs/01 把这类归到 C 类（表现层，允许现代化但必须记录差异），而仓库里没有任何文档写下「我们选择了等比缩放 + 黑边」这个决定及其与原版的差异。",
+        },
+    },
+    Behavior {
+        location: "crates/rt-gfx/src/window.rs:1134",
+        what: "重绘请求 → 走渲染（不是玩家输入，但在窗口事件表里）",
+        evidence: Evidence::Unverified {
+            reason: "重绘节流完全由 winit 的 RedrawRequested 驱动，原版是 SDK 内部的消息循环加固定帧率，两者机制不同，无法逐条对照。这里登记是让扫描器有对应条目，不代表需要逆向。",
+        },
+    },
+
+    // =====================================================================
+    // 三、ADV 模式（`apps/desktop/src/modes/adv/mod.rs`）
+    // =====================================================================
+    Behavior {
+        location: "apps/desktop/src/modes/adv/mod.rs:1194",
+        what: "ADV：Confirm / 左键 Click → 跳过打字机或推进一页",
+        evidence: Evidence::MachineCode {
+            doc: "31-输入映射.md",
+            line: 146,
+            addr: "0x423AE2",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/adv/mod.rs:1203",
+        what: "ADV：ToggleAuto → 翻转 `auto_mode`",
+        evidence: Evidence::MachineCode {
+            doc: "31-输入映射.md",
+            line: 158,
+            addr: "0x423BD9",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/adv/mod.rs:1216",
+        what: "ADV：ToggleUi → 翻转 `ui_visible`",
+        evidence: Evidence::MachineCode {
+            doc: "31-输入映射.md",
+            line: 148,
+            addr: "0x423A47",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/adv/mod.rs:1265",
+        what: "ADV：PointerMove → 只更新指针位置；悬停换图已冻结（`hover` 恒 false）",
+        // `docs/63` §4.8 把这条钉死了：原版 ADV 里指针恒为普通态。
+        evidence: Evidence::MachineCode {
+            doc: "63-鼠标右键语义.md",
+            line: 584,
+            addr: "悬停恒为普通态",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/adv/mod.rs:1299",
+        what: "ADV：Cancel → 进入 `handle_cancel` 四级级联",
+        evidence: Evidence::MachineCode {
+            doc: "31-输入映射.md",
+            line: 313,
+            addr: "0x423C02",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/adv/mod.rs:1308",
+        what: "ADV：Esc ① —— backlog 开着就关掉（**我们 backlog 未实现**，这一级恒不命中）",
+        evidence: Evidence::MachineCode {
+            doc: "31-输入映射.md",
+            line: 320,
+            addr: "sub_425DA0",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/adv/mod.rs:1317",
+        what: "ADV：Esc ② —— UI 关着时先打开 UI，然后 return",
+        evidence: Evidence::MachineCode {
+            doc: "31-输入映射.md",
+            line: 323,
+            addr: "sub_42B010",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/adv/mod.rs:1323",
+        what: "ADV：Esc ③ —— 自动播页开着时关掉它，然后 return",
+        evidence: Evidence::MachineCode {
+            doc: "31-输入映射.md",
+            line: 327,
+            addr: "0x423C4A",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/adv/mod.rs:1348",
+        what: "ADV：Esc ④ —— 其余情况置「请求去菜单」，进菜单态",
+        evidence: Evidence::MachineCode {
+            doc: "31-输入映射.md",
+            line: 330,
+            addr: "13Ch",
+        },
+    },
+    Behavior {
+        // 锚在**真正执行**的那两行（`menu_open = true` / `request_open()`），
+        // 不是锚在解释偏差的注释上：`mod.rs` 的注释在 1424-1442，但那几行
+        // 剥掉注释之后是空的，锚过去就成了「指向一个不存在的代码行为」。
+        // 偏差本身正是「这两行**没有**任何前置 if」，所以锚在这里才是准的。
+        location: "apps/desktop/src/modes/adv/mod.rs:1349",
+        what: "ADV：Esc ④ 缺少原版前置条件 `state ∈ {5,6}` 且 `[eax+0x34] == 3`",
+        // 已知行为差异，如实登记为「未验证」而不是装作做到了。
+        evidence: Evidence::Unverified {
+            reason: "docs/31:328-329 的机器码里有 cmp eax,5 与 cmp [eax+34h],3 两道前置判断，我们这一级无条件执行。docs/59:516 把它记为已知行为差异，但从没写清在哪些 state 下玩家会看到区别、也没决定要不要补，所以差异只躺在未确认清单里。",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/adv/mod.rs:1365",
+        what: "ADV 选项框：Up → 光标上移（到顶回绕到末项）",
+        evidence: Evidence::MachineCode {
+            doc: "31-输入映射.md",
+            line: 153,
+            addr: "0x423BBD",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/adv/mod.rs:1374",
+        what: "ADV 选项框：Down → 光标下移（到底回绕到首项）",
+        evidence: Evidence::MachineCode {
+            doc: "31-输入映射.md",
+            line: 154,
+            addr: "0x423B9C",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/adv/mod.rs:1383",
+        what: "ADV 选项框：Confirm → 先落到第一项，再按一次才真正选定",
+        evidence: Evidence::MachineCode {
+            doc: "31-输入映射.md",
+            line: 157,
+            addr: "0x423AA8",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/adv/mod.rs:2150",
+        what: "ADV：`push_buttons` 把 A 组三个按钮画到屏幕上",
+        evidence: Evidence::MachineCode {
+            doc: "56-ADV按钮系统.md",
+            line: 39,
+            addr: "4384",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/adv/mod.rs:2212",
+        what: "ADV：`cursor_hot_rects` 的悬停热区（自绘指针命中范围）",
+        evidence: Evidence::Unverified {
+            reason: "mod.rs 里这段自己写明「移植侧的推断，不是逆向结论」，其中选项框整块热区更直接写了「依据是手感取舍，不是逆向」。docs/63 §4.8 又证了原版 ADV 指针恒普通态，所以热区做得再准也没有对应的原版表现。",
+        },
+    },
+
+    // =====================================================================
+    // 四、ADV 菜单（`apps/desktop/src/modes/adv/menu.rs`）
+    // =====================================================================
+    Behavior {
+        location: "apps/desktop/src/modes/adv/menu.rs:528",
+        what: "菜单：Up / Left / BacklogPrev → 选中项上移",
+        evidence: Evidence::MachineCode {
+            doc: "31-输入映射.md",
+            line: 415,
+            addr: "sub_402670",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/adv/menu.rs:532",
+        what: "菜单：Down / Right / BacklogNext → 选中项下移",
+        evidence: Evidence::MachineCode {
+            doc: "31-输入映射.md",
+            line: 417,
+            addr: "sub_4026E0",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/adv/menu.rs:536",
+        what: "菜单：Wheel → 选中项上下移动",
+        evidence: Evidence::Unverified {
+            reason: "滚轮在原版确实被消费（docs/39:1103 的 0x004048A0），但「在菜单里滚轮 = 移动选中项」这一步没有任何文档把两者绑起来。docs/31:448 的菜单键位表只列了 Tab/Shift+Tab/Enter/Esc/方向，没提滚轮，所以这一步是移植侧补的。",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/adv/menu.rs:541",
+        what: "菜单：Confirm → 执行当前选中项",
+        evidence: Evidence::MachineCode {
+            doc: "31-输入映射.md",
+            line: 412,
+            addr: "sub_4029F0",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/adv/menu.rs:546",
+        what: "菜单：Click → **必须命中按钮**才执行，点空白处什么也不做",
+        evidence: Evidence::MachineCode {
+            doc: "36-菜单跳转.md",
+            line: 172,
+            addr: "0x4845",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/adv/menu.rs:557",
+        what: "菜单：Esc → 关闭菜单",
+        // 代码注释引用 `sub_412D20`，而这个符号在整个 docs/ 里 0 命中
+        // （见 `doc_references_are_traceable`）。
+        evidence: Evidence::Unverified {
+            reason: "menu.rs:102-105 的模块文档引用 sub_412D20 作为「菜单里的 Esc」的证据，并贴了一段 asm，但 sub_412D20 在整个 docs/ 目录里 0 命中。代码里贴的反汇编按项目纪律不算证据入了档，下一个人 grep 不到就只能重查。",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/adv/menu.rs:200",
+        what: "菜单：`MENU_BUTTON_FORWARD` 把 buttonID 91..95 映射到 Load/Save/Config/GoTitle/Close",
+        evidence: Evidence::Unverified {
+            reason: "menu.rs:195-206 引用 sub_412C00 与 jpt_412D0C，这两个符号在整个 docs/ 目录里 0 命中。docs/36:171 只证明 0x48AB 的 arg_4 是 buttonID、docs/36:29 只说三种自定义消息的用途，都没有把 91..95 绑定到具体动作。",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/adv/menu.rs:573",
+        what: "菜单：`select` 越界时**回绕**（首尾相接）",
+        evidence: Evidence::Unverified {
+            reason: "menu.rs:570-572 自己在注释里写「越界是否回绕没有直接证据」，然后按手感做了回绕。docs/31:412-417 的 sub_410AF0 反汇编只证明方向键调用 sub_402670/sub_4026E0，没有交代列表末端的行为。",
+        },
+    },
+
+    // =====================================================================
+    // 五、标题模式（`apps/desktop/src/modes/title/state.rs`）
+    //     docs/26-标题菜单.md 全文 261 行对按键 / 鼠标 / 选择**一个字都没有**。
+    // =====================================================================
+    Behavior {
+        location: "apps/desktop/src/modes/title/state.rs:360",
+        what: "标题：Up / Left → 选中项上移",
+        evidence: Evidence::Unverified {
+            reason: "docs/26-标题菜单.md 全文 261 行对按键、鼠标、选择一个字都没有（方向键/回车/点击/鼠标/选择 全部 0 命中）。标题模式的输入处理在整个 docs/ 里没有证据，这一条是照 ADV 的习惯平移过来的。",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/title/state.rs:361",
+        what: "标题：Down / Right → 选中项下移",
+        evidence: Evidence::Unverified {
+            reason: "同 title/state.rs:360：docs/26-标题菜单.md 没有任何按键证据。方向键在标题菜单里是否可用、上下与左右是否等价，都还没有查过，目前只是跟着 ADV 的写法走。",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/title/state.rs:362",
+        what: "标题：Wheel → 选中项上下移动",
+        evidence: Evidence::Unverified {
+            reason: "docs/26-标题菜单.md 没有任何鼠标证据，滚轮更没提。这一条是在 ADV 侧确认滚轮被消费（docs/39:1103）之后顺手平移到标题模式的，标题模式本身没有对应证据。",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/title/state.rs:366",
+        what: "标题：Confirm → 确认选中项",
+        evidence: Evidence::Unverified {
+            reason: "docs/26-标题菜单.md 里没有「回车」二字，确认键在标题菜单里落到哪个按钮没有逆向证据。目前实现是按按钮顺序执行，属于移植侧推断，连「标题菜单有没有键盘操作」都还没确认。",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/title/state.rs:373",
+        what: "标题：Cancel 分支存在，但 Esc 通常先被 `exit_on_escape` 变成退出",
+        evidence: Evidence::Unverified {
+            reason: "docs/31:371 只说「Esc = 退出游戏」在标题/根菜单那一层成立，同一份文档 584-585 行承认根层 sub_412290 之后做什么没跟完。所以「Esc 在标题直接退出」只在很粗的粒度上成立，Cancel 分支实际上几乎走不到。",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/title/state.rs:378",
+        what: "标题：ToggleUi → 只打印「本模式无 UI 层可切」",
+        evidence: Evidence::Unverified {
+            reason: "docs/26-标题菜单.md 没有空格键的任何记载，也没有说明标题模式有没有可切换的 UI 层。目前打一行日志了事，属于占位实现：既不是原版行为，也没有证据说原版这里什么都不做。",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/title/state.rs:381",
+        what: "标题：ToggleAuto → 只打印「本模式无对白，忽略」",
+        evidence: Evidence::Unverified {
+            reason: "自动播页是 ADV 专有的东西（docs/31:158 的 0x423BD9 位于 ADV 的键处理函数里），它不在标题模式生效是可推的；但「按 A 在标题菜单里到底有没有反应」没有被逆向过，所以只算合理推断而非证据。",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/title/state.rs:382",
+        what: "标题：SkipHeld → 只打印「快进 按住 / 松开」",
+        evidence: Evidence::Unverified {
+            reason: "Ctrl 快进的证据（docs/31:160、196 的 GetAsyncKeyState(17)）全部来自 ADV 的键处理函数 0x4239D0，标题菜单是否也读 Ctrl 没有查过。这里打印一行日志既不是实现也不是证据。",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/title/state.rs:385",
+        what: "标题：BacklogPrev / BacklogNext → **挪用**成选中项上下移动",
+        evidence: Evidence::Unverified {
+            reason: "state.rs:386 自己写着「本模式无 backlog，改成移动选择」。PageUp/PageDown 在标题模式的原版行为没有任何文档记载（docs/31:149 的证据只覆盖 ADV 的 backlog），把翻页键挪用成选择键是移植侧改造。",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/title/state.rs:387",
+        what: "标题：上面那条挪用里判断方向（BacklogPrev = -1，其余 +1）",
+        evidence: Evidence::Unverified {
+            reason: "同 title/state.rs:385：把 PageUp 当「上」、PageDown 当「下」是移植侧的约定，仓库里没有任何文档说过标题菜单的翻页键语义，也没说原版标题菜单认不认这两个键。",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/title/state.rs:394",
+        what: "标题：PointerMove → 什么都不做（不做命中测试）",
+        evidence: Evidence::Unverified {
+            reason: "docs/26-标题菜单.md 没有任何鼠标证据。docs/63 §4.8 只证了 ADV 里指针恒普通态，没有覆盖标题菜单。所以标题菜单该不该有鼠标交互目前两边都是空白：既没查原版，也没实现。",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/title/state.rs:398",
+        what: "标题：Click → 只打印「鼠标命中测试待实现」",
+        evidence: Evidence::Unverified {
+            reason: "docs/26-标题菜单.md 没有鼠标点击的任何证据，代码这边也只是打印占位。所以「标题菜单能不能用鼠标点」目前两边都是空白：既不知道原版怎样，也没实现，玩家点了只会看到一行日志。",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/title/state.rs:401",
+        what: "标题：Quit → 只打印「收到 Quit」",
+        evidence: Evidence::Unverified {
+            reason: "Quit 事件在标题模式只被打印、不真正退出，而退出实际由 window.rs 的 exit_on_escape 完成。两者谁该负责退出没有文档规定，原版在根菜单的退出路径（docs/31:585 的 sub_412290 之后）也没逆向出来。",
+        },
+    },
+
+    // =====================================================================
+    // 六、interactive 调试模式（`apps/desktop/src/modes/interactive.rs`）
+    //     原版没有这个界面，所以整块「没有也不可能有原版证据」。
+    //     登记它不是为了逆向，而是为了让扫描器有对应条目、让计数诚实。
+    // =====================================================================
+    Behavior {
+        location: "apps/desktop/src/modes/interactive.rs:164",
+        what: "interactive：Confirm → 确认 / 下一步",
+        evidence: Evidence::Unverified {
+            reason: "interactive.rs 是 debug-tools feature 下的移植侧调试界面，原版没有对应场景，因此不可能有原版证据。登记它只是为了让扫描器有台账条目、让报告里的未验证计数诚实，不代表需要逆向。",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/interactive.rs:171",
+        what: "interactive：ToggleUi → 切换调试面板显隐",
+        evidence: Evidence::Unverified {
+            reason: "同上：调试界面是移植侧新增的，原版没有面板可切，所以 ToggleUi 在这里的含义与 ADV 的「隐藏/显示 UI」不是同一件事，也没有原版可对。",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/interactive.rs:185",
+        what: "interactive：ToggleAuto → 切换调试用的自动步进",
+        evidence: Evidence::Unverified {
+            reason: "调试界面的自动步进是移植侧实现，用于观察脚本执行，与 ADV 的自动播页（docs/31:158）不是同一机制，原版没有对应行为，因此没有也不该有原版证据。",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/interactive.rs:190",
+        what: "interactive：BacklogPrev → 调试列表上一条",
+        evidence: Evidence::Unverified {
+            reason: "调试界面的列表是移植侧新加的，原版没有这个界面，所以「上一条」在这里指调试列表而不是原版 backlog（docs/31:462 的 backlog 属于 ADV 场景），没有原版证据可引。",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/interactive.rs:194",
+        what: "interactive：BacklogNext → 调试列表下一条",
+        evidence: Evidence::Unverified {
+            reason: "同 interactive.rs:190：调试界面的翻页是移植侧实现，原版没有对应界面，docs/31 里关于 PageUp/PageDown 的证据全部属于 ADV 的 backlog 或选项滚动，不能套到这里。",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/interactive.rs:199",
+        what: "interactive：SkipHeld → 按住 Ctrl 时加速调试步进",
+        evidence: Evidence::Unverified {
+            reason: "Ctrl 快进的机器码证据（docs/31:160/196）来自 ADV 的 0x4239D0，调试界面借用同一个 InputEvent 但语义是自己定的，属于移植侧实现，没有也不可能有原版证据。",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/interactive.rs:203",
+        what: "interactive：Cancel → 返回 / 关闭当前调试层",
+        evidence: Evidence::Unverified {
+            reason: "调试界面的 Cancel 语义由移植侧定义，原版 ADV 的 Esc 是四级级联（docs/31:313-330）、菜单里是关菜单（docs/63 附近的菜单层），都与调试界面无关，因此没有原版证据。",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/interactive.rs:210",
+        what: "interactive：Up / Left → 调试列表选中项上移",
+        evidence: Evidence::Unverified {
+            reason: "调试界面的选择列表是移植侧新加的东西，原版没有这个界面。方向键行为照搬 ADV 的习惯，没有也不可能有原版证据。登记在这里是为了让扫描器有对应的台账条目，不是因为它需要逆向。",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/interactive.rs:211",
+        what: "interactive：Down / Right → 调试列表选中项下移",
+        evidence: Evidence::Unverified {
+            reason: "同 interactive.rs:210：调试界面的列表导航是移植侧实现，原版没有对应界面，方向键语义是照 ADV 的习惯写的，没有原版证据可引，也不需要逆向。",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/interactive.rs:212",
+        what: "interactive：Wheel → 调试列表滚动",
+        evidence: Evidence::Unverified {
+            reason: "调试界面的滚轮滚动是移植侧实现。滚轮在 ADV 里被消费有机器码证据（docs/39:1103 的 0x004048A0），但那证明的是原版引擎的滚动行为，与调试界面无关。",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/interactive.rs:220",
+        what: "interactive：PointerMove → 更新调试界面里的指针位置",
+        evidence: Evidence::Unverified {
+            reason: "调试界面的指针是移植侧绘制，原版没有这个界面。docs/63 §4.8 证明的是 ADV 场景里指针恒普通态，不覆盖调试界面，因此没有原版证据也不需要。",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/interactive.rs:248",
+        what: "interactive：Click → 命中测试后点选调试列表项",
+        evidence: Evidence::Unverified {
+            reason: "同 interactive.rs:210：这是调试界面的鼠标点选，原版没有这个界面，命中测试也是移植侧自己写的（interactive.rs:146 的 hit_test），没有也不可能有原版证据。",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/interactive.rs:256",
+        what: "interactive：Quit → 退出调试模式",
+        evidence: Evidence::Unverified {
+            reason: "调试模式的退出路径由移植侧定义。原版在根菜单是否直接结束进程（docs/31:584-585 的自认缺口）都还没逆向清楚，更谈不上调试界面的对应行为。",
+        },
+    },
+];
+
+// ---------------------------------------------------------------------------
+// A 组按钮：几何有证据，点击→动作没有
+// ---------------------------------------------------------------------------
+
+/// A 组三个按钮的**存在与几何**证据（`docs/56` §1 的 28 项表）。
+///
+/// 拆开登记的理由：`docs/56:39-41` 能证明这三个按钮在 `Adv.tbl` 里、
+/// 坐标尺寸 priority 都对，但**点下去执行什么**没有证据。
+/// 把「有几何」当成「有行为」，正是这次要拦的错。
+pub const ADV_A_GROUP_BUTTONS: &[(&str, &str, u32)] = &[
+    ("pabtn03", "56-ADV按钮系统.md", 39),
+    ("pabtn02", "56-ADV按钮系统.md", 40),
+    ("pabtn01", "56-ADV按钮系统.md", 41),
+];
+
+/// A 组按钮的**点击 → 动作**映射：全部未验证。
+pub const ADV_A_GROUP_CLICK_ACTIONS: &[Behavior] = &[
+    Behavior {
+        location: "apps/desktop/src/modes/adv/mod.rs:2150",
+        what: "ADV：A 组 `Auto` 按钮（pabtn03）点击 → 切自动播页",
+        evidence: Evidence::Unverified {
+            reason: "docs/56:39 只证明了 pabtn03 这张 40x23 的图在 (534,357)、priority 4384、属于 A 组 Auto 常态，但从没证明「点它会切自动播页」。docs/56 全篇没有从按钮点击到动作的调用链。",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/adv/mod.rs:2150",
+        what: "ADV：A 组 `↕` 按钮（pabtn02）点击 → 开 backlog",
+        evidence: Evidence::Unverified {
+            reason: "docs/56:40 只证明 pabtn02 的几何（(574,360) 23x23 priority 4384 A 组 ↕ 常态），点击后执行什么没有证据。ADV 里打开 backlog 的已知入口是 PageUp（docs/31:149）和右键 wParam=0x21（docs/63），都不经过这个按钮。",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/adv/mod.rs:2150",
+        what: "ADV：A 组 `✕` 按钮（pabtn01）点击 → 隐藏 UI",
+        evidence: Evidence::Unverified {
+            reason: "docs/56:41 只证明 pabtn01 的几何（(597,357) 23x23 priority 4384 A 组 ✕ 常态），点击后做什么没有证据。隐藏 UI 的确切入口是 Space（docs/31:148 的 0x423A47），没有文档说这个按钮走同一条路。",
+        },
+    },
+];
+
+// ---------------------------------------------------------------------------
+// 扫描命中但不是「玩家可见行为」的位置
+// ---------------------------------------------------------------------------
+
+/// 扫描器会命中、但**不是**玩家可见行为的位置。
+///
+/// 存在的理由：扫描器只认字面量形态，它分不清「这一行在决定玩家按键做什么」
+/// 和「这一行只是把某几个事件从日志里排掉」。把后者硬塞进 `BEHAVIORS` 会让
+/// 台账语义变浑；直接忽略又会让扫描器悄悄漏掉真行为。
+///
+/// 所以：**必须显式列出并写清为什么它不是行为**，而且
+/// [`non_behavior_sites_are_real`] 会反向确认每一条都真的还能被扫到（防死条目）。
+pub const NON_BEHAVIOR_SITES: &[(&str, &str)] = &[(
+    "apps/desktop/src/modes/adv/mod.rs:1155",
+    "这是输入诊断日志的**过滤名单**（`if !matches!(event, Confirm | Up | Down)` 才打印），\
+     作用是避免按住方向键时刷屏，不改变任何行为：被列出的三个事件照常往下面的 match 走。",
+)];
+
+// ---------------------------------------------------------------------------
+// 文档间冲突台账（交叉验证）
+// ---------------------------------------------------------------------------
+
+/// 两份文档对同一件事给出相反结论。
+///
+/// 这种冲突**必须显式登记**，因为它是「证据链本身出问题」的唯一可见信号。
+/// 登记了就由 [`doc_cross_validation`] 机械检查：两边都还在才算「已知冲突」，
+/// 谁被修好了就得把这条删掉，否则 [`doc_cross_validation`] 会红。
+#[derive(Debug, Clone, Copy)]
+pub struct DocConflict {
+    /// 冲突主题。
+    topic: &'static str,
+    /// 主张「原版会这么做」的一方：`(文档, 行, 该行必须含有的串)`。
+    supports: (&'static str, u32, &'static str),
+    /// 主张「原版不这么做」的一方。
+    contradicts: (&'static str, u32, &'static str),
+    /// 我们代码站在哪一边，为什么。
+    resolution: &'static str,
+}
+
+/// 已知的文档间冲突。
+pub const DOC_CONFLICTS: &[DocConflict] = &[DocConflict {
+    topic: "原版是否消费鼠标滚轮",
+    supports: ("39-Iks基础层核对.md", 1103, "0x004048A0"),
+    contradicts: ("31-输入映射.md", 181, "不认"),
+    resolution: "代码站在 docs/39 一边（window.rs:1104 → Wheel）。docs/39 §8.1 明确说 docs/31 关于滚轮的说法是「双重错误」，并给出真函数 0x004048A0 与 vtable +0x4C。docs/31:181 没有更正，属于**残留错误**，应报告给文档作者；本次不改 docs/。",
+}];
+
+// ---------------------------------------------------------------------------
+// 仓储扫描基础设施
+// ---------------------------------------------------------------------------
+//
+// # 为什么源码一律从 `git show HEAD:<path>` 读，而不是直接读工作区文件
+//
+// 这个台账记录的是「**已提交的代码**有什么行为」。工作区随时可能有人正在改
+// （本仓库就长期有 3~4 个并行代理），如果读工作区：
+//
+// * 别人写到一半（甚至编译不过）的代码会让测试无缘无故变红；
+// * 「行号漂移」和「别人刚敲了三个字符」混在一起，报错失去意义；
+// * 更难堪的是：台账会**追着未提交的代码跑**，而那份代码最终可能被丢弃。
+//
+// 所以把口径钉死在 HEAD：**测试永远对着一个确定的、可复现的提交跑。**
+// 工作区的未提交改动不归这个测试管（提交之后自然会跑到）。
+//
+// 代价：需要 `git` 可用。拿不到 HEAD 就**明确失败**，不静默降级成读工作区——
+// 静默降级会让「我到底验的是哪份代码」变得不可知，那比红更糟。
+
+/// 本台账编写时对应的提交。
+///
+/// 见 [`ledger_matches_head`]：HEAD 一变它就红，逼人重新核对行号。
+///
+/// # 为什么这条元检查是必要的
+///
+/// 「台账落后于 HEAD」是本设计**唯一无法自证**的失效模式：
+/// 如果 HEAD 把某个行为挪了 3 行，而台账还指着旧行号，
+/// [`behavior_locations_are_real`] 会红 —— 这没问题。
+/// 但如果有人改了行为、行号**恰好没变**（改的是同一行），
+/// 那所有测试都会绿，台账却在撒谎。
+///
+/// 所以再加一道：**HEAD 变了，台账就必须由人确认一次**。确认的动作就是
+/// 把 `LEDGER_BASELINE_COMMIT` 改成新 commit —— 改动本身出现在 diff 里，
+/// 审阅的人一眼就能看到「哦，他核对过了」。
+pub const LEDGER_BASELINE_COMMIT: &str = "92337cb";
+
+/// 仓库根目录（`apps/desktop` 往上两级）。
+fn repo_root() -> PathBuf {
+    let mut p = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    p.pop(); // apps
+    p.pop(); // 仓库根
+    p
+}
+
+/// 跑一条 git 命令，返回 stdout。失败就带着 stderr 一起 panic。
+fn git(args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .args(args)
+        .current_dir(repo_root())
+        .output()
+        .unwrap_or_else(|e| panic!("执行 git 失败（这个测试需要 git 在 PATH 里）：{e}"));
+    if !out.status.success() {
+        panic!(
+            "git {:?} 失败：{}",
+            args,
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// 当前 HEAD 的短 hash。
+fn head_commit() -> String {
+    git(&["rev-parse", "--short=7", "HEAD"]).trim().to_string()
+}
+
+/// 从 HEAD 读一个文件成行。**统一按 `\n` 切、去掉行尾 `\r`。**
+///
+/// 行号口径与编辑器 / `grep -n` 一致。
+fn read_lines_at_head(path: &str) -> Vec<String> {
+    let s = git(&["show", &format!("HEAD:{path}")]);
+    s.split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
+        .collect()
+}
+
+/// 读一个**工作区**文件成行（只用于 `docs/`：文档没有未提交改动时等价于 HEAD）。
+fn read_lines(p: &Path) -> Vec<String> {
+    let s = std::fs::read_to_string(p).unwrap_or_else(|e| panic!("读不到 {}：{e}", p.display()));
+    s.split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
+        .collect()
+}
+
+/// 递归收集 `*.rs`，排除 `tests/` `benches/` `examples/` `testdata/` 与 `target/`。
+fn collect_rs(root: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(root) else {
+        return;
+    };
+    let mut entries: Vec<_> = rd.filter_map(|e| e.ok()).collect();
+    entries.sort_by_key(std::fs::DirEntry::path);
+    for e in entries {
+        let p = e.path();
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        if p.is_dir() {
+            if matches!(
+                name.as_ref(),
+                "target" | "tests" | "benches" | "examples" | "testdata"
+            ) {
+                continue;
+            }
+            collect_rs(&p, out);
+        } else if name.ends_with(".rs") {
+            out.push(p);
+        }
+    }
+}
+
+/// 参与扫描的源码文件（相对仓库根的 `/` 分隔路径，排序稳定）。
+///
+/// 范围：`crates/**/*.rs` + `apps/desktop/src/**/*.rs`，**内容取自 HEAD**。
+fn scanned_files() -> Vec<(String, Vec<String>)> {
+    let listing = git(&[
+        "ls-tree",
+        "-r",
+        "--name-only",
+        "HEAD",
+        "--",
+        "crates",
+        "apps/desktop/src",
+    ]);
+    let mut out = Vec::new();
+    for rel in listing.lines() {
+        let rel = rel.trim().replace('\\', "/");
+        if !rel.ends_with(".rs") {
+            continue;
+        }
+        // 与工作区版一致的排除规则
+        if rel.contains("/tests/")
+            || rel.contains("/benches/")
+            || rel.contains("/examples/")
+            || rel.contains("/testdata/")
+        {
+            continue;
+        }
+        let lines = read_lines_at_head(&rel);
+        out.push((rel, lines));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+
+/// `#[cfg(test)]` 区域从哪一行开始（0 基）。没有就返回 `lines.len()`。
+///
+/// 判据与 `no_hardcoded_resources.rs` 保持一致：找到 `mod tests {`，往上跳过空行，
+/// 如果上一行是 `#[cfg(test)]`，从这里开始算测试区。
+fn cfg_test_start(lines: &[String]) -> usize {
+    for (i, l) in lines.iter().enumerate() {
+        let t = l.trim_start();
+        if !(t.starts_with("mod tests {")
+            || t.starts_with("pub mod tests {")
+            || t.starts_with("mod tests{"))
+        {
+            continue;
+        }
+        let mut k = i;
+        while k > 0 {
+            k -= 1;
+            if lines[k].trim().is_empty() {
+                continue;
+            }
+            return if lines[k].trim_start().starts_with("#[cfg(test)]") {
+                k
+            } else {
+                lines.len()
+            };
+        }
+        return lines.len();
+    }
+    lines.len()
+}
+
+/// 去掉注释与字符串字面量，只留**代码**。
+///
+/// 为什么必须去：`input.rs` 的注释里大量出现 `InputEvent::Cancel` / `KeyCode::F11`，
+/// 而**注释里提到某个变体往往正是因为它没被实现**（比如现在 `input.rs:555-556`
+/// 就在解释右键为什么返回 `None`）。不去掉的话扫描器会被「说明这件事是错的」
+/// 的注释喂饱，反过来看不见真正的代码。
+fn code_only(line: &str) -> String {
+    let b: Vec<char> = line.chars().collect();
+    let n = b.len();
+    let mut out = String::with_capacity(n);
+    let mut i = 0;
+    while i < n {
+        let c = b[i];
+        // 行注释
+        if c == '/' && i + 1 < n && b[i + 1] == '/' {
+            break;
+        }
+        // 字符串字面量
+        if c == '"' {
+            i += 1;
+            while i < n {
+                if b[i] == '\\' {
+                    i += 2;
+                    continue;
+                }
+                if b[i] == '"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // 字符字面量（只处理 'a' / '\n' 这种短的，避免把生命周期 'static 吃掉）
+        if c == '\'' {
+            if let Some(rel) = b[i + 1..].iter().position(|&x| x == '\'') {
+                if rel <= 3 {
+                    i += rel + 2;
+                    continue;
+                }
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
+/// 扫描器认的四种「键鼠映射」形态。
+const INPUT_FAMILIES: &[&str] = &["KeyCode", "MouseButton", "WindowEvent", "InputEvent"];
+
+/// 台账里那些**行内不一定带 `家族::名字`** 的条目允许出现的额外标记。
+///
+/// 这些行决定行为，但形态不是「变体 → 变体」（`how` 一类的辅助函数、
+/// `_ => None` 兜底、级联里的 `if` 判断）。列出来是为了让
+/// [`behavior_locations_are_real`] 既不误报，又能拒绝「指向空白行」的假条目。
+const EXTRA_BEHAVIOR_MARKERS: &[&str] = &[
+    "_ => None",
+    "exit_on_escape",
+    "hover",
+    "MENU_BUTTON_FORWARD",
+    "handle_cancel",
+    "cursor_hot_rects",
+    "push_buttons",
+    "hit_test",
+    "ui_visible",
+    "auto_mode",
+    "menu_open",
+    "request_open",
+    "select(",
+];
+
+/// 一处扫描命中。
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Hit {
+    /// 相对路径。
+    file: String,
+    /// 1 基行号。
+    line: u32,
+    /// `家族::名字`，如 `KeyCode::Space`。
+    symbol: String,
+}
+
+/// 扫全部生产代码，返回命中列表。
+fn scan_input_sites() -> Vec<Hit> {
+    let mut hits = Vec::new();
+    for (rel, lines) in scanned_files() {
+        let cut = cfg_test_start(&lines);
+        for (i, raw) in lines.iter().enumerate().take(cut) {
+            let code = code_only(raw);
+            if code.is_empty() {
+                continue;
+            }
+            let mut rest = code.as_str();
+            while let Some(pos) = rest.find("::") {
+                let head = &rest[..pos];
+                let id_start = head
+                    .rfind(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .map_or(0, |x| x + 1);
+                let family = &head[id_start..];
+                let tail = &rest[pos + 2..];
+                let id_end = tail
+                    .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .unwrap_or(tail.len());
+                let name = &tail[..id_end];
+                if INPUT_FAMILIES.contains(&family) && !name.is_empty() {
+                    hits.push(Hit {
+                        file: rel.clone(),
+                        line: i as u32 + 1,
+                        symbol: format!("{family}::{name}"),
+                    });
+                }
+                rest = &rest[pos + 2..];
+            }
+        }
+    }
+    hits.sort();
+    hits.dedup();
+    hits
+}
+
+/// `location` → `(文件, 行号)`。
+fn split_location(loc: &str) -> (&str, u32) {
+    let (f, l) = loc
+        .rsplit_once(':')
+        .unwrap_or_else(|| panic!("location 格式必须是 `文件:行`，实际 {loc}"));
+    (
+        f,
+        l.parse()
+            .unwrap_or_else(|_| panic!("location 行号不是数字：{loc}")),
+    )
+}
+
+/// 台账里所有被占用的 `(文件, 行号)`。
+fn registered_sites() -> BTreeSet<(String, u32)> {
+    BEHAVIORS
+        .iter()
+        .chain(ADV_A_GROUP_CLICK_ACTIONS)
+        .map(|b| {
+            let (f, l) = split_location(b.location);
+            (f.to_string(), l)
+        })
+        .chain(NON_BEHAVIOR_SITES.iter().map(|(loc, _)| {
+            let (f, l) = split_location(loc);
+            (f.to_string(), l)
+        }))
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// 元检查：台账是否还跟得上 HEAD
+// ---------------------------------------------------------------------------
+
+/// **HEAD 变了，台账就必须由人确认一次。**
+///
+/// 「台账落后于 HEAD」是本设计唯一无法自证的失效模式：如果有人在改了行为
+/// **但行号恰好没变**（改的就是同一行），所有其它测试都会绿，台账却在撒谎。
+///
+/// 所以再加一道：`LEDGER_BASELINE_COMMIT` 必须等于当前 HEAD 的前 7 位。
+/// 变红时的处理**不是**改一个常量了事，而是：
+///
+/// 1. 看 `git diff <旧>..<新> -- <台账里引用的文件>` 改了什么；
+/// 2. 逐条确认台账里的「行为描述」是否还成立；
+///    —— 行号变了要改行号；**行为变了要改描述**（见模块文档）。
+/// 3. 确认完了再把 `LEDGER_BASELINE_COMMIT` 改成新 HEAD。
+///
+/// 这个「改常量」的动作会出现在 diff 里，审阅的人一眼能看到「他核对过了」。
+#[test]
+fn ledger_matches_head() {
+    let head = head_commit();
+    assert_eq!(
+        head, LEDGER_BASELINE_COMMIT,
+        "\n\n台账基准提交是 `{LEDGER_BASELINE_COMMIT}`，当前 HEAD 是 `{head}`。\n\
+         \n这不一定是错误，但**必须人工确认一次**：\n\
+         \n  1. git diff {LEDGER_BASELINE_COMMIT}..{head} -- crates apps/desktop/src\n\
+         \n  2. 逐条检查 BEHAVIORS 里的行为描述是否还成立：\n\
+         \n     行号漂移     ⇒ 把 location 改成新行号\n\
+         \n     行为真变了   ⇒ **改 what 和 evidence**（不能只改行号，\n\
+         \n                     那是用新位置掩盖旧错误）\n\
+         \n  3. 确认后把 LEDGER_BASELINE_COMMIT 改成 \"{head}\"\n\
+         \n\n本次台账核对的是 e3d9939（rt-gfx 性能改动后）。"
+    );
+}
+
+
+
+/// 每条 `location` 都要真的存在，且那一行要真的像在写输入相关的东西。
+///
+/// 这条专治「台账写了但代码已经删了」和「行号漂移」——代码一重构，
+/// 738 行的 `adv/mod.rs` 就能让全部行号错位，而错的行号看起来和没错的一样。
+#[test]
+fn behavior_locations_are_real() {
+    let mut bad = Vec::new();
+    let mut all: Vec<&Behavior> = BEHAVIORS.iter().chain(ADV_A_GROUP_CLICK_ACTIONS).collect();
+    for b in all.drain(..) {
+        let (file, line) = split_location(b.location);
+        let lines = read_lines_at_head(file);
+        if line == 0 || line as usize > lines.len() {
+            bad.push(format!(
+                "{}（{}）行号越界：文件只有 {} 行",
+                b.location,
+                b.what,
+                lines.len()
+            ));
+            continue;
+        }
+        let code = code_only(&lines[line as usize - 1]);
+        let looks_right = INPUT_FAMILIES.iter().any(|f| code.contains(f))
+            || EXTRA_BEHAVIOR_MARKERS.iter().any(|m| code.contains(m));
+        if !looks_right {
+            bad.push(format!(
+                "{}（{}）那一行不像输入相关代码：{:?}",
+                b.location,
+                b.what,
+                lines[line as usize - 1].trim()
+            ));
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "台账里有 {} 条位置的代码已经不在了 / 行号漂移：\n  {}",
+        bad.len(),
+        bad.join("\n  ")
+    );
+}
+
+/// 每条 `MachineCode` / `Resource` 引用的文档行都**真的存在**，
+/// 而且**那一行真的提到你宣称的地址**。
+///
+/// 这是整套审计的根：行号一漂，所有「有证据」全是假的，而从输出上看不出来。
+#[test]
+fn evidence_citations_are_real() {
+    let root = repo_root().join("docs");
+    let mut bad = Vec::new();
+
+    let mut check = |doc: &str, line: u32, what: &str, token: Option<&str>| {
+        let p = root.join(doc);
+        if !p.exists() {
+            bad.push(format!("{what}：文档 {doc} 不存在"));
+            return;
+        }
+        let lines = read_lines(&p);
+        if line == 0 || line as usize > lines.len() {
+            bad.push(format!(
+                "{what}：{doc}:{line} 行号越界（文件 {} 行）",
+                lines.len()
+            ));
+            return;
+        }
+        let text = &lines[line as usize - 1];
+        if let Some(tok) = token {
+            if !text.to_lowercase().contains(&tok.to_lowercase()) {
+                bad.push(format!(
+                    "{what}：{doc}:{line} 里找不到 `{tok}`，实际内容是：{}",
+                    text.trim()
+                ));
+            }
+        }
+    };
+
+    for b in BEHAVIORS.iter().chain(ADV_A_GROUP_CLICK_ACTIONS) {
+        match b.evidence {
+            Evidence::MachineCode { doc, line, addr } => check(doc, line, b.what, Some(addr)),
+            Evidence::Resource { doc, line } => check(doc, line, b.what, None),
+            Evidence::Unverified { .. } => {}
+        }
+    }
+    for (name, doc, line) in ADV_A_GROUP_BUTTONS {
+        check(doc, *line, name, Some("pabtn"));
+    }
+
+    assert!(
+        bad.is_empty(),
+        "有 {} 条证据引用是假的（行号漂移 / 地址对不上）：\n  {}",
+        bad.len(),
+        bad.join("\n  ")
+    );
+}
+
+/// `Unverified` 的理由必须 ≥ [`MIN_UNVERIFIED_REASON_LEN`] 字。
+///
+/// 「TODO」「未确认」这种一句话理由等于没写：下一个接手的人还是不知道从哪继续。
+#[test]
+fn unverified_entries_explain_themselves() {
+    let mut bad = Vec::new();
+    for b in BEHAVIORS.iter().chain(ADV_A_GROUP_CLICK_ACTIONS) {
+        if let Evidence::Unverified { reason } = b.evidence {
+            let n = reason.chars().count();
+            if n < MIN_UNVERIFIED_REASON_LEN {
+                bad.push(format!(
+                    "{}（{}）理由只有 {} 字，至少要 {} 字：{:?}",
+                    b.location, b.what, n, MIN_UNVERIFIED_REASON_LEN, reason
+                ));
+            }
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "有 {} 条未验证项没写清理由：\n  {}",
+        bad.len(),
+        bad.join("\n  ")
+    );
+}
+
+/// 每条行为的 `what` 与 `Unverified` 理由都不许为空 / 占位。
+#[test]
+fn entries_are_not_placeholders() {
+    let mut bad = Vec::new();
+    for b in BEHAVIORS.iter().chain(ADV_A_GROUP_CLICK_ACTIONS) {
+        if b.what.chars().count() < 6 {
+            bad.push(format!("{} 的 what 太短：{:?}", b.location, b.what));
+        }
+        if let Evidence::Unverified { reason } = b.evidence {
+            for word in ["TODO", "todo", "FIXME", "待补", "占位符…"] {
+                if reason.contains(word) {
+                    bad.push(format!("{} 的理由含占位符 `{word}`", b.location));
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "有占位条目：\n  {}", bad.join("\n  "));
+}
+
+/// 同一个 `(location, what)` 不许登记两次。
+///
+/// 重复登记会让报告计数虚高，也会让「删掉一条就红」的变异验证变得不灵敏。
+#[test]
+fn registry_has_no_duplicate_entries() {
+    let mut seen = BTreeSet::new();
+    let mut dup = Vec::new();
+    for b in BEHAVIORS.iter().chain(ADV_A_GROUP_CLICK_ACTIONS) {
+        if !seen.insert((b.location, b.what)) {
+            dup.push(format!("{}  {}", b.location, b.what));
+        }
+    }
+    assert!(dup.is_empty(), "台账里有重复条目：\n  {}", dup.join("\n  "));
+}
+
+// ---------------------------------------------------------------------------
+// 测试 2：扫描器 —— 台账之外不许有键鼠映射
+// ---------------------------------------------------------------------------
+
+/// 扫描器找出来的每一处键鼠映射，都必须能在台账（或 [`NON_BEHAVIOR_SITES`]）里找到。
+///
+/// **这是「以后不用靠用户发现」的真正机制。** 新加一个 `KeyCode::X => ...`，
+/// 台账里没有对应条目，CI 立刻红，逼人交代证据。
+///
+/// 匹配粒度是 `(文件, 行号)`：台账登记的就是「这一行在决定玩家按键做什么」，
+/// 换行就会红，逼人回头确认证据还在不在。
+#[test]
+fn scanned_sites_are_all_registered() {
+    let known = registered_sites();
+    let unregistered: Vec<_> = scan_input_sites()
+        .into_iter()
+        .filter(|h| !known.contains(&(h.file.clone(), h.line)))
+        .collect();
+    if unregistered.is_empty() {
+        return;
+    }
+    let mut msg = String::new();
+    for h in &unregistered {
+        msg.push_str(&format!("  {}:{}  {}\n", h.file, h.line, h.symbol));
+    }
+    panic!(
+        "扫描器找到 {} 处键鼠映射，台账里没有登记：\n{}\
+         \n每一条都要在 `BEHAVIORS` 里加条目，写清 `what` 与 `evidence`；\
+         \n如果它确实不是玩家可见行为，就加到 `NON_BEHAVIOR_SITES` 并写清为什么。\
+         \n真查不到证据就标 `Unverified` 并写清卡在哪 —— **不许为了变绿而放宽。**",
+        unregistered.len(),
+        msg
+    );
+}
+
+/// [`NON_BEHAVIOR_SITES`] 里的每一条都必须**真的还能被扫到**，且理由够长。
+///
+/// 否则它就是一条「代码早改过了」的死条目，只会让人误以为那里还有东西要看。
+#[test]
+fn non_behavior_sites_are_real() {
+    let hits: BTreeSet<(String, u32)> = scan_input_sites()
+        .into_iter()
+        .map(|h| (h.file, h.line))
+        .collect();
+    let mut bad = Vec::new();
+    for (loc, why) in NON_BEHAVIOR_SITES {
+        let (f, l) = split_location(loc);
+        if !hits.contains(&(f.to_string(), l)) {
+            bad.push(format!("{loc} 已经扫不到了（代码改过？），请删掉这条"));
+        }
+        if why.chars().count() < MIN_UNVERIFIED_REASON_LEN {
+            bad.push(format!("{loc} 的说明太短，没说清为什么不是行为"));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n  "));
+}
+
+/// 反向校验：扫描器本身没瞎。
+///
+/// 一个「什么都不报」的扫描器和「代码是干净的」在输出上完全一样，
+/// 那是最危险的失败模式。所以下面这些下界必须成立。
+#[test]
+fn scan_is_not_blind() {
+    let files = scanned_files();
+    assert!(
+        files.len() >= 100,
+        "只扫到 {} 个 .rs 文件，太少 —— 扫描根目录是不是坏了？",
+        files.len()
+    );
+
+    let hits = scan_input_sites();
+    assert!(
+        hits.len() >= 60,
+        "只找到 {} 处键鼠映射，明显偏少 —— 扫描器是不是坏了？",
+        hits.len()
+    );
+
+    let hit_files: BTreeSet<&str> = hits.iter().map(|h| h.file.as_str()).collect();
+    for expected in [
+        "crates/rt-gfx/src/input.rs",
+        "crates/rt-gfx/src/window.rs",
+        "apps/desktop/src/modes/adv/mod.rs",
+        "apps/desktop/src/modes/adv/menu.rs",
+        "apps/desktop/src/modes/title/state.rs",
+        "apps/desktop/src/modes/interactive.rs",
+    ] {
+        assert!(
+            hit_files.contains(expected),
+            "扫描器在 {expected} 里一个键鼠映射都没找到 —— 那 6 个文件是已知的输入处理点，\
+             这里为空说明扫描器瞎了。已知命中文件：{hit_files:?}"
+        );
+    }
+
+    // 物理键层面的 14 个键码必须都在（`docs/31` §3.1 那张表的代码侧）。
+    let symbols: BTreeSet<&str> = hits.iter().map(|h| h.symbol.as_str()).collect();
+    for k in [
+        "KeyCode::ArrowUp",
+        "KeyCode::ArrowDown",
+        "KeyCode::ArrowLeft",
+        "KeyCode::ArrowRight",
+        "KeyCode::Enter",
+        "KeyCode::Space",
+        "KeyCode::KeyA",
+        "KeyCode::PageUp",
+        "KeyCode::PageDown",
+        "KeyCode::Escape",
+        "KeyCode::ControlLeft",
+        "KeyCode::ControlRight",
+        "MouseButton::Left",
+        "MouseButton::Right",
+    ] {
+        assert!(
+            symbols.contains(k),
+            "扫描器没找到 {k} —— 输入层少了一个键，或者扫描器瞎了"
+        );
+    }
+
+    // 测试区必须真的被排除掉：`#[cfg(test)]` 里有大量 `KeyCode::` 调用。
+    let test_region_hits = files
+        .iter()
+        .map(|(_, lines)| {
+            let cut = cfg_test_start(lines);
+            lines[cut..]
+                .iter()
+                .map(|l| code_only(l))
+                .filter(|c| INPUT_FAMILIES.iter().any(|f| c.contains(f)))
+                .count()
+        })
+        .sum::<usize>();
+    assert!(
+        test_region_hits > 20,
+        "测试区里只找到 {test_region_hits} 处输入引用 —— 说明排除了一个本来就空的区域，\
+         这个反向校验没有意义"
+    );
+}
+
+/// 词法器本身的行为被钉住：**看得见代码，看不见注释。**
+///
+/// 这一条防的是「把 `code_only` 写坏了」：如果注释没被剥掉，`input.rs` 里
+/// 大量「这个键我们不认」「右键为什么是空操作」的注释会把扫描结果撑大，
+/// 看起来一切正常。
+#[test]
+fn lexer_sees_code_but_not_comments() {
+    assert_eq!(code_only("KeyCode::Space => x"), "KeyCode::Space => x");
+    assert_eq!(code_only("// KeyCode::Space"), "");
+    assert_eq!(code_only("let a = 1; // InputEvent::Cancel"), "let a = 1; ");
+    assert_eq!(
+        code_only(r#"println!("InputEvent::Quit"); KeyCode::Enter"#),
+        "println!(); KeyCode::Enter"
+    );
+    // 生命周期不能被当成字符字面量吃掉
+    assert_eq!(code_only("fn f<'a>(x: &'a str)"), "fn f<'a>(x: &'a str)");
+    assert_eq!(code_only("'\\n' => KeyCode::Enter"), " => KeyCode::Enter");
+}
+
+// ---------------------------------------------------------------------------
+// Action 变体证据（`crates/rt-vm/src/action.rs`）
+// ---------------------------------------------------------------------------
+
+/// 一个 VM 动作变体的证据。
+#[derive(Debug, Clone, Copy)]
+pub struct ActionEvidence {
+    /// 变体名，**必须真的在 `action.rs` 的 `enum Action` 里**。
+    variant: &'static str,
+    /// 证据：哪份文档哪一行能证明「脚本里有这条指令 / 原版会做这件事」。
+    doc: &'static str,
+    /// 1 基行号。
+    line: u32,
+    /// 那一行必须含有的串。**必须真的出现**，否则引用是假的。
+    token: &'static str,
+}
+
+/// VM 动作变体的证据台账。
+///
+/// # 为什么需要单独一张表
+///
+/// `Action` 是「脚本能要求引擎做的事」的全集 —— 也就是**玩家最终会看到什么**
+/// 的上游。一个 `Action` 变体如果没有任何文档能证明它的存在，
+/// 那它就是移植侧发明的，玩家看到的效果也就没有原版依据。
+///
+/// # 为什么不用「变体名出现在 docs 里」这种弱判据
+///
+/// 试过，**不行**。18 个变体名全都在 docs 里出现过，但其中好几个是**撞词**：
+///
+/// * `Other` 出现在 `52-存档格式.md`（讨论存档里的 `Other` 字段，与 VM 无关）
+/// * `Unknown` 出现在 `03-图像格式规格.md`（讨论调色板未知项）
+/// * `Exit` 出现在 31 份文档里，绝大多数指「退出程序」而不是 `\Exit` 指令
+///
+/// 用「名字出现过」当判据 ⇒ 18/18 全绿 ⇒ **什么都没证明**，比没有测试更糟，
+/// 因为它会让人以为查过了。所以这里坚持**盯行号 + 盯 token**，
+/// 而且是 IDA 反汇编地址或指令名这种撞不了车的东西。
+pub const ACTION_EVIDENCE: &[ActionEvidence] = &[
+    ActionEvidence { variant: "Dialogue", doc: "04-脚本与音频规格.md", line: 273, token: "@1(" },
+    ActionEvidence { variant: "ShowFace", doc: "07-脚本指令语义.md", line: 49, token: "\\Face(" },
+    ActionEvidence { variant: "PlayBgm", doc: "64-VM指令逐条核实.md", line: 262, token: "\\Bgm(" },
+    ActionEvidence { variant: "PlayVoice", doc: "04-脚本与音频规格.md", line: 307, token: "\\Voice" },
+    ActionEvidence { variant: "PlaySe", doc: "64-VM指令逐条核实.md", line: 264, token: "sub_41FD10" },
+    ActionEvidence { variant: "SeStateChg", doc: "64-VM指令逐条核实.md", line: 284, token: "sub_4209D0" },
+    ActionEvidence { variant: "Wait", doc: "04-脚本与音频规格.md", line: 313, token: "\\Wait" },
+    ActionEvidence { variant: "Choice", doc: "08-脚本控制流.md", line: 582, token: "@(ss" },
+    ActionEvidence { variant: "SceneChange", doc: "64-VM指令逐条核实.md", line: 248, token: "sub_41F460" },
+    ActionEvidence { variant: "SceneChg", doc: "64-VM指令逐条核实.md", line: 109, token: "sub_424010" },
+    ActionEvidence { variant: "GFade", doc: "64-VM指令逐条核实.md", line: 252, token: "sub_41F520" },
+    ActionEvidence { variant: "GCut", doc: "64-VM指令逐条核实.md", line: 116, token: "sub_429930" },
+    ActionEvidence { variant: "GFlash", doc: "64-VM指令逐条核实.md", line: 110, token: "sub_429660" },
+    ActionEvidence { variant: "GShakeStart", doc: "64-VM指令逐条核实.md", line: 111, token: "sub_429450" },
+    ActionEvidence { variant: "GShakeOff", doc: "64-VM指令逐条核实.md", line: 112, token: "sub_4295D0" },
+    ActionEvidence { variant: "Exit", doc: "INDEX-逆向索引.md", line: 28, token: "\\Exit" },
+    ActionEvidence { variant: "Other", doc: "04-脚本与音频规格.md", line: 340, token: "HideRat" },
+    ActionEvidence { variant: "Unknown", doc: "64-VM指令逐条核实.md", line: 29, token: "未登録" },
+];
+
+/// `action.rs` 里 `enum Action` 的变体名（按源码顺序）。
+///
+/// 直接从源码抽，**不写死** —— 写死的话新加一个变体测试不会红，
+/// 而这个测试存在的全部意义就是「新加变体必须有证据」。
+fn action_variants() -> Vec<String> {
+    let lines = read_lines_at_head("crates/rt-vm/src/action.rs");
+    let mut out = Vec::new();
+    let mut inside = false;
+    let mut depth = 0i32;
+    for raw in &lines {
+        let code = code_only(raw);
+        if !inside {
+            if code.contains("enum Action") && code.contains('{') {
+                inside = true;
+                depth = 1;
+            }
+            continue;
+        }
+        depth += code.matches('{').count() as i32 - code.matches('}').count() as i32;
+        // 变体行：以大写字母开头的标识符，后面是 `{` / `(` / `,` 或行尾
+        let t = code.trim();
+        if let Some(first) = t.chars().next() {
+            if first.is_ascii_uppercase() && !t.starts_with("pub ") {
+                let name: String = t
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                if name.len() >= 2 && !out.contains(&name) {
+                    out.push(name);
+                }
+            }
+        }
+        if depth <= 0 {
+            break;
+        }
+    }
+    out
+}
+
+/// **每个 `Action` 变体都必须有证据条目，每个证据条目都必须对应真实变体。**
+///
+/// 双向都管：
+/// * 有变体没证据 ⇒ 红（可能是移植侧发明的动作）；
+/// * 有证据没变体 ⇒ 红（变体被删/改名了，条目成了死条目）。
+///
+/// 这是把 `docs/01` §硬性规则 1「写第一行代码之前必须能回答证据在哪」
+/// 变成机械可执行的一步。
+#[test]
+fn action_variants_all_have_evidence() {
+    let real = action_variants();
+    assert!(
+        real.len() >= 15,
+        "只从 action.rs 抽到 {} 个变体（{:?}）—— 解析器坏了？",
+        real.len(),
+        real
+    );
+
+    let mut bad = Vec::new();
+    for v in &real {
+        if !ACTION_EVIDENCE.iter().any(|e| e.variant == v) {
+            bad.push(format!(
+                "Action::{v} 没有证据条目 —— 先在 docs/ 里找到它的依据再实现"
+            ));
+        }
+    }
+    for e in ACTION_EVIDENCE {
+        if !real.iter().any(|v| v == e.variant) {
+            bad.push(format!(
+                "ACTION_EVIDENCE 里的 {} 在 enum Action 里不存在（改名/删除了？）",
+                e.variant
+            ));
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "Action 变体与证据台账对不上：\n  {}\n\
+         \ndocs/01 §硬性规则 1：写第一行代码之前必须能回答「证据在哪」。\
+         \n拿不到证据的变体不应该存在；确实要保留就说明理由，不许默默放着。",
+        bad.join("\n  ")
+    );
+}
+
+/// 每条 `Action` 证据引用的文档行都真的存在，且真的含那个 token。
+#[test]
+fn action_evidence_citations_are_real() {
+    let root = repo_root().join("docs");
+    let mut bad = Vec::new();
+    for e in ACTION_EVIDENCE {
+        let p = root.join(e.doc);
+        if !p.exists() {
+            bad.push(format!("{}：文档 {} 不存在", e.variant, e.doc));
+            continue;
+        }
+        let lines = read_lines(&p);
+        if e.line == 0 || e.line as usize > lines.len() {
+            bad.push(format!(
+                "{}：{}:{} 行号越界（文件 {} 行）",
+                e.variant,
+                e.doc,
+                e.line,
+                lines.len()
+            ));
+            continue;
+        }
+        let text = &lines[e.line as usize - 1];
+        if !text.contains(e.token) {
+            bad.push(format!(
+                "{}：{}:{} 里找不到 `{}`，实际内容是：{}",
+                e.variant,
+                e.doc,
+                e.line,
+                e.token,
+                text.trim()
+            ));
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "有 {} 条 Action 证据是假的：\n  {}",
+        bad.len(),
+        bad.join("\n  ")
+    );
+}
+
+
+
+/// **右键不许再被映射成 `Cancel`。**
+///
+/// 这是本次审计的起因本身，钉死成断言：`docs/63` 用机器码证明原版 ADV 里
+/// 右键什么都不做，谁把它改回 `Some(InputEvent::Cancel)`，这里立刻红。
+///
+/// 检查的是**源码文本**而不是运行期行为，因为要连「加回去」这个动作本身也拦住。
+#[test]
+fn right_click_must_not_be_cancel() {
+    let lines = read_lines_at_head("crates/rt-gfx/src/input.rs");
+    let cut = cfg_test_start(&lines);
+    let mut hits = Vec::new();
+    for (i, raw) in lines.iter().enumerate().take(cut) {
+        let code = code_only(raw);
+        let Some(pos) = code.find("MouseButton::Right") else {
+            continue;
+        };
+        let tail = &code[pos + "MouseButton::Right".len()..];
+        // 取这一行的箭头右边，看它是不是 Cancel
+        if tail.contains("Cancel") {
+            hits.push(format!("input.rs:{}", i + 1));
+        }
+    }
+    assert!(
+        hits.is_empty(),
+        "右键又被映射成 Cancel 了：{}。\
+         \ndocs/63 §2.5 用机器码证明原版 ADV 里右键什么都不做：\
+         \n状态机 0x423D10 的门要求 wParam ∈ {{0x21,0x22}}，而右键的 wParam 是 MK_RBUTTON(0x0002)。\
+         \n正确写法是 `MouseButton::Right => None`。",
+        hits.join(", ")
+    );
+}
+
+/// 台账里**没有**把「已知的编造行为」标成有证据。
+///
+/// 这条是 `right_click_must_not_be_cancel` 的台账侧补充：即使代码改对了，
+/// 如果台账把「右键 → Cancel」标成 `MachineCode`，那也是在撒谎。
+#[test]
+fn known_fabrications_are_not_marked_proven() {
+    let mut bad = Vec::new();
+    for b in BEHAVIORS.iter().chain(ADV_A_GROUP_CLICK_ACTIONS) {
+        // 任何「右键 + Cancel」组合都必须是没有证据的
+        if b.what.contains("右键") && b.what.contains("Cancel") && b.evidence.proven() {
+            bad.push(format!(
+                "{}（{}）把「右键 → Cancel」标成了有证据（{}）",
+                b.location,
+                b.what,
+                b.evidence.tag()
+            ));
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "{}。docs/63 用机器码证明这是编造的，不许标成有证据。",
+        bad.join("; ")
+    );
+}
+
+/// 文档之间的冲突必须**还真的冲突**，而且**必须显式登记**。
+///
+/// 两个方向都管：
+/// * 登记了但有一边被修好了 ⇒ 红（[`DOC_CONFLICTS`] 过期了，删掉它）；
+/// * 已知的滚轮冲突没登记 ⇒ 红（防止有人把冲突藏起来当没看见）。
+#[test]
+fn doc_cross_validation() {
+    let root = repo_root().join("docs");
+    let mut bad = Vec::new();
+
+    for c in DOC_CONFLICTS {
+        for (side, (doc, line, tok)) in [("支持方", c.supports), ("反对方", c.contradicts)] {
+            let p = root.join(doc);
+            if !p.exists() {
+                bad.push(format!("冲突「{}」的{side} {doc} 不存在", c.topic));
+                continue;
+            }
+            let lines = read_lines(&p);
+            if line as usize > lines.len() {
+                bad.push(format!(
+                    "冲突「{}」的{side} {doc}:{line} 越界（文件 {} 行）",
+                    c.topic,
+                    lines.len()
+                ));
+                continue;
+            }
+            let text = &lines[line as usize - 1];
+            if !text.to_lowercase().contains(&tok.to_lowercase()) {
+                bad.push(format!(
+                    "冲突「{}」的{side} {doc}:{line} 已经不含 `{tok}` —— \
+                     这份文档被改过，请复核冲突是否还在：{}",
+                    c.topic,
+                    text.trim()
+                ));
+            }
+        }
+        assert!(
+            c.resolution.chars().count() >= MIN_UNVERIFIED_REASON_LEN,
+            "冲突「{}」没写清我们站哪一边",
+            c.topic
+        );
+    }
+
+    assert!(
+        DOC_CONFLICTS.iter().any(|c| c.topic.contains("滚轮")),
+        "docs/31:181（滚轮不认）与 docs/39:1103（0x004048A0 证明原版真消费滚轮）\
+         是已知的直接冲突，必须在 `DOC_CONFLICTS` 里登记。删掉它等于假装文档是一致的。"
+    );
+
+    assert!(bad.is_empty(), "交叉验证失败：\n  {}", bad.join("\n  "));
+}
+
+// ---------------------------------------------------------------------------
+// 测试 4：代码里引用的逆向符号必须能在 docs 里找到
+// ---------------------------------------------------------------------------
+
+/// 代码注释里引用的 `sub_XXXXXX` 必须能在 `docs/` 里找到。
+///
+/// 这条抓的是本次审计发现的**文档缺口**：`menu.rs` 引用了 `sub_412D20`、
+/// `sub_412C00` 两个符号，但它们在 70 份文档里**一个都没有**。
+/// 代码里贴一段反汇编不等于证据进了文档 —— 下一个人 grep 不到就只能重查。
+///
+/// # 为什么用「已登记缺口」而不是直接把这两个符号加白名单
+///
+/// 直接把名字写进白名单 = 永久豁免，下一个人再引用第三个 doc-less 符号
+/// 也能混过去。所以改成 [`UNTRACEABLE_SYMBOL_BACKLOG`]：
+///
+/// * 白名单里没登记的 doc-less 符号 ⇒ **红**（新债当场拦住）；
+/// * 登记了但这个符号**代码里已经不再引用** ⇒ **红**（还清了要删条目）；
+/// * 每条必须写清「为什么没归档 + 谁来补」。
+///
+/// 也就是说：**旧的债看得见、有主，新的债一分都不许欠。**
+#[test]
+fn doc_references_are_traceable() {
+    let root = repo_root();
+    let docs_dir = root.join("docs");
+    let mut all_docs = String::new();
+    let mut names: Vec<_> = std::fs::read_dir(&docs_dir)
+        .expect("读不到 docs/")
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "md"))
+        .collect();
+    names.sort();
+    for p in names {
+        all_docs.push_str(&std::fs::read_to_string(&p).unwrap_or_default());
+        all_docs.push('\n');
+    }
+    let hay = all_docs.to_lowercase();
+
+    let mut missing: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (rel, lines) in scanned_files() {
+        if !rel.contains("/modes/") {
+            continue;
+        }
+        let cut = cfg_test_start(&lines);
+        for raw in lines.iter().take(cut) {
+            if !raw.trim_start().starts_with("//") {
+                continue;
+            }
+            for sym in extract_function_symbols(raw) {
+                if !hay.contains(&sym.to_lowercase()) {
+                    missing.entry(sym).or_default().push(rel.clone());
+                }
+            }
+        }
+    }
+
+    let mut bad = Vec::new();
+
+    // 旧的债：必须在 backlog 里登记过
+    for (sym, files) in &missing {
+        let entry = UNTRACEABLE_SYMBOL_BACKLOG.iter().find(|(s, _, _)| s == sym);
+        let Some((_, why, todo)) = entry else {
+            let mut f = files.clone();
+            f.sort();
+            f.dedup();
+            bad.push(format!(
+                "{sym}（{}）在 docs/ 里完全找不到，也没登记在 UNTRACEABLE_SYMBOL_BACKLOG",
+                f.join(", ")
+            ));
+            continue;
+        };
+        if why.chars().count() < MIN_UNVERIFIED_REASON_LEN {
+            bad.push(format!("{sym} 的 backlog 理由太短，没说清为什么没归档"));
+        }
+        if todo.trim().is_empty() {
+            bad.push(format!("{sym} 的 backlog 没写「谁来补」"));
+        }
+    }
+
+    // 还清了的债：代码里已经不再引用，条目要删掉
+    for (sym, _, _) in UNTRACEABLE_SYMBOL_BACKLOG {
+        if !missing.contains_key(*sym) {
+            bad.push(format!(
+                "{sym} 已经不在代码里引用了（或者已经被写进 docs/），\
+                 请删掉 UNTRACEABLE_SYMBOL_BACKLOG 里这条"
+            ));
+        }
+    }
+
+    assert!(
+        bad.is_empty(),
+        "代码注释里的逆向符号有问题：\n  {}\n\
+         \n代码里贴一段反汇编不算证据入了档：下一个人 grep 不到就只能重查。\
+         \n新引用的符号**必须**先把核对写进 `docs/` 再引用，不许再加 backlog 条目。",
+        bad.join("\n  ")
+    );
+}
+
+/// 已知的「代码引用了、但 `docs/` 里还没有」的函数符号。
+///
+/// **[`doc_references_are_traceable`] 的豁免清单 —— 只许变短，不许变长。**
+///
+/// 这不是白名单，是**欠债台账**：每一条都得写清为什么没归档、谁来补。
+/// 新引用一个 doc-less 符号时不许往这里加 —— 要先把核对写进 `docs/`。
+///
+/// 结构：`(符号, 为什么现在还没归档, 谁来补)`。
+pub const UNTRACEABLE_SYMBOL_BACKLOG: &[(&str, &str, &str)] = &[
+    (
+        "sub_412C00",
+        "menu.rs:195-206 的 MENU_BUTTON_FORWARD 用它作为「buttonID → 动作」跳表 jpt_412D0C 的依据，\
+         但 docs/ 目录 70 份文档里 grep 不到这个函数。它是 2026-12 做菜单时新反出来的，\
+         当时只把反汇编贴进了代码注释，没有写进 docs/36-菜单跳转.md。",
+        "补进 docs/36-菜单跳转.md：贴 0x412C00 起的反汇编 + jpt_412D0C 跳表内容 + 91..95 到动作的对应",
+    ),
+    (
+        "sub_412D20",
+        "menu.rs:102-105 的模块文档用它作为「菜单里的 Esc = 关菜单」的证据（贴了 \
+         00412D20 cmp dword [esp+4], 0x1B 那一段），但 docs/ 里完全没有这个函数。\
+         于是「菜单 Esc 关闭」这条行为在台账里只能是 Unverified。",
+        "补进 docs/36-菜单跳转.md（或新建 docs/65-菜单键位）：从 0x412D20 线性反汇编到 ret，说明 Esc 分支做什么",
+    ),
+];
+
+/// 从一行注释里抽出 `sub_XXXXXX` 形式的函数符号。
+fn extract_function_symbols(line: &str) -> Vec<String> {
+    let chars: Vec<char> = line.chars().collect();
+    let n = chars.len();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < n {
+        if chars[i] == 's' {
+            let head: String = chars[i..n.min(i + 4)].iter().collect();
+            if head == "sub_" {
+                let mut j = i + 4;
+                while j < n && (chars[j].is_ascii_hexdigit() || chars[j] == '_') {
+                    j += 1;
+                }
+                // 至少要 4 位十六进制，避免误抽 `sub_x`
+                if j - (i + 4) >= 4 {
+                    out.push(chars[i..j].iter().collect::<String>());
+                }
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// `extract_function_symbols` 自己不能瞎抽。
+#[test]
+fn symbol_extractor_is_not_greedy() {
+    assert_eq!(
+        extract_function_symbols("call sub_412D20"),
+        vec!["sub_412D20"]
+    );
+    assert_eq!(
+        extract_function_symbols("// sub_41AD20 与 sub_41ACE0"),
+        vec!["sub_41AD20", "sub_41ACE0"]
+    );
+    assert!(extract_function_symbols("sub_ is not a symbol").is_empty());
+    assert!(extract_function_symbols("第 4416 字节").is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// 测试 5：人类可读报告
+// ---------------------------------------------------------------------------
+
+/// 打印人类可读的汇总。`cargo test -- --nocapture` 可见。
+#[test]
+fn print_behavior_summary() {
+    let all: Vec<&Behavior> = BEHAVIORS.iter().chain(ADV_A_GROUP_CLICK_ACTIONS).collect();
+    let proven: Vec<&&Behavior> = all.iter().filter(|b| b.evidence.proven()).collect();
+    let unverified: Vec<&&Behavior> = all.iter().filter(|b| !b.evidence.proven()).collect();
+    let total = all.len();
+    let hits = scan_input_sites();
+    let hit_sites: BTreeSet<(&str, u32)> =
+        hits.iter().map(|h| (h.file.as_str(), h.line)).collect();
+
+    println!();
+    println!("================== 行为证据审计 ==================");
+    println!(
+        "扫描源码      : {} 个 .rs 文件，命中 {} 处键鼠映射（{} 个位置）",
+        scanned_files().len(),
+        hits.len(),
+        hit_sites.len()
+    );
+    println!("台账条目      : {total} 条");
+    println!(
+        "  有证据      : {:>3} 条（{:>5.1}%）",
+        proven.len(),
+        proven.len() as f64 / total as f64 * 100.0
+    );
+    println!(
+        "  ★ 未验证    : {:>3} 条（{:>5.1}%）",
+        unverified.len(),
+        unverified.len() as f64 / total as f64 * 100.0
+    );
+    println!(
+        "A 组按钮几何  : {} 张（docs/56 有几何证据；点击→动作全部未验证）",
+        ADV_A_GROUP_BUTTONS.len()
+    );
+    println!("文档间冲突    : {} 条", DOC_CONFLICTS.len());
+    println!(
+        "非行为位置    : {} 处（扫描会命中但不是玩家可见行为）",
+        NON_BEHAVIOR_SITES.len()
+    );
+    println!();
+
+    println!("------------------ ★ 未验证清单 ------------------");
+    let mut by_file: BTreeMap<&str, Vec<&&Behavior>> = BTreeMap::new();
+    for b in &unverified {
+        let (f, _) = split_location(b.location);
+        by_file.entry(f).or_default().push(b);
+    }
+    for (file, items) in &by_file {
+        println!("{file}  ({} 条)", items.len());
+        for b in items {
+            let (_, line) = split_location(b.location);
+            let why = match b.evidence {
+                Evidence::Unverified { reason } => reason,
+                _ => "",
+            };
+            println!("  :{line:<5} {}", b.what);
+            println!("          理由：{}", truncate(why, 92));
+        }
+    }
+    println!();
+
+    println!("------------------ 已确认（{}）------------------", proven.len());
+    for b in &proven {
+        match b.evidence {
+            Evidence::MachineCode { doc, line, addr } => {
+                println!("  [{:>10}] {:<50} {}:{}", addr, b.what, doc, line)
+            }
+            Evidence::Resource { doc, line } => {
+                println!("  [{:>10}] {:<50} {}:{}", "资源", b.what, doc, line)
+            }
+            Evidence::Unverified { .. } => {}
+        }
+    }
+    println!();
+
+    println!("------------------ 文档间冲突 ------------------");
+    for c in DOC_CONFLICTS {
+        println!("  「{}」", c.topic);
+        println!(
+            "    站队 {}:{}  (含 `{}`)",
+            c.supports.0, c.supports.1, c.supports.2
+        );
+        println!(
+            "    反对 {}:{}  (含 `{}`)",
+            c.contradicts.0, c.contradicts.1, c.contradicts.2
+        );
+        println!("    处理：{}", truncate(c.resolution, 96));
+    }
+    println!("==================================================");
+    println!();
+}
+
+/// 按**字符**截断（中文按字算，不会切坏 UTF-8）。
+fn truncate(s: &str, max: usize) -> String {
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i >= max {
+            out.push('…');
+            break;
+        }
+        out.push(c);
+    }
+    out
+}

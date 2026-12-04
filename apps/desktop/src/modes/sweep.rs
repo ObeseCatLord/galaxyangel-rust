@@ -149,6 +149,17 @@ struct Report {
     /// 单独计数而不是并进 `lines`：过渡是「脚本暂停」不是「一屏台词」，
     /// 混进去会让 `lines` 虚高，掩盖真正的对白数量。
     transitions: usize,
+    /// `\Wait(t)` 纯停顿的次数。
+    ///
+    /// 与 [`Self::transitions`] 分开计数：过渡是「画面在动」，停顿是
+    /// 「画面静止」，两者判据不同（见 `Advance::Wait` 的文档）。
+    /// 合成一个数会让「抓 `\gFade` 死循环」的那个阈值同时受停顿影响。
+    waits: usize,
+    /// 所有 `\Wait` 的毫秒数总和。
+    ///
+    /// sweep 不等这些时间，但要如实记下来 —— 「这个脚本要求玩家等 12 秒」
+    /// 是脚本节奏的客观属性，和 sweep 有没有真等无关。
+    wait_ms_total: u64,
     detail: String,
 }
 
@@ -164,6 +175,8 @@ fn run_script(name: &str, pak: u32, script: scn_parser::Script) -> Report {
         choices: 0,
         side_effects: 0,
         transitions: 0,
+        waits: 0,
+        wait_ms_total: 0,
         detail: String::new(),
     };
 
@@ -229,6 +242,18 @@ fn run_script(name: &str, pak: u32, script: scn_parser::Script) -> Report {
                     finished = true;
                     break;
                 }
+            }
+            // `\Wait(t)` 纯停顿：sweep 里**直接跳过**。
+            //
+            // 与上面 `Transition` 同一条理由（sweep 不开窗、没有 `dt`，
+            // 等不了），但**必须单独统计**：把停顿算进 `transitions` 会让
+            // 「画面过渡」这个指标失真，而它目前的用途是抓 `\gFade` 死循环。
+            //
+            // `\Wait` 实测 771 次、绝大多数 0.3–2 秒，扫一个含几十条
+            // `\Wait` 的脚本会白等十几秒 —— 那是 sweep 不该有的开销。
+            Ok(Advance::Wait { ms }) => {
+                report.waits += 1;
+                report.wait_ms_total = report.wait_ms_total.saturating_add(u64::from(ms));
             }
             Ok(Advance::Stalled {
                 why,
@@ -366,6 +391,8 @@ pub fn sweep(limit: Option<usize>, verbose: bool) -> std::process::ExitCode {
                     choices: 0,
                     side_effects: 0,
                     transitions: 0,
+                    waits: 0,
+                    wait_ms_total: 0,
                     detail: format!("解析失败: {e}"),
                 });
                 continue;

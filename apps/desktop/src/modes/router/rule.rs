@@ -76,7 +76,7 @@ impl RouteRule {
 
 /// 场景请求 → 路由规则。`None` = **这条路由尚未确定**，不是「没有资源」。
 ///
-/// # 已确定的 7 条
+/// # 已确定的 7 条 + `New` 的特殊性
 ///
 /// | 类型 | 表 | 段:键 | 实测值 |
 /// |---|---|---|---|
@@ -87,6 +87,26 @@ impl RouteRule {
 /// | `GameOver` | `ga_base.tbl` | `TEX32:GAMEOVER` | `dat\gadat032.pak+pnscr00.rat` |
 /// | `ChapterTitle` | `ga_base.tbl` | `TEX32:CHAPTER` | `pkscr%02d.rat`（模板） |
 /// | `Eyecatch` | `EyeCatch.tbl` | `EYECATCH:EYECATCH` | `pescr%02d.rat`（模板） |
+///
+/// # `New` 是**唯一一个没有 `.rat` 的场景类型**
+///
+/// 这一点很反直觉，但证据是确定的：
+///
+/// 1. **`ga_base.tbl` 只有 5 个段**（`BASE`/`TEX32`/`TEX16`/`PARAM`/`SLG`），
+///    62 条记录逐条看过，**没有任何一条指向「new」的 `.rat`**。
+/// 2. 场景工厂 `sub_405C70` 里 case 11（`new`）与 case 1（`adv`）
+///    **跳向同一段代码**（`docs/29` §3.2 实测：两处都是 `call sub_403140`
+///    后 `jmp LABEL_16`），`sub_42B620` 之后走 `sub_422250`/`sub_422560`/
+///    `sub_422700` —— 那是 **ADV 场景类 class B**，不是一张 `.rat`。
+/// 3. `new` 的语义是「**清空进度 + 进 ADV**」：`sub_41AD20` 的 case 1 把
+///    存档头清零（`0x41AF74` 那段 51628 字节的搬运），
+///    然后 `sub_41C250` 用清出来的 `header[2] = 1` 去查 `id.tbl` 的 `ID_0001`。
+///
+/// 所以 `rule_for(New)` 返回 `None` 是**正确的**，不是缺口 ——
+/// `New` 要走的不是「查 `.rat`」而是「查 `id.tbl` 拿脚本」。
+/// 那条路在 [`crate::modes::adv::scenario::new_game_script`]。
+///
+/// 这也是本表第一次能说清「为什么某条是 `None`」而不是「还没查到」。
 ///
 /// # 每张子表在 `ga_base.tbl` 里的段名**必须逐条实测**，不能按「看起来该在哪」
 ///
@@ -102,10 +122,10 @@ impl RouteRule {
 /// 所以 `get_path("TEX32", …)` 拿到的
 /// 一定是 32 位版本，不会串到 16 位那批。
 ///
-/// # 未确定的 12 条
+/// # 仍未确定的
 ///
-/// `Adv` / `Slg` / `SlgResult` / `Map` / `Movie` / `Param` / `New` / `Load` /
-/// `Save` / `Appendix` / `Ending` / `Test`。
+/// `Slg` / `SlgResult` / `Map` / `Movie` / `Param` / `Load` / `Save` /
+/// `Appendix` / `Ending` / `Test` / `Adv`。
 ///
 /// 它们的资源**不是一张按名字查的 `.rat`**：`adv` 走脚本 + `Adv.tbl` 的窗口，
 /// `movie` 走 `Movie.tbl` 的容器号，`slg`/`map` 走各自的逻辑数据。
@@ -119,8 +139,8 @@ impl RouteRule {
 ///   `LOAD_32 = Dat\gadat032.pak+pzscr00.rat`，但它在 `SLG` 段里、
 ///   且叫 `LOAD_*` 而不是 `*LOAD*`，看起来是**战棋读档**而不是标题菜单的读档。
 ///   没有调用方证据，不能因为名字像就拿来用。
-/// * `New` / `Save` / `Ending` / `Test` / `Param` / `Slg` / `SlgResult` /
-///   `Map` / `Movie` / `Adv`：连候选都没有。
+/// * `Save` / `Ending` / `Test` / `Param` / `Slg` / `SlgResult` / `Map` /
+///   `Movie` / `Adv`：连候选都没有。
 pub(crate) fn rule_for(request: SceneRequest) -> Option<RouteRule> {
     match request.kind {
         SceneKind::Title => Some(RouteRule::in_table(

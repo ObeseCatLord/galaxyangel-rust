@@ -58,6 +58,40 @@ pub enum Advance {
         /// 过渡时长（毫秒）。
         ms: u32,
     },
+    /// 脚本要求**纯停顿** `\Wait(t)`：画面不动，只是等 t 秒。
+    ///
+    /// # 为什么它和 [`Self::Transition`] 是两个变体（不是复用）
+    ///
+    /// 两者都是「脚本暂停」，但语义完全不同：
+    ///
+    /// | | `Transition` | `Wait` |
+    /// |---|---|---|
+    /// | 画面 | **在动**（淡变/闪白有可见进度） | **完全静止** |
+    /// | 玩家看得到 | 看得到 | 看不到任何反馈 |
+    ///
+    /// 合并成一个变体会让「等待」被当成「过渡中」—— 而
+    /// [`crate::modes::adv::effects::Effects::fade_running`] 那个
+    /// 「判据语义混用 ⇒ 游戏卡住不动」的教训刚发生过（见 `docs/01` 事故 7）。
+    /// 状态语义分开，判据才不会互相污染。
+    ///
+    /// # 数据规模（实测 313 个 `.scn`）
+    ///
+    /// `\Wait` 共 **771 次**，其中 **770 次带小数点**：
+    /// `1.0` ×345、`0.3` ×174、`0.6` ×68、`0.5` ×55 …
+    ///
+    /// 也就是说：**这个变体不接，全部停顿都会消失**，演出节奏整体偏快。
+    /// 在此之前 `Action::Wait` 落在驱动层的 `| Action::Other { .. }` 分支里
+    /// 被 `..` 忽略掉了 —— 明确记为缺陷，不是设计。
+    ///
+    /// # 秒 → 毫秒的换算在 `rt-vm` 侧已完成
+    ///
+    /// `vm.rs::wait_ms` 对 `Arg::Float` 走 `(secs * 1000.0).round()`，
+    /// 实测 `\Wait(0.5)` → `Wait { ms: 500 }`、`\Wait(0.3)` → `300`。
+    /// **没有截断**（这条曾被人误判为 int 截断，已用实跑否定，见 `target/voice_bgm_复核.md`）。
+    Wait {
+        /// 要停顿的时长（毫秒）。
+        ms: u32,
+    },
     /// 脚本结束。
     End,
     /// 卡住了。附原因，以及**「当前状态无出口」**这个更具体的判定。
@@ -791,9 +825,27 @@ impl AdvDriver {
                     }
                     self.side_effects += 1;
                 }
-                Action::Wait { .. }
-                | Action::Other { .. }
-                | Action::Unknown { .. } => {
+                // ---- `\Wait(t)`：纯停顿，**必须立刻返回**让表现层倒计时 ----
+                //
+                // # 为什么不能和下面那组 `Other` 混在一起
+                //
+                // 它原来是 `Action::Wait { .. } | Action::Other { .. } =>`，
+                // 被 `..` 忽略 —— 771 次 `\Wait` 全部丢掉，**所有停顿消失**。
+                // 表现层看到的是「两句台词之间零间隔」，整体节奏比原版快一截。
+                //
+                // 原版 `\Wait` 的 handler 返回 0（`docs/64` 状态码表的第 0 类），
+                // 所以它不是 `\gFade` 那种「handler 说本帧不取指」的阻塞；
+                // 停顿由**引擎子状态机**按 deadline 实现。我们照这个结构：
+                // 驱动层把毫秒交出去，表现层用 `tick()` 的 dt 倒计时。
+                Action::Wait { ms } => {
+                    self.side_effects += 1;
+                    if ms > 0 {
+                        // 非 0 才报：`ms == 0` 是「不用等」，报出去反而让
+                        // 调用方白起一个倒计时（原版 0 也是立刻继续）。
+                        return Ok(Advance::Wait { ms });
+                    }
+                }
+                Action::Other { .. } | Action::Unknown { .. } => {
                     // `\RatShow` / `\RatClear` / `\RatWait` 仍然走 `Action::Other`
                     // （`ratlayer` 用的就是这条路径，见 `rat_layer` 模块文档）。
                     //
@@ -1058,6 +1110,11 @@ mod tests {
                     d.choose(0).expect("选项下标 0 应有效");
                 }
                 Ok(Advance::Transition { .. }) => {}
+                // `\Wait(t)`：这个测试没有时间轴（它只调 `advance()`，
+                // 不接 `dt`），所以和 `Transition` 一样直接跳过 ——
+                // 但**必须单独一支**，否则漏掉这个变体会直接编译不过
+                // （这正是我上次犯的错：加枚举变体没扫全消费者）。
+                Ok(Advance::Wait { .. }) => {}
                 Ok(Advance::End) => {
                     stopped = "End".to_owned();
                     break;
@@ -1579,5 +1636,100 @@ mod tests {
 
     fn ch_is_playing(d: &AdvDriver) -> bool {
         d.audio().is_some_and(|c| c.is_playing())
+    }
+}
+
+/// `\Wait(t)` 的驱动层语义：**报出毫秒数、不越过去**。
+#[cfg(test)]
+mod wait_tests {
+    use super::*;
+
+    fn driver_for(src: &str) -> AdvDriver {
+        let script = scn_parser::parse(src).expect("应能解析");
+        let mut d = AdvDriver::new(script);
+        d.start_first().expect("应能启动");
+        d
+    }
+
+    /// `\Wait` 必须让 `advance()` 返回 [`Advance::Wait`]，而不是当成无操作跳过。
+    ///
+    /// # 这条测试守护的是什么
+    ///
+    /// 改动前 `Action::Wait { .. }` 落在 `| Action::Other { .. }` 分支里被 `..` 吃掉 ——
+    /// **771 次 `\Wait` 全部无声消失**，所有停顿都没了。
+    /// 如果哪天有人「整理 match 分支」把它合回去，这条会立刻红。
+    #[test]
+    fn wait_reports_its_duration() {
+        let mut d = driver_for("IDS0001:{\n\\Wait(0.5)\n@1(\n  台词\n@@)\n}/");
+        match d.advance().expect("应能推进") {
+            Advance::Wait { ms } => assert_eq!(ms, 500, "`\\Wait(0.5)` 应当是 500 ms"),
+            other => panic!("`\\Wait` 必须返回 Wait，实际 {other:?}"),
+        }
+        // 台词还没出来 —— 停顿期间不该越过它
+        assert!(d.state().lines.is_empty(), "停顿期间不该有台词");
+    }
+
+    /// 小数秒**不能被截断**。
+    ///
+    /// 实测数据：771 次 `\Wait` 里 770 次带小数点（`1.0`×345、`0.3`×174、`0.6`×68、`0.5`×55）。
+    /// 如果按 int 解析，这 770 次全都会变成 0 —— 停顿彻底消失。
+    ///
+    /// 这条曾经被人误判为「已经坏了」，复核证明是好的（见 `target/voice_bgm_复核.md`）。
+    /// 现在用测试钉住，避免「修一个不存在的 bug」把对的改成错的。
+    #[test]
+    fn fractional_seconds_are_not_truncated() {
+        let mut d = driver_for("IDS0001:{\n\\Wait(0.3)\n@1(\n  a\n@@)\n}/");
+        match d.advance().expect("应能推进") {
+            Advance::Wait { ms } => assert_eq!(ms, 300, "`0.3` 秒必须是 300 ms，不能被截断成 0"),
+            other => panic!("期待 Wait，实际 {other:?}"),
+        }
+    }
+
+    /// 停完之后**必须能继续**推进到台词。
+    ///
+    /// # 为什么这条单独列出
+    ///
+    /// 「报出了时长」和「之后还能走」是两件事。曾经出现过
+    /// `Advance::Transition` 报出去之后调用方没接、脚本永远停住的情况
+    /// （`fade_running` 永真，`docs/01` 事故 7）。`Wait` 是同一类风险：
+    /// 表现层如果倒计时不减，脚本就永久卡死。
+    ///
+    /// 驱动层这边确认的是「不吞掉后续指令」。
+    ///
+    /// ⚠ **台词内容只断言非空，不比字面量**：内联 `&str` 走的是
+    /// `scn_parser::parse(&str)`，它对入参按 **GBK 解释**（容器里那份是
+    /// 解码后的字节），所以中文字面量会被二次解码成乱码（实测 `台词` → `鍙拌瘝`）。
+    /// 那是**测试侧的编码问题，不是产品缺陷**，不该让测试绑死在这上面。
+    #[test]
+    fn wait_does_not_swallow_following_lines() {
+        let mut d = driver_for("IDS0001:{\n\\Wait(0.5)\n@1(\n  LINE\n@@)\n}/");
+        assert!(matches!(
+            d.advance().expect("应能推进"),
+            Advance::Wait { ms: 500 }
+        ));
+        // 再推一次：这次才轮到台词
+        assert!(
+            matches!(d.advance().expect("应能推进"), Advance::NextLine),
+            "停顿之后必须能拿到台词"
+        );
+        assert_eq!(d.state().lines.len(), 1, "应当只有一屏台词");
+        assert!(
+            d.state().lines[0].contains("LINE"),
+            "停顿之后拿到的应当是那屏台词，实际 {:?}",
+            d.state().lines
+        );
+    }
+
+    /// `\Wait(0)` 不产生停顿 —— 立刻往下走，不报 `Wait`。
+    ///
+    /// 报出去会让表现层白起一个 0 ms 的倒计时（多一帧延迟）。
+    /// 原版 0 也是「不用等」。
+    #[test]
+    fn zero_wait_does_not_stall() {
+        let mut d = driver_for("IDS0001:{\n\\Wait(0)\n@1(\n  台词\n@@)\n}/");
+        assert!(
+            matches!(d.advance().expect("应能推进"), Advance::NextLine),
+            "`\\Wait(0)` 应当直接跳过，不报 Wait"
+        );
     }
 }

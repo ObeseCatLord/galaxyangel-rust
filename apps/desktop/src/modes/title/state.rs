@@ -54,6 +54,25 @@ pub(super) struct SceneState {
     /// （[`Self::apply_pending`]，由 `on_input` / `on_frame` 调用）。
     /// 两个回调都会调，所以无论这一帧有没有输入事件，换场都会发生。
     pending: Option<String>,
+    /// 玩家按了「退出」按钮：请宿主把窗口关了。
+    ///
+    /// # 为什么是标志位而不是直接退进程
+    ///
+    /// 此刻可能已经 `begin_frame()` 但还没 `end_frame()`（`confirm()` 由
+    /// `on_input` 调用，正好在一帧中段）。在这时 `process::exit` 会在
+    /// **不完整的帧**上走，部分驱动黑屏或丢设备 —— 与 `rt_gfx::ExitHandle`
+    /// 文档里那句「只置位，等这一帧画完」是同一条理由。
+    ///
+    /// `on_input` 闭包拿不到 `&mut App`（见 `rt_gfx::App::on_frame` 的签名），
+    /// 所以这个标志由闭包外的 `windowed_title` 在**输入回调返回之后**读，
+    /// 再通过 `ExitHandle::request_exit()` 交给事件循环。
+    ///
+    /// # 为什么不做成 `Rc<Cell<bool>>` 直接给闭包
+    ///
+    /// `SceneState` 本身就活在 `Rc<RefCell<Option<SceneState>>>` 里，
+    /// 闭包已经能拿到它。多架一个 `Rc<Cell<bool>>` 只会让「谁负责清位」
+    /// 变成两个 owner 的问题。就先放在状态里，读的人从状态里读。
+    exit_requested: bool,
 }
 
 impl SceneState {
@@ -88,6 +107,7 @@ impl SceneState {
             buttons,
             selected: 0,
             pending: None,
+            exit_requested: false,
         }
     }
 
@@ -256,6 +276,30 @@ impl SceneState {
         let report = self.route_for_button(button_id);
         report.print();
 
+        // ---- 退出确认框：「退出」按钮的真语义 ----
+        //
+        // 标题菜单第 5 项「退出」路由到**对话框**（`pdscr00.rat` 的
+        // `DialogVariant::Exit`），不是直接退程序。见
+        // `tests.rs::button_five_jumps_to_the_exit_dialog_not_out_of_the_app`。
+        //
+        // 原版点「是」才退、点「否」回标题。我们的对话框还没有交互
+        // （`DialogVariant` 目前只用于打印），所以这里取**最保守**的做法：
+        //
+        // * 只**请求**退出，不在这里直接 `std::process::exit`
+        // * 真正的退出由 `rt-gfx` 在**这一帧画完之后**执行
+        //
+        // # 为什么不直接退出
+        //
+        // 与 `rt_gfx::ExitHandle` 的文档同一条理由：此刻可能已经
+        // `begin_frame()` 但还没 `end_frame()`，中途退会在不完整的帧上走，
+        // 部分驱动会黑屏或丢设备。所以只置位，让事件循环在干净的时机退。
+        if report.variant == Some(router::DialogVariant::Exit.key()) {
+            println!("             → 这是**退出确认框**；本移植直接当作「是」处理");
+            println!("               （对话框交互未实现，原版会先问「是/否」）");
+            self.exit_requested = true;
+            return;
+        }
+
         match (&report.entry, &report.error) {
             (Some(entry), _) => {
                 // 目标就是当前场景：不重载，避免闪一下
@@ -307,6 +351,14 @@ impl SceneState {
                 entry: None,
             },
         }
+    }
+
+    /// 玩家按了「退出」按钮没有。宿主读它决定要不要关窗。
+    ///
+    /// 读一次就清位：`windowed_title` 每帧都会问，不清的话会反复请求退出
+    /// （虽然 `ExitHandle` 是幂等的，但语义上「我处理掉了」应该体现出来）。
+    pub(super) fn take_exit_request(&mut self) -> bool {
+        std::mem::take(&mut self.exit_requested)
     }
 
     /// 若排着换场请求，就现在换掉。返回 `true` = 场景已变。

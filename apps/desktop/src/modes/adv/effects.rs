@@ -525,8 +525,33 @@ impl Effects {
     /// 表现层用它作为「过渡结束」的**判据**，而不是只依赖驱动层给的 `ms`：
     /// 两者应该同时到，但如果渲染掉帧让 `Effects` 的时间轴落后，
     /// 以效果自身的状态为准才不会出现"脚本已经往下走、画面还在淡"的撕裂。
+    ///
+    /// # 🔴 必须排除「已经淡完」的遮罩
+    ///
+    /// [`Effects::tick`] 在淡出（`to == 255`）到点后**故意保留**那个遮罩：
+    /// 原版那个全屏矩形没有 `CloseGObj`，要等下一次 `\gFade` / `\gFlash`
+    /// 才关掉。所以「`overlay` 里有个 `Fade`」**不等于**「还在淡」。
+    ///
+    /// 曾经这里写的是 `matches!(self.overlay, Some(Overlay::Fade { .. }))`，
+    /// 于是桌面壳 `modes/adv/mod.rs` 的 `tick()` 里那个
+    /// `transition_left <= 0.0 && !fade_running()` 判据**永远不成立** ——
+    /// 只要遇到一次 `\gfade(0,0,0.5)`（淡出到黑），脚本就再也不自己往前走了，
+    /// 只能靠玩家按回车硬推。
+    ///
+    /// 实机现象：`--adv` 从新游戏起点启动后，日志停在
+    /// `[画面过渡] 脚本暂停 5000 ms` 之后一行不动，画面全黑。
+    /// 这正是 `0110.scn` 的第一条指令 `\gfade(0,0,0.5)` 造出来的。
+    ///
+    /// 判据改成「在淡 **且** 还没到点」：`elapsed < total`。
     pub fn fade_running(&self) -> bool {
-        matches!(self.overlay, Some(Overlay::Fade { .. }))
+        matches!(
+            self.overlay,
+            Some(Overlay::Fade {
+                elapsed,
+                total,
+                ..
+            }) if elapsed < total
+        )
     }
 }
 
@@ -759,6 +784,95 @@ mod tests {
         assert_eq!(fx.shake_offset(), (0, 0), "周期 100 ms，60 ms 时还不该换偏移");
         advance_time(&mut fx, 60.0);
         assert_ne!(fx.shake_offset(), (0, 0), "过了 100 ms 必须换过一次偏移");
+    }
+
+    /// 淡出**演完之后**不能再报 `fade_running() == true`。
+    ///
+    /// # 这条测试保护的是一个真实卡死
+    ///
+    /// `tick()` 在淡出（`to == 255`）到点后故意把遮罩留着（原版那个全屏矩形
+    /// 没有 `CloseGObj`）。曾经 `fade_running()` 只看「有没有 `Fade`」，
+    /// 于是淡出到黑之后它**永真**；桌面壳 `modes/adv/mod.rs::tick()` 里
+    ///
+    /// ```text
+    /// if self.transition_left <= 0.0 && !self.effects.fade_running() {
+    ///     self.transition_pending = false; self.advance();
+    /// }
+    /// ```
+    ///
+    /// 这个判据就再也不成立 ⇒ **脚本停下，只能靠玩家按回车硬推**。
+    /// 实机现象：`--adv` 一进 `0110.scn`（第一条指令就是 `\gfade(0,0,0.5)`）
+    /// 画面全黑、日志不再增长。
+    ///
+    /// 断言分三段，缺一不可：
+    /// 1. 淡出**过程中**必须报 `true`（否则过渡等待形同虚设）
+    /// 2. 淡出**到点后**必须报 `false`（否则就是上面那个卡死）
+    /// 3. 遮罩**仍然存在**（原版行为，不能为了修 bug 把它删掉）
+    #[test]
+    fn fade_running_is_false_once_fade_out_reaches_its_end() {
+        let mut fx = Effects::new();
+        fx.apply(Command::Fade {
+            fade_in: false,
+            color: 0,
+            ms: 1000,
+        });
+
+        // ① 淡出过程中：真的在淡
+        advance_time(&mut fx, 500.0);
+        assert!(
+            fx.fade_running(),
+            "淡出走到一半必须报「还在淡」，否则过渡等待没有意义"
+        );
+
+        // ② 淡出到点：不能再报「还在淡」
+        advance_time(&mut fx, 600.0);
+        assert!(
+            !fx.fade_running(),
+            "淡出已经到点（alpha 255），不该再阻塞脚本 —— \
+             否则 `modes/adv` 的过渡判据永真，脚本永远不自己往下走"
+        );
+
+        // ③ 遮罩仍在（这是原版行为，不是 bug）
+        assert_eq!(
+            fx.overlay().map(|(_, a, _)| a),
+            Some(255),
+            "淡出到点后遮罩要保留在整片不透明（原版不 CloseGObj）"
+        );
+    }
+
+    /// 淡入到点后遮罩被**移除**，`fade_running()` 自然为 `false`。
+    ///
+    /// 与上一条配对：淡入是「消失」，淡出是「留着」—— 两条路都不能让
+    /// `fade_running()` 永真。
+    #[test]
+    fn fade_running_is_false_after_fade_in_completes() {
+        let mut fx = Effects::new();
+        fx.apply(Command::Fade {
+            fade_in: true,
+            color: 0,
+            ms: 500,
+        });
+        advance_time(&mut fx, 600.0);
+        assert!(!fx.fade_running(), "淡入到点后不该还在淡");
+        assert_eq!(fx.overlay(), None, "淡入到点应当移除遮罩");
+    }
+
+    /// `\gFlash` 不阻塞脚本 —— `fade_running()` 不能被闪屏点亮。
+    ///
+    /// 依据：只有 `\gFade` 的 handler 返回非 0 让 `sub_421D00` 停止取指；
+    /// `\gFlash` 是异步的（见 [`Effects::fade_running`] 的文档）。
+    #[test]
+    fn flash_does_not_count_as_blocking_fade() {
+        let mut fx = Effects::new();
+        fx.apply(Command::Flash {
+            color: 0,
+            count: 2,
+            arg2: None,
+        });
+        assert!(
+            !fx.fade_running(),
+            "闪屏是异步的，不该让脚本停住等它"
+        );
     }
 
     #[test]
