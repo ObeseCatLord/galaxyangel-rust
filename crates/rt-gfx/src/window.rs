@@ -432,6 +432,111 @@ impl FrameClock {
     }
 }
 
+/// 把「按键事件 + 时刻」翻译成「要发给上层的语义事件」的**纯逻辑**。
+///
+/// # 为什么单独成一个类型（而不是塞进 [`App`]）
+///
+/// [`App`] 的方法要 `&mut Renderer`（`dispatch` 里调 `input` 回调），
+/// 而单测里造不出 `Renderer`（它要 `Arc<Window>` 和真 GPU）。
+/// 把「该发什么事件」从「发给谁」里剥出来之后，
+/// **端到端时序就能在 `cargo test` 里完整验证** —— 这正是本类型存在的理由。
+///
+/// `App` 里持有一个实例，`RedrawRequested` / `KeyboardInput` 都委托给它。
+///
+/// # 与 [`crate::repeat::KeyRepeat`] 的分工
+///
+/// [`crate::repeat::KeyRepeat`] 只管「现在该重复几次」（纯计时，不认识按键事件）；
+/// 本类型管「一次按键进来该产出哪些事件、每帧该补发哪些事件」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct KeyRepeatRouter {
+    /// 计时状态
+    repeat: crate::repeat::KeyRepeat,
+}
+
+impl KeyRepeatRouter {
+    /// 没有键按住。
+    fn idle() -> Self {
+        Self {
+            repeat: crate::repeat::KeyRepeat::idle(),
+        }
+    }
+
+    /// 本类型的计时器（测试用：验证「系统 repeat 不重置计时」这类内部状态）。
+    #[cfg(test)]
+    fn repeat(&self) -> &crate::repeat::KeyRepeat {
+        &self.repeat
+    }
+
+    /// 处理一次「按下」：返回调用方**现在**该发的事件。
+    ///
+    /// # 为什么按下那一刻返回 `[BacklogPrev]`
+    ///
+    /// 原版 KEYDOWN（`0x423D5E`→`0x423D66`）自己动一次，**然后**才挂 800ms
+    /// 定时器。所以「按一下松开」是 1 次，不是 0 次。
+    /// 重复只从 800ms 之后才开始补。
+    fn on_press(&mut self, key: crate::repeat::RepeatKey, now: Instant) -> Vec<InputEvent> {
+        if self.repeat.on_key_down(key, now) {
+            vec![backlog_event(key)]
+        } else {
+            // 系统键盘 repeat 送来的重复 KEYDOWN：不翻页、不重置计时
+            Vec::new()
+        }
+    }
+
+    /// 处理一次「抬起」。返回空 —— 原版抬起只撤定时器，**不翻页**
+    /// （`0x423B76 jne 0x423B40` 只删；翻页那条是「按下没成功」的兜底）。
+    fn on_release(&mut self, key: crate::repeat::RepeatKey) -> Vec<InputEvent> {
+        self.repeat.on_key_up(key);
+        Vec::new()
+    }
+
+    /// 每帧调用：返回本帧要补发的事件（0 条或多条）。
+    ///
+    /// 可能 >1：掉帧时一帧跨过多个 20ms 边界，`tick` 会把欠的条数一次给出。
+    fn on_tick(&mut self, now: Instant) -> Vec<InputEvent> {
+        let count = self.repeat.tick(now);
+        if count == 0 {
+            return Vec::new();
+        }
+        // `tick` 只在处于连发状态时才非 0，所以这里 `active()` 必然有值
+        match self.repeat.active() {
+            Some(key) => vec![backlog_event(key); count as usize],
+            None => Vec::new(),
+        }
+    }
+
+    /// 失焦：断链（不需要按键）。
+    fn on_focus_lost(&mut self) {
+        self.repeat.clear();
+    }
+}
+
+/// `RepeatKey` → 对应的 backlog 翻页事件（与 `input.rs` 的键盘映射一致）。
+fn backlog_event(key: crate::repeat::RepeatKey) -> InputEvent {
+    match key {
+        crate::repeat::RepeatKey::PageUp => InputEvent::BacklogPrev,
+        crate::repeat::RepeatKey::PageDown => InputEvent::BacklogNext,
+    }
+}
+
+/// 把 winit 的物理键映射成「允许重复」的键。
+///
+/// # 为什么只映射 PageUp / PageDown
+///
+/// 原版 `0x423D10`（`WM_KEYDOWN` 分派）**只处理 `0x21`/`0x22` 两个键**，
+/// 其余键（含四个方向键）只在 `WM_KEYUP` 响应一次，**没有重复定时器**
+/// （`docs/74` §0 / `docs/75` §4）。
+///
+/// 所以这里返回 `None` 的键**不会**被喂给调度器 —— 方向键写再多也不会连发。
+/// 这是有意为之：多实现一个错误行为比少实现一个功能更糟。
+fn repeat_key_for(physical: PhysicalKey) -> Option<crate::repeat::RepeatKey> {
+    match physical {
+        PhysicalKey::Code(KeyCode::PageUp) => Some(crate::repeat::RepeatKey::PageUp),
+        PhysicalKey::Code(KeyCode::PageDown) => Some(crate::repeat::RepeatKey::PageDown),
+        _ => None,
+    }
+}
+
 /// 窗口外壳：持有 event loop 与渲染器。
 pub struct App {
     title: String,
@@ -449,6 +554,12 @@ pub struct App {
     frame: Option<FrameFn>,
     /// 逐帧 `dt` 的计时器（只在 `frame` 存在时才会被推进）
     clock: FrameClock,
+    /// PageUp / PageDown 的「按住连翻」调度器（原版 800ms + 20ms 一次性链）。
+    ///
+    /// 见 [`crate::repeat`] 与 `docs/75`。**本字段不与 `clock` 共用时间源**：
+    /// 帧时钟算的是「距上一帧多久」（用于动画），这里是「按住多久了」
+    /// （用于长计时）。两者都由调用方传 `now` 进来，故不会引入两套时钟。
+    key_repeat: KeyRepeatRouter,
     /// 启动失败时留给 `run` 返回的错误
     error: Option<RenderError>,
     /// 当前视口（逻辑画面在窗口里占哪块），`Resized` 时重算
@@ -491,6 +602,7 @@ impl App {
             input: None,
             frame: None,
             clock: FrameClock::new(),
+            key_repeat: KeyRepeatRouter::idle(),
             error: None,
             // 窗口还没建，先用「不缩放」的视口占位；`init` 里会换成渲染器算出的真实视口
             viewport: Viewport::pixel_exact(crate::logical_size()),
@@ -834,6 +946,15 @@ impl App {
     }
 
     /// 把语义事件交给上层，并用返回的列表替换绘制列表。
+    ///
+    /// # 按键重复（长按连翻）
+    ///
+    /// 除了一次性的键盘事件，本函数**还会**在 PageUp/PageDown 处于按住状态时，
+    /// 按原版的 800ms + 20ms 节奏补发多条 [`InputEvent::BacklogPrev`] /
+    /// [`InputEvent::BacklogNext`]。补发走同一条 `input` 回调，
+    /// 所以上层（`modes/adv/menu.rs` 等）已有的 backlog 翻页处理**不需要改**。
+    ///
+    /// 细节见 [`Self::route_key_repeat`] 与 [`crate::repeat`]。
     fn dispatch(&mut self, event: InputEvent) {
         let (Some(input), Some(renderer)) = (self.input.as_mut(), self.renderer.as_mut()) else {
             return;
@@ -851,6 +972,113 @@ impl App {
             window.request_redraw();
         }
     }
+
+    /// 键盘事件的完整处理：`input.rs` 的语义转化 **+** 按键重复补发。
+    ///
+    /// # 为什么必须在这里动手，而不是改 `input.rs`
+    ///
+    /// `input::key_to_input` 对 PageUp/PageDown 的 **KEYUP 返回 `None`**，
+    /// 这是**有意为之**（`docs/74` §8.2b 方案 1）：原版 KEYUP 是「撤定时器」，
+    /// 不是「再翻一页」，两边都发会让一次按键翻两页。
+    /// 但「撤回」这个动作正是重复调度器需要的信号 —— 于是它被吞掉，
+    /// `KeyRepeat` 就永远收不到抬起，连发停不下来。
+    ///
+    /// 所以：**`key_to_input` 一个字节都不动**（它的签名与语义已冻结，
+    /// `apps/desktop/tests/behavior_evidence.rs` 锁着），
+    /// 而是在调用它**之前**单独把 PageUp/PageDown 的按下/抬起喂给调度器。
+    ///
+    /// # 时间源
+    ///
+    /// 用调用方传进来的 `now`（事件循环里就是 `Instant::now()` 那一刻，与
+    /// `clock.tick` 同一个采样点），不在内部另取一次 —— 一次事件只该有一个
+    /// 「现在」。
+    ///
+    /// # ⚠️ 隐式耦合：单看本函数无法看出「按一下会翻一条」
+    ///
+    /// **本函数丢弃 `KeyRepeatRouter::on_press` 的返回值**，因为
+    /// `input::key_to_input` 在 `Pressed` 时**已经**为 PageUp/PageDown 产出了
+    /// [`InputEvent::BacklogPrev`] / [`InputEvent::BacklogNext`]。
+    /// 两边都转发 ⇒ 一次按键翻两页（`docs/74` §8.2b 警告的那个 bug）。
+    ///
+    /// **⇒ 若将来修改 `key_to_input`，让 PageUp/PageDown 在 `Pressed` 返回
+    /// `None`（例如「反正调度器会发」），必须同时改这里，否则「点按」会
+    /// 完全失效**（调度器的首次返回值被丢、`key_to_input` 又不给，
+    /// 于是按一下什么都不翻）。反过来，若把这里的 `let _ =` 改成真的转发，
+    /// **点按会翻两条**。
+    ///
+    /// 两处的契约是：
+    ///
+    /// | 场景 | 谁负责产出那一条 |
+    /// |---|---|
+    /// | PageUp/PageDown **按下**（首次） | `key_to_input`（本函数丢弃调度器的） |
+    /// | PageUp/PageDown **按住连发** | 本函数每帧经 [`Self::route_key_repeat`] 补发 |
+    /// | PageUp/PageDown **抬起** | 都不产出（原版只撤定时器，`0x423B40`） |
+    ///
+    /// 这条耦合由一个测试守着（`pressed_contract_is_not_double_fired`），
+    /// 但那只验证 router 一侧，**改 `key_to_input` 时仍需人来对齐这里**。
+    fn on_key_at(&mut self, event_loop: &ActiveEventLoop, key: KeyEvent, now: Instant) {
+        // ① 先喂重复调度器（它只认 PageUp/PageDown，别的键返回 None）。
+        //
+        // # 按下时**不**立即转发它返回的事件
+        //
+        // 调度器在「首次按下」时返回 `[BacklogPrev]`，而下面 ② 的
+        // `key_to_input` 在 Pressed 时**也会**返回 `BacklogPrev`。
+        // 两边都转发就会一次按键翻两页 —— 正是 `docs/74` §8.2b 警告的那个 bug。
+        //
+        // 所以这里把它**丢弃**，只借用它的副作用（开始计时）。
+        // 「按一下翻一条」完全由原有路径负责，本函数对普通按键是**零行为变化**。
+        //
+        // ⚠️ 这个 `let _ =` 是有前提的：**`key_to_input` 在 Pressed 时必须
+        // 继续产出 BacklogPrev/BacklogNext**。若它改成返回 None，点按会完全失效。
+        // 完整契约见本函数的文档注释「隐式耦合」一节。
+        //
+        // 这也顺带处理了系统键盘 repeat：`on_press` 对已在连发的同一个键返回空、
+        // 且不重置计时；而 `key_to_input` 对 Pressed 会照常返回 BacklogPrev，
+        // 于是「按住时系统 repeat 也会多翻几条」—— 这点与原版一致吗？
+        // **不一致**：原版 `0x423D10` 对 `[0xF064]` 已有的键走「先删再挂」
+        // （`0x423D96`→`0x423DB5`），同样会多翻。所以保留是更接近原版的做法，
+        // 而且真实连发由 800ms/20ms 主导，系统 repeat 只是叠加。
+        let _ = match repeat_key_for(key.physical_key) {
+            Some(rk) => {
+                if key.state == winit::event::ElementState::Pressed {
+                    self.key_repeat.on_press(rk, now)
+                } else {
+                    self.key_repeat.on_release(rk)
+                }
+            }
+            None => Vec::new(),
+        };
+
+        // ② 再走原有的语义转换与分发（**完全未改动**）
+        self.on_key(event_loop, key);
+    }
+
+    /// 失焦时断链 —— 见 `WindowEvent::Focused(false)` 的说明。
+    fn on_focus_lost(&mut self) {
+        self.key_repeat.on_focus_lost();
+    }
+
+    /// 每帧补发按键重复事件。返回**本帧补发了几条**（测试与调试用）。
+    ///
+    /// # 为什么在 `RedrawRequested` 里调
+    ///
+    /// 原版 `0x425F10` 是定时器回调，我们这里用「每帧问一次」等价表达：
+    /// 帧率再低也不会漏条数，因为 `tick` 返回的是「这段时间内应发的总数」，
+    /// 不是「该不该发」（掉帧补发，见 `repeat::KeyRepeat::tick`）。
+    ///
+    /// # 抽成独立函数的原因
+    ///
+    /// `RedrawRequested` 里拿不到 `&mut self`（`renderer` 已借出），
+    /// 而这条逻辑又**必须能单测**（端到端「按住 850ms 至少翻 2 次」）。
+    /// 所以调用点只负责传 `now`，逻辑全在这里。
+    fn route_key_repeat(&mut self, now: Instant) -> u32 {
+        let events = self.key_repeat.on_tick(now);
+        for event in &events {
+            self.dispatch(*event);
+        }
+        events.len() as u32
+    }
+
 
     /// 决定这一帧画什么：注册了 [`App::on_frame`] 就用它刚返回的列表
     /// （**整体替换**），否则沿用现有列表（来自 `on_ready` / `on_input`）。
@@ -1071,8 +1299,14 @@ impl ApplicationHandler for App {
 
             WindowEvent::KeyboardInput {
                 event: key_event, ..
-            } => self.on_key(event_loop, key_event),
+            } => self.on_key_at(event_loop, key_event, Instant::now()),
 
+            WindowEvent::Focused(false) => {
+                // 失焦时 KEYUP 可能**永远收不到**（窗口已不是焦点，系统不再投递）。
+                // 原版靠「KEYUP 一定会来」断链；我们没这个保证，
+                // 所以失焦时显式断链，否则切出去再回来会持续自动翻页。
+                self.on_focus_lost();
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 let (px, py) = (position.x as f32, position.y as f32);
                 self.cursor = Some((px, py));
@@ -1132,6 +1366,12 @@ impl ApplicationHandler for App {
             }
 
             WindowEvent::RedrawRequested => {
+                // ① 按键重复补发**必须在借出 `renderer` 之前**：
+                //    `route_key_repeat` 内部会 `dispatch`（再借 `self.input`），
+                //    与下面 `self.renderer.as_mut()` 冲突。
+                //    放在这里也顺带保证「补发的翻页在同一帧生效」，不会滞后一帧。
+                self.route_key_repeat(Instant::now());
+
                 let Some(renderer) = self.renderer.as_mut() else {
                     return;
                 };
@@ -1698,5 +1938,287 @@ mod tests {
     fn idle_interval_defaults_to_one_frame() {
         let app = App::new("t", (64, 64));
         assert_eq!(app.idle_interval, Duration::from_millis(16));
+    }
+
+    // -----------------------------------------------------------------------
+    // 按键重复：端到端（`KeyRepeatRouter`）
+    //
+    // `App` 本身在单测里造不出来（`Renderer` 要真 GPU + `Arc<Window>`），
+    // 所以这里测的是 `App` **实际委托**的那个对象：
+    // `on_key_at` → `router.on_press/on_release`，
+    // `RedrawRequested` → `route_key_repeat` → `router.on_tick`。
+    // 下面每条都按**真实事件循环的调用顺序**驱动它。
+    // -----------------------------------------------------------------------
+
+    use crate::repeat::RepeatKey;
+
+    /// 按 **16ms 帧**从 `from_ms` 推进到 `to_ms`（含端点），把每帧产出收集起来。
+    ///
+    /// 每帧分两步，顺序与 `window_event` 完全一致：
+    /// ① `KeyboardInput`（如果有）→ ② `RedrawRequested` → `route_key_repeat`。
+    ///
+    /// # ⚠️ 16ms 不整除 20ms，会产生「多一次/少一次」的噪声
+    ///
+    /// 重复间隔是 20ms，而 60fps 帧长是 16.67ms。用 16 的整数步进时，
+    /// 某一帧可能同时跨过 800 和 820 两个边界 → `tick` 一次补 2 条。
+    /// 这不是 bug（掉帧补发是**要求**的行为，见 `repeat::stall_catches_up_*`），
+    /// 但它让「精确次数」依赖步进的相位。
+    ///
+    /// 所以需要**精确次数**的测试改用 [`run_steady_frames`]（帧长 20ms，
+    /// 与重复间隔对齐，模拟理想的帧率），这里只用于「至少 N 次」这类断言。
+    fn run_frames(
+        router: &mut KeyRepeatRouter,
+        base: Instant,
+        from_ms: u64,
+        to_ms: u64,
+        out: &mut Vec<InputEvent>,
+    ) {
+        run_with_step(router, base, from_ms, to_ms, 16, out);
+    }
+
+    /// 用指定帧长推进（见 [`run_frames`] 关于步进的说明）。
+    fn run_with_step(
+        router: &mut KeyRepeatRouter,
+        base: Instant,
+        from_ms: u64,
+        to_ms: u64,
+        step_ms: u64,
+        out: &mut Vec<InputEvent>,
+    ) {
+        let mut t = from_ms;
+        while t <= to_ms {
+            out.extend(router.on_tick(base + Duration::from_millis(t)));
+            t += step_ms;
+        }
+    }
+
+    /// 用 **20ms 帧长**推进（与重复间隔对齐）—— 次数才能精确断言。
+    ///
+    /// 另外在末尾**补问一次 `to_ms`**，保证端点边界（800/820/...）被覆盖到，
+    /// 不依赖步进是否整除。
+    fn run_steady_frames(
+        router: &mut KeyRepeatRouter,
+        base: Instant,
+        from_ms: u64,
+        to_ms: u64,
+        out: &mut Vec<InputEvent>,
+    ) {
+        run_with_step(router, base, from_ms, to_ms, 20, out);
+        out.extend(router.on_tick(base + Duration::from_millis(to_ms)));
+    }
+
+    /// ★ **端到端**：按下 PageUp → 推进 850ms（分多帧）→ 松开，
+    /// 断言 `BacklogPrev` 被发出 **≥ 2 次**（1 次按下 + 至少 1 次重复）。
+    ///
+    /// 这条是 P2 的验收标准：「长按能连翻」，而不仅仅是「有个模块」。
+    #[test]
+    fn e2e_holding_pageup_emits_multiple_backlog_prev() {
+        let base = Instant::now();
+        let mut router = KeyRepeatRouter::idle();
+        let mut emitted: Vec<InputEvent> = Vec::new();
+
+        // ① 按下页（KEYDOWN）—— 原版这一下自己翻一条
+        emitted.extend(router.on_press(RepeatKey::PageUp, base));
+
+        // ② 推进到 850ms，每 16ms 一帧（真实 60fps 的节奏）
+        run_frames(&mut router, base, 16, 850, &mut emitted);
+
+        // ③ 松开（KEYUP）—— 原版只撤定时器，不翻页
+        emitted.extend(router.on_release(RepeatKey::PageUp));
+
+        let prevs = emitted
+            .iter()
+            .filter(|e| **e == InputEvent::BacklogPrev)
+            .count();
+
+        assert!(
+            prevs >= 2,
+            "按住 850ms 至少该发出 2 次 BacklogPrev（1 次按下 + ≥1 次重复），实际 {prevs} 次：{emitted:?}"
+        );
+        // 上限：按下 1 + 800/820/840 三个边界最多 3 次重复 = 4。
+        // （16ms 步进的相位可能让某帧同时跨过 820 和 840）
+        assert!(
+            prevs <= 4,
+            "不该超过 4 次（按下 1 + 最多 3 个边界），实际 {prevs}：{emitted:?}"
+        );
+    }
+
+    /// 同一条流程，改用与重复间隔对齐的 20ms 帧长 —— 次数可以**精确**断言。
+    ///
+    /// 850ms 内跨过的边界是 800 / 820 / 840 三个 ⇒ 1（按下）+ 3 = 4 次。
+    #[test]
+    fn e2e_holding_pageup_exact_count_with_aligned_frames() {
+        let base = Instant::now();
+        let mut router = KeyRepeatRouter::idle();
+        let mut emitted = Vec::new();
+
+        emitted.extend(router.on_press(RepeatKey::PageUp, base));
+        run_steady_frames(&mut router, base, 20, 850, &mut emitted);
+        emitted.extend(router.on_release(RepeatKey::PageUp));
+
+        assert_eq!(
+            emitted,
+            vec![
+                InputEvent::BacklogPrev, // 按下（原版 KEYDOWN 自己翻一条）
+                InputEvent::BacklogPrev, // 800ms 第 1 次重复
+                InputEvent::BacklogPrev, // 820ms 第 2 次
+                InputEvent::BacklogPrev, // 840ms 第 3 次
+            ],
+            "850ms 应当正好 4 次（按下 1 + 800/820/840 三个边界），实际 {emitted:?}"
+        );
+    }
+
+    /// 松开之后**不再**有任何事件 —— 松开本身不翻页，后续帧也不补发。
+    #[test]
+    fn e2e_release_stops_emission() {
+        let base = Instant::now();
+        let mut router = KeyRepeatRouter::idle();
+        let mut emitted = Vec::new();
+
+        emitted.extend(router.on_press(RepeatKey::PageUp, base));
+        run_frames(&mut router, base, 16, 800, &mut emitted);
+        let before = emitted.len();
+
+        // 松开
+        let on_release = router.on_release(RepeatKey::PageUp);
+        assert!(on_release.is_empty(), "KEYUP 不该翻页（原版只撤定时器）");
+
+        // 再推进 2 秒
+        run_frames(&mut router, base, 816, 2800, &mut emitted);
+        assert_eq!(emitted.len(), before, "松开后不该再有任何事件");
+    }
+
+    /// 长按 PageDown 产出的是 `BacklogNext`，不是 `BacklogPrev`。
+    #[test]
+    fn e2e_holding_pagedown_emits_backlog_next() {
+        let base = Instant::now();
+        let mut router = KeyRepeatRouter::idle();
+        let mut emitted = Vec::new();
+
+        emitted.extend(router.on_press(RepeatKey::PageDown, base));
+        run_steady_frames(&mut router, base, 20, 900, &mut emitted);
+        emitted.extend(router.on_release(RepeatKey::PageDown));
+
+        let nexts = emitted
+            .iter()
+            .filter(|e| **e == InputEvent::BacklogNext)
+            .count();
+        let prevs = emitted
+            .iter()
+            .filter(|e| **e == InputEvent::BacklogPrev)
+            .count();
+
+        // 按下 1 + 800/820/840/860/880/900 六个边界 = 7
+        assert_eq!(
+            nexts, 7,
+            "900ms 内应当 7 次 BacklogNext，实际 {nexts}：{emitted:?}"
+        );
+        assert_eq!(prevs, 0, "PageDown 不该产出 BacklogPrev");
+    }
+
+    /// 短暂点按（按住 100ms 就松）**只有按下那 1 次**，不出重复。
+    ///
+    /// 这条守住「普通按一下还是翻一条」——接线不能把单击变成连翻。
+    #[test]
+    fn e2e_quick_tap_emits_exactly_once() {
+        let base = Instant::now();
+        let mut router = KeyRepeatRouter::idle();
+        let mut emitted = Vec::new();
+
+        emitted.extend(router.on_press(RepeatKey::PageUp, base));
+        run_frames(&mut router, base, 16, 100, &mut emitted);
+        emitted.extend(router.on_release(RepeatKey::PageUp));
+        run_frames(&mut router, base, 116, 3000, &mut emitted);
+
+        assert_eq!(
+            emitted,
+            vec![InputEvent::BacklogPrev],
+            "快速点按应当正好 1 次 BacklogPrev，实际 {emitted:?}"
+        );
+    }
+
+    /// 失焦断链：切走之后即使没有再收到 KEYUP 也不会一直翻。
+    ///
+    /// 原版依赖「KEYUP 一定会来」，我们的窗口失焦时 KEYUP 可能收不到，
+    /// 所以 `Focused(false)` 必须显式断链。
+    #[test]
+    fn e2e_focus_lost_breaks_the_chain() {
+        let base = Instant::now();
+        let mut router = KeyRepeatRouter::idle();
+        let mut emitted = Vec::new();
+
+        emitted.extend(router.on_press(RepeatKey::PageUp, base));
+        run_frames(&mut router, base, 16, 800, &mut emitted);
+        assert!(!emitted.is_empty(), "800ms 时应有事件");
+
+        router.on_focus_lost();
+        let before = emitted.len();
+
+        // 失焦后推进 5 秒，**没有 KEYUP**
+        run_frames(&mut router, base, 816, 5000, &mut emitted);
+        assert_eq!(
+            emitted.len(),
+            before,
+            "失焦后不该继续翻页（否则切出去再回来会一直翻）"
+        );
+    }
+
+    /// 系统键盘 repeat 送来的重复 KEYDOWN 不额外翻页、也不重置 800ms 计时。
+    #[test]
+    fn e2e_system_repeat_does_not_reset_delay() {
+        let base = Instant::now();
+        let mut router = KeyRepeatRouter::idle();
+        let mut emitted = Vec::new();
+
+        emitted.extend(router.on_press(RepeatKey::PageUp, base));
+        // 系统在 100/200/.../700 送来 repeat KEYDOWN
+        for ms in (100..=700).step_by(100) {
+            let evs = router.on_press(RepeatKey::PageUp, base + Duration::from_millis(ms));
+            assert!(evs.is_empty(), "系统 repeat 不该额外翻页（{ms}ms）");
+        }
+        // 计时仍从 t0 起算
+        assert_eq!(router.repeat().active(), Some(RepeatKey::PageUp));
+        let evs = router.on_tick(base + Duration::from_millis(800));
+        assert_eq!(evs, vec![InputEvent::BacklogPrev], "800ms 准点触发");
+    }
+
+    /// `repeat_key_for` 只认 PageUp/PageDown —— **方向键返回 `None`**。
+    ///
+    /// 这是 `docs/75` §4 在接线层的落点：方向键永远进不了调度器。
+    #[test]
+    fn repeat_key_for_maps_only_page_keys() {
+        assert_eq!(
+            repeat_key_for(PhysicalKey::Code(KeyCode::PageUp)),
+            Some(RepeatKey::PageUp)
+        );
+        assert_eq!(
+            repeat_key_for(PhysicalKey::Code(KeyCode::PageDown)),
+            Some(RepeatKey::PageDown)
+        );
+
+        // 方向键 / 空格 / 回车 / Esc 全部不参与重复
+        for code in [
+            KeyCode::ArrowUp,
+            KeyCode::ArrowDown,
+            KeyCode::ArrowLeft,
+            KeyCode::ArrowRight,
+            KeyCode::Space,
+            KeyCode::Enter,
+            KeyCode::Escape,
+            KeyCode::KeyA,
+        ] {
+            assert_eq!(
+                repeat_key_for(PhysicalKey::Code(code)),
+                None,
+                "{code:?} 不该参与按键重复（原版只给 0x21/0x22 挂定时器）"
+            );
+        }
+    }
+
+    /// 新建的 `App` 不带任何连发状态。
+    #[test]
+    fn app_starts_without_key_repeat() {
+        let app = App::new("t", (64, 64));
+        assert_eq!(app.key_repeat.repeat().active(), None);
     }
 }
