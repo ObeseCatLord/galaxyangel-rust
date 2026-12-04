@@ -500,3 +500,83 @@ test resource_index::tests::entry_type_table_matches_disassembly ... FAILED
 我已按 Lead 要求，这条会在 `docs/01` 由 Lead 登记。
 本节 §2.2 保留了完整的犯错过程，供以后遇到同类结构时对照。
 
+
+---
+
+## 十、实现边界：`ENTRY` 目前只观测，不路由
+
+> 由 `evidence-gate`（台账 owner）应 Lead 要求写入。
+> 本节记录**一个将来会变成行为的观测点**，属于「边界声明」，不是「行为登记」。
+
+### 10.1 当前事实：`ENTRY` 不参与任何控制流
+
+方案 C（§九）实现后，`ENTRY` 被真的读了一次，但**只流向日志**。三条判据：
+
+**① 唯一调用点，且函数无返回值**
+
+```rust
+104|  report_entry_scene();
+106|  match cli.action {          // ← 分派在这里，与 ENTRY 无关
+107|      Action::Help => ...
+111|      Action::Adv  => ...
+```
+
+`fn report_entry_scene()` 的签名**没有 `-> T`**（`main.rs:144`）。
+它内部 3 个 `return`（`main.rs:155`、`:163`）都是**函数内早退**，不回传任何东西。
+调用之后控制流**必然**继续到 `match cli.action`。
+
+**② 生产代码里全部消费点都只流向 `println!`**
+
+全仓搜索 `entry_type` / `entry_raw`（`git ls-files '*.rs'`）：
+
+```text
+main.rs:161   index.entry_raw()    → 只作为 println 的 {raw:?} 参数
+main.rs:166   index.entry_type()   → 只用于 match 决定打印哪一句话
+其余全在 resource_index.rs 内部（定义处 / 文档注释 / #[cfg(test)] 测试）
+```
+
+**没有一个生产消费点拿它做分支决策。**
+
+**③ 分派依据是 CLI，不是数据**
+
+`cli.action` 由命令行参数解析决定，**在 `report_entry_scene()` 之前就已确定**。
+
+**⇒ 实验判据：删掉 `main.rs:104` 那一行调用，程序的画面跳转行为一字不变，
+只是少一行日志。**
+
+### 10.2 ⇒ 按 `docs/01` 的标准，**这不是玩家可见行为，不登记台账**
+
+台账（`apps/desktop/tests/behavior_evidence.rs` 的 `BEHAVIORS`）登记的是
+**玩家能看见的行为**。诊断输出不是行为，是观测手段。
+
+**不登记**，也不放进 `NON_BEHAVIOR_SITES` ——
+那个列表的语义是「扫描到了但确实不是行为」，
+而本节描述的是「**将来会变成行为**」，两者混在一起会让后来人分不清。
+
+### 10.3 🔴 转化点：实现方案 A 时必须登记
+
+一旦实现 §六 的**方案 A**（按 `ENTRY` 决定初始 director），
+`resource_index::entry_type_of` 那张 19 项表**立刻从「诊断表」变成「路由表」**：
+
+```text
+数据（ga_base.tbl 的 BASE/ENTRY 字符串） → entry_type_of → director type → 进哪个画面
+```
+
+**那时它是核心行为，必须登记：**
+
+- `location`：`apps/desktop/src/resource_index.rs:641`（`entry_type_of` 的 `TABLE`）
+- `evidence`：`docs/83` §二（`0x41B240` 的反汇编，17 条指令）
+- `what`：应写明「`ENTRY` 的值决定启动进入哪个 director」
+
+**这个转化点记录在此，不在台账代码里。**
+看见本节的人应知道：**现在的「不登记」是有意的，不是遗漏。**
+
+### 10.4 本节引用的可验证位置
+
+| 内容 | 位置 |
+|---|---|
+| 唯一调用点 | `apps/desktop/src/main.rs:104` |
+| 函数定义（无返回值） | `apps/desktop/src/main.rs:144` |
+| 日志用标签表（`u8 → &str`） | `apps/desktop/src/main.rs:183` |
+| 19 项路由表 | `apps/desktop/src/resource_index.rs:641` |
+| `ENTRY` 反汇编证据 | `docs/83` §二（本文件 `:80-196`） |
