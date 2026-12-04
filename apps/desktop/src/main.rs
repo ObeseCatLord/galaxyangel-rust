@@ -93,6 +93,11 @@ fn main() -> ExitCode {
         // 决定，所以新增调试功能不需要在这一层加 cfg。
         #[cfg(feature = "debug-tools")]
         Action::Debug(cmd) => modes::debug::run(cmd),
-        Action::Default => modes::plain::windowed(),
+        // 无参数启动 = 标题画面。这是**玩家的入口**，不是调试功能，
+        // 所以要留在发布构建里（`modes::title` / `modes::router` 因此不进 cfg）。
+        //
+        // 之前这里是 `plain::windowed()`，只画一张 `pawwin.t32` —— 一个没有
+        // 任何按钮的死画面，看起来像「游戏坏了」。
+        Action::Default => modes::title::windowed_title(None, None, false, None),
     }
 }

@@ -47,10 +47,6 @@ pub(crate) mod plain;
 // 发布构建（`--no-default-features`）里这些模块**一行都不编译**，所以
 // 「发布版是不是还带着调试代码」不是靠自觉，而是编译器保证的
 // （残留的引用会直接变成 unresolved 错误，见 main.rs 的分派处）。
-//
-// `router` 也在里面：它只被 `modes::title`（标题场景的路由表）和
-// `--debug route` 用，没有调试入口就没有调用者。把标题画面保留在发布版
-// 属于另一个任务，那时它会和 router 一起移出来 —— 这次改造不动这个边界。
 #[cfg(feature = "debug-tools")]
 pub(crate) mod debug;
 #[cfg(feature = "debug-tools")]
@@ -62,13 +58,18 @@ pub(crate) mod interactive;
 #[cfg(feature = "debug-tools")]
 pub(crate) mod play;
 #[cfg(feature = "debug-tools")]
-pub(crate) mod router;
-#[cfg(feature = "debug-tools")]
 pub(crate) mod sweep;
 #[cfg(feature = "debug-tools")]
-pub(crate) mod title;
-#[cfg(feature = "debug-tools")]
 pub(crate) mod ui;
+
+// 标题画面与它的路由表**不进 cfg**：玩家一启动就该看到标题菜单，
+// 那是游戏本体的入口，不是调试功能。调试旋钮（`--scene` / `--tick` /
+// `--play`）留在 `debug` 里，这里只保留「画标题 + 按按钮能跳」这条主路径。
+//
+// 曾经把它和 `router` 一起放进 debug-tools，结果是发布版无参数启动只画
+// 一张 `pawwin.t32`，看起来像「游戏坏了」。
+pub(crate) mod router;
+pub(crate) mod title;
 
 use crate::assets::LoadError;
 use crate::ui_layout::{self, DrawOrder, UiError, UiLoadReport};
