@@ -351,6 +351,40 @@ pub const ALLOWED: &[AllowEntry] = &[
                  已经把 `title.tbl` 交到手上，读一个 `BGM` 键就能拿到，\
                  现在却写死 —— 换 BGM 的 mod 会失效。",
     },
+    // ── 2026-12：`playable` 实现「跨文件跳转」时新增的 3 处 ──
+    //
+    // 三处都是**结构**，不是具体资源名，所以写死是对的：
+    // 原版引擎本身就是这么干的（`id-tbl` 代理在机器码里找到同一批串常量）。
+    AllowEntry {
+        literal: "{file}.scn",
+        kind: Kind::Template,
+        source: "引擎拼脚本名的模板。机器码 `0x41F0A0` 里 `push 0x4E3044`（`\"->\"`）\
+                 做 `strstr`，`push 4` 做 `strncpy` 取 4 字符，再拼 `0x4E303C`（`\".scn\"`）。\
+                 见 `docs/62` §P1。",
+        reason: "这是**文件扩展名模板**，不是具体剧本名。真正的文件名来自 `id.tbl` 的 \
+                 `FILENAME` 键，由 `scenario::ScenarioTable::by_code()` 查表得到 —— \
+                 调用点传进来的是 `file` 变量，不是字面量。\
+                 写死模板不会让人用错资源：`.scn` 是格式固定的后缀。",
+    },
+    AllowEntry {
+        literal: ".SCN",
+        kind: Kind::Extension,
+        source: "跨文件跳转时把 `->` 目标大小写归一化用的比较后缀。\
+                 `docs/62` §P1 记录引擎用 `_strnicmp`（大小写不敏感）比较，\
+                 所以这里需要一份大写形式。",
+        reason: "**扩展名**，不是资源名。它只参与「这个字符串是不是以 .scn 结尾」的判定，\
+                 不用于定位文件。永远不会因为写死它而打开错误的资源。",
+    },
+    AllowEntry {
+        literal: "id.tbl",
+        kind: Kind::Table,
+        source: "`docs/62` §Q1：剧本号 → 文件名的映射表。\
+                 机器码在 `sub_41C250` 里用 `SCE_ID` 取表、`ID_%04d` 拼段名、\
+                 `CODE`/`FILENAME` 取键（`0x41C301`/`0x41C35A`/`0x41C380`）。",
+        reason: "**表名本身**，不是表里的内容。表名是引擎约定的一部分（原版也是硬编码字符串常量），\
+                 它的内容（800 条 CODE→FILENAME）全部从表里读，一条都没写死。\
+                 若要支持变种引擎，改的是这一个常量，不是散落各处的文件名。",
+    },
 ];
 
 /// 允许 `source` 里**不点表名**的硬编码条目。

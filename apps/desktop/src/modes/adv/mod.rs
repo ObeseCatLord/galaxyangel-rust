@@ -71,6 +71,15 @@ mod portrait;
 // 给 `adv_driver` 用（那边把 `Action::Other` 解析成强类型排队），所以是
 // `pub(crate)` 而不是 `pub(super)`。
 pub(crate) mod rat_layer;
+// 剧本表 `id.tbl`：**`IDSxxxx` → `.scn` 文件名**的唯一来源。
+//
+// 两条路径都要它：
+//   1. 「新游戏」的起点（`ID_0001` → `0000.scn`）
+//   2. `>XXXX->IDSyyyy` 跨文件跳转时，`->` 右边那个键要落到哪个 `.scn`
+//
+// 必须 `pub(crate)`：`adv_driver` 在跨文件跳转时也要用它查文件名，
+// 而 `adv_driver` 在 crate 根，不在本模块下。
+pub(crate) mod scenario;
 
 use std::cell::RefCell;
 use std::process::ExitCode;
@@ -223,6 +232,10 @@ fn load_speaker_names() -> Option<SpeakerNames> {
 /// --script 41098DED      ← 同上，可省 0x
 /// ```
 fn pick_script(want: Option<&str>) -> Result<(u32, scn_parser::Script), String> {
+    // 调试退路：`id.tbl` 读不到时用它，保证画面还能开。
+    const FALLBACK_NAME: &str = "7080.scn";
+    const FALLBACK: u32 = 0x4109_8DED;
+
     if let Some(arg) = want {
         return match parse_script_arg(arg) {
             ScriptRef::Hash(hash) => {
@@ -244,16 +257,53 @@ fn pick_script(want: Option<&str>) -> Result<(u32, scn_parser::Script), String> 
             }
         };
     }
-    // 没有指定就挑一个**真有对白**的开场脚本。
+    // 没有指定就挑**新游戏的第一个脚本**。
     //
-    // 曾经用的 `0x3218_027A` 是坏默认值：那个脚本首屏就是 `End`，
-    // 一进去什么都不显示，很容易被误认为「渲染坏了」。
-    // `7080.scn`（`0x4109_8DED`）是剧场版序章的第一段，2 句对白后出 5 项选项，
-    // 是覆盖「台词 + 头像 + 名条 + 选项框」四层的最短脚本。
-    const FALLBACK_NAME: &str = "7080.scn";
-    const FALLBACK: u32 = 0x4109_8DED;
-    match load_script_by_name(FALLBACK_NAME) {
-        Ok(s) => Ok((FALLBACK, s)),
+    // # 从 `7080.scn` 改成 `0000.scn`：这才是玩家点「新游戏」会走的路
+    //
+    // 以前的默认值 `7080.scn`（hash `0x4109_8DED`）是**上一轮调试挑出来的**：
+    // 它「有对白 + 有选项」，适合验证四层渲染。但它是剧场版序章的中段，
+    // 不是剧情起点 —— 用它启动等于「从半截开始播」。
+    //
+    // 真正的起点由 `id.tbl` 决定（证据见 [`scenario::NEW_GAME_SCENARIO_NUMBER`]）：
+    //
+    // ```text
+    // 新游戏按钮 → 存档头 header[2] = 1 → "ID_0001"
+    //   → id.tbl[ID_0001].FILENAME = 0000.scn
+    // ```
+    //
+    // 所以这里查表拿文件名，而不是硬编码 `"0000.scn"` —— 见
+    // [`scenario::new_game_script`] 的注释（40 条剧本的文件名无法从编号推出来）。
+    //
+    // # 为什么保留 `7080.scn` 作为最后的退路
+    //
+    // `id.tbl` 读不到时（第三方资源被清、容器不全）不能直接失败：
+    // 画面还能开、能验证渲染。这时会**明确打印**「走的是退路」，
+    // 而不是让调用方以为自己在看新游戏开场。
+    let fallback = match scenario::ScenarioTable::load(&assets_source::Assets::open_default()?) {
+        Ok(table) => match scenario::new_game_script(&table) {
+            Some(entry) => {
+                println!(
+                    "新游戏起点：{} → {}（id.tbl[{}]）",
+                    entry.code, entry.filename, entry.section
+                );
+                entry.filename
+            }
+            None => {
+                eprintln!("id.tbl 里没有 ID_0001，退回调试脚本");
+                FALLBACK_NAME.to_owned()
+            }
+        },
+        Err(e) => {
+            eprintln!("{e}；无法确定新游戏起点，退回调试脚本");
+            FALLBACK_NAME.to_owned()
+        }
+    };
+    match load_script_by_name(&fallback) {
+        Ok(s) => {
+            let hash = nametable::filehash(&fallback);
+            Ok((hash, s))
+        }
         // 名字表不在（第三方资源被清掉了）→ 退回 hash
         Err(_) => {
             let s = load_script_by_hash(FALLBACK)?;
@@ -1186,13 +1236,40 @@ impl AdvScene {
             // 3D 场景对象的命中（`sub_434B00` 把对象世界坐标写进 `this+0x1E64`），
             // 那套东西我们没有。见 [`Self::cursor_hot_rects`]。
             //
-            // # 为什么不吃掉事件、`return`
+            // # 🔴 2026-12 暂停悬停态（用户实机反馈）
+
             //
-            // 指针移动与「推进台词」互不冲突：原版也是每条消息各自分发。
-            // 这里改完状态就落进 `match` 末尾，不做任何别的事。
+            // 用户玩原版后指出：**「原版悬停的时候也是普通态」**。
+            //
+            // 而我们的实现会让指针在 A 组按钮/选项框上变成 `f` 图（金菱形）。
+            // 如果用户是对的，这就是**我们编造了原版没有的视觉反馈** ——
+            // 与此前「Esc 被做成退出」「右键被映射成 Cancel」是同一类错误。
+            //
+            // # 为什么不是直接删掉
+
+            //
+            // `docs/55` 对 `f` 图的**存在性**有机器码证据（`push 5` 分支确实存在，
+            // 见 `0x4874F0`），所以它不是一个凭空捏造的东西。**存疑的是它到底会不会
+            // 在玩家实际玩的时候出现**：
+            //
+            // * 触发条件是 `+0x1E70`（`sub_434B30` 返回它并立刻清零），
+            //   但**谁把它置 1** 尚未查清
+            // * 如果 `sub_434B00` 只在极窄的条件下置位，那 `f` 图实际是**死代码**，
+            //   原版看起来就永远是普通态 —— 正好对应用户的观察
+            //
+            // 所以这里**冻结**悬停判定，而不是删除：代码、`HotRect`、
+            // `set_hover` 全部保留，只把「是否命中」恒定为 `false`。
+            // 查清之后改这一行即可恢复。
+            //
+            // 追踪项：`right-button` 代理正在逆向 `+0x1E70` 的写入条件。
             InputEvent::PointerMove { x, y } => {
                 self.mouse_pos = Some((x, y));
-                let hover = cursor::hits((x, y), &self.cursor_hot_rects());
+                // 🔴 冻结中：恒 `false` = 永远普通态，与原版观察一致。
+                //
+                // 证据查清后，把下面这行换回：
+                //     let hover = cursor::hits((x, y), &self.cursor_hot_rects());
+                let hover = false;
+                let _ = &self.cursor_hot_rects(); // 保留调用，防止函数变成死代码告警
                 // 只在真的换态时打一行 —— 指针每帧都动，无条件打会刷屏。
                 if self.cursor_state.set_hover(hover) {
                     println!(

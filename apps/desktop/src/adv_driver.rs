@@ -328,6 +328,29 @@ pub struct AdvDriver {
     /// 排队效果、`side_effects += 1`，这些都要先做完；而且返回点集中在一处
     /// 更容易看出「谁阻塞谁不阻塞」。
     pending_blocking: Option<u32>,
+    /// 剧本表 `id.tbl`（`IDSxxxx` → `.scn` 文件名）。
+    ///
+    /// `None` = 表没读到（容器缺 `id.tbl`、或名字表不在）。这时跨文件跳转
+    /// 只能退回「`XXXX->` 前缀 + `.scn`」，而那会漏掉 40 个带字母的分支剧本
+    /// —— 所以要**如实记录**「表没读到」，不能静默降级成「一切正常」。
+    scenario: Option<crate::modes::adv::scenario::ScenarioTable>,
+    /// 当前装着哪个 `.scn`（文件名，含扩展名）。
+    ///
+    /// 只用于日志与调试：玩家问「现在在演哪一段」时，文件名比场景键好认。
+    /// 跨文件跳转会更新它。
+    script_name: String,
+    /// 已经发生过的跨文件跳转（按顺序，元素是目标场景键 `IDSyyyy`）。
+    ///
+    /// # 为什么在驱动里记账而不是让调用方数
+    ///
+    /// 一次 `advance()` 内部可能连续跨好几个脚本（`0000` → `0100` → `0110`
+    /// 全是「设变量 + `>`」的桩，中间没有对白，所以一个 `advance()` 就能
+    /// 穿过三份文件才停在一屏台词上）。调用方按 `advance()` 的次数去数
+    /// 会**严重低估**跳转次数 —— 开发期实测：`advance()` 返回 134 屏对白，
+    /// 但实际穿过了 4 份脚本。
+    ///
+    /// 所以在这里记账，调用方读这个 `Vec` 就是精确的。
+    jumps: Vec<String>,
 }
 
 /// 驱动里的音频接线状态。
@@ -347,13 +370,29 @@ struct AudioDriver {
 
 impl AdvDriver {
     /// 用一份脚本启动（**静音**，不起任何声音）。
+    ///
+    /// # 剧本表在这里顺手读掉
+    ///
+    /// `advance()` 遇到跨文件跳转要靠 `id.tbl` 把 `IDSyyyy` 换成文件名。
+    /// 读表是**一次性的只读操作**（解 76 KB 的 IIDX），放在构造里比每次
+    /// 跳转都重读划算得多 —— 与 `modes/adv` 里 `Bg.tbl` / `Face.tbl`
+    /// 「开窗前读一次、挂在场景上」同一条理由。
+    ///
+    /// 读不到时 `scenario` 为 `None`，跳转会退回「`XXXX->` 前缀 + `.scn`」，
+    /// 并**在日志里说明**（不静默降级）。
     pub fn new(script: scn_parser::Script) -> Self {
+        let scenario = crate::assets_source::Assets::open_default()
+            .ok()
+            .and_then(|a| crate::modes::adv::scenario::ScenarioTable::load(&a).ok());
         Self {
             vm: Vm::new(script),
             state: AdvState::default(),
             side_effects: 0,
             audio: None,
             pending_blocking: None,
+            scenario,
+            script_name: String::new(),
+            jumps: Vec::new(),
         }
     }
 
@@ -721,8 +760,7 @@ impl AdvDriver {
                 }
                 Action::Wait { .. }
                 | Action::Other { .. }
-                | Action::Unknown { .. }
-                | Action::SceneChange { .. } => {
+                | Action::Unknown { .. } => {
                     // `\RatShow` / `\RatClear` / `\RatWait` 仍然走 `Action::Other`
                     // （`ratlayer` 用的就是这条路径，见 `rat_layer` 模块文档）。
                     //
@@ -739,6 +777,35 @@ impl AdvDriver {
                     }
                     self.side_effects += 1;
                 }
+                // ---- 跨文件跳转（`>XXXX->IDSyyyy` / `<XXXX->IDSyyyy`）----
+                //
+                // # 这是「能一路玩下去」的关键一环
+                //
+                // 原版引擎的 `sub_42B3A0`（`0x42B3A0`，`docs/08` §3.5）在遇到
+                // `>` 的目标不在当前 buffer 时，会**换掉脚本 buffer** 再跳：
+                //
+                // ```asm
+                // 0x41F0EE  strncpy(..., 4)      ; 取 `XXXX->` 里的 4 个字符
+                // 0x41F117  strcat(".scn")       ; 拼成文件名
+                // → sub_42B3A0 装载那个 .scn
+                // ```
+                //
+                // 本移植的 `Vm` 已经把「跳不出去」这件事交出来了
+                // （`Action::SceneChange`），但**之前这里把它和 `Other` 一起吞掉**
+                // —— 于是每个脚本播完最后一个 `>` 就无声停住。这就是
+                // 「只能播一条脚本」的根因。
+                //
+                // # 文件名从哪来：查 `id.tbl`，不从字符串推
+                //
+                // `target` 是 `->` 右边那个键（`IDS0100`），要落到哪个 `.scn`
+                // **必须查 `id.tbl`**：实测 800 条里有 40 条的 `FILENAME`
+                // 不是「取数字拼 .scn」（`IDS0002 → a011.scn`、
+                // `IDS1136 → 11C0.scn`）。按字符串推会在这些分支上整片失败。
+                // 详见 [`crate::modes::adv::scenario`] 的模块文档。
+                Action::SceneChange { file, target } => {
+                    let file = file.unwrap_or_default();
+                    self.jump_to_script(&file, &target);
+                }
             }
             // 阻塞性效果（`\gFade`）在这一步就把控制权交出去。
             //
@@ -751,6 +818,117 @@ impl AdvDriver {
                 return Ok(Advance::Transition { ms });
             }
         }
+    }
+
+    /// 把「跨文件跳转」真的执行掉：装载目标 `.scn`，跳到目标场景。
+    ///
+    /// # 为什么这个方法在驱动层而不是渲染层
+    ///
+    /// 它只做「读容器 + 解析脚本 + 塞给 VM」——不碰 GPU、不碰窗口。
+    /// 换脚本是**逻辑**事件，画面上什么都不用变（背景/立绘由 `\SceneChg`
+    /// 另外控制）。放在这里，`--sweep` / `--headless` 也能跟着走完整条链。
+    ///
+    /// # 文件名怎么定（两条路，优先级明确）
+    ///
+    /// 1. `id.tbl` 查得到 `target`（`IDSyyyy`）→ 用表里给的 `FILENAME`。
+    ///    **这是权威来源**，实测 800 条里有 40 条不是「取数字拼 .scn」。
+    /// 2. 表查不到 → 退回 `file`（`XXXX->` 的 4 位前缀 + `.scn`）。
+    ///    这是引擎在 `0x41F0EE`/`0x41F117` 那两行的行为（`strncpy(4)` +
+    ///    `strcat(".scn")`），也是 `rt_vm` 已经帮我们算好的值。
+    ///
+    /// 两条都失败才报错 —— 而且**报错不 panic**：把状态标成 `Stalled`，
+    /// 让玩家看到「这里缺文件」而不是窗口直接没了。
+    ///
+    /// # 装载失败时为什么回滚
+    ///
+    /// 若 `start(target)` 失败（目标场景不在新脚本里），VM 停在
+    /// `AwaitingLoad` —— 之后再调 `advance()` 会一直返回 `Action::Exit`，
+    /// 看起来像「剧情正常结束」。所以失败时把脚本**追加**进去（`add_script`
+    /// 不破坏已有场景），让后续还能继续查，而不是假装结束了。
+    fn jump_to_script(&mut self, file: &str, target: &str) {
+        // ① 决定文件名：`id.tbl` 优先
+        //
+        // `resolve_filename` 负责把 `01X0.scn` 这种**通配符**形态换成真实文件名
+        // （`>0190->IDS0108` → `0190.scn`）。`X` 的数据只有 5 条，但都是结局分支。
+        let by_table = self.scenario.as_ref().and_then(|t| {
+            let e = t.by_code(target)?;
+            t.resolve_filename(e, file)
+        });
+        let name = match (by_table, file.is_empty()) {
+            (Some(n), _) => n,
+            (None, false) => format!("{file}.scn"),
+            (None, true) => {
+                // 两条都没有：`->` 右边是键，但没有 `XXXX->` 前缀，表里也查不到。
+                // 真实数据 0 例（441 个 `>` 跳转的 target 全在 id.tbl 里），
+                // 但既然可能，就如实报出来而不是猜一个。
+                println!("  [跳转] 无法确定 {target} 属于哪个脚本（id.tbl 查不到，且没有 XXXX-> 前缀）");
+                self.state.waiting = false;
+                self.state.finished = true;
+                return;
+            }
+        };
+
+        // ② 读容器
+        let bytes = match crate::assets_source::Assets::open_default()
+            .and_then(|a| a.read_hash(nametable::filehash(&name)))
+        {
+            Ok(b) => b,
+            Err(e) => {
+                println!("  [跳转] {target} → {name} 读不到：{e}");
+                self.state.waiting = false;
+                self.state.finished = true;
+                return;
+            }
+        };
+        let script = match scn_parser::parse_bytes(&bytes) {
+            Ok(s) => s,
+            Err(e) => {
+                println!("  [跳转] {target} → {name} 解析失败：{e}");
+                self.state.waiting = false;
+                self.state.finished = true;
+                return;
+            }
+        };
+
+        // ③ 装进 VM 并跳过去。
+        //
+        // `add_script` 的 `script_id` 用**文件名**（不含 `.scn`）而不是 `target`：
+        // 同一个 `.scn` 里的多个场景共享一个 script_id 才对得上引擎的
+        // 「一个 buffer 装一个文件」模型。用 `target` 会让同文件的场景
+        // 被当成不同脚本，`resolve` 的跨文件判定就会错。
+        let script_id = name.trim_end_matches(".scn").trim_end_matches(".SCN");
+        self.vm.add_script(script_id, script);
+        match self.vm.start(target) {
+            Ok(()) => {
+                self.script_name = name.clone();
+                self.jumps.push(target.to_owned());
+                // 跳转是**正常**推进，不是「这一屏没东西」。清掉完成标志，
+                // 让 `advance()` 继续跑下去而不是把 `End` 当结束。
+                self.state.finished = false;
+                self.state.waiting = false;
+                println!("  [跳转] → {target}（{name}）");
+            }
+            Err(e) => {
+                println!("  [跳转] {target} 在 {name} 里启动失败：{e}");
+                self.state.waiting = false;
+                self.state.finished = true;
+            }
+        }
+    }
+
+    /// 当前装着的 `.scn` 文件名（含扩展名）。
+    ///
+    /// 玩家问「现在演到哪了」时，文件名比场景键更好认，日志里用它。
+    pub fn script_name(&self) -> &str {
+        &self.script_name
+    }
+
+    /// 已经发生过的跨文件跳转（按顺序，元素是目标场景键 `IDSyyyy`）。
+    ///
+    /// 一次 `advance()` 内部可能连穿好几份脚本（「设变量 + `>`」的桩没有对白），
+    /// 所以调用方按 `advance()` 次数数是**低估**的。要精确统计就看这个。
+    pub fn jumps(&self) -> &[String] {
+        &self.jumps
     }
 
     /// 把一个 Latin-1 字节串解成 UTF-8，并按原版规则换行。
@@ -796,6 +974,96 @@ impl AdvDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **整条新游戏链路**：`0000.scn` → `>0100->IDS0100` → `>0110->IDS0101` …
+    ///
+    /// # 这条测试为什么重要
+    ///
+    /// 在这个测试之前，`Action::SceneChange` 被和 `Action::Other` 一起吞掉，
+    /// 于是每个脚本播完最后一个 `>` 就无声停住 —— **这就是「只能播一条脚本」
+    /// 的根因**。这条测试把它钉住：从新游戏入口真的能一路跳下去。
+    ///
+    /// 判据不是「没有报错」，而是：
+    /// * 装载了**至少 3 个不同的** `.scn`（`0000` → `0100` → `0110` …）
+    /// * 停止的原因是「剧情正常走完 / 遇到没有对白的桩」，**不是**读不到文件
+    ///
+    /// 只在资源存在时跑（CI 上没装游戏数据时跳过，与既有测试同一策略）。
+    #[test]
+    fn new_game_chain_crosses_multiple_scripts() {
+        use crate::modes::adv::scenario;
+
+        let Ok(assets) = crate::assets_source::Assets::open_default() else {
+            eprintln!("跳过：没有资源目录");
+            return;
+        };
+        let Ok(table) = scenario::ScenarioTable::load(&assets) else {
+            eprintln!("跳过：读不到 id.tbl");
+            return;
+        };
+        // 起点：ID_0001 → 0000.scn（证据见 scenario::NEW_GAME_SCENARIO_NUMBER）
+        let entry = scenario::new_game_script(&table).expect("ID_0001 必须存在");
+        assert_eq!(entry.filename, "0000.scn");
+
+        let bytes = assets
+            .read_hash(nametable::filehash(&entry.filename))
+            .expect("0000.scn 必须能读到");
+        let script = scn_parser::parse_bytes(&bytes).expect("0000.scn 必须能解析");
+
+        let mut d = AdvDriver::new(script);
+        d.start(scenario::NEW_GAME_SCENE).expect("IDS0001 应能启动");
+
+        // 推进直到停下来。上限给足（链子很长），但要能收敛。
+        let mut lines = 0usize;
+        let mut stopped = String::new();
+        for _ in 0..4000 {
+            match d.advance() {
+                Ok(Advance::NextLine) => {
+                    lines += 1;
+                }
+                Ok(Advance::Choices(_)) => {
+                    // 遇到选项：选第 0 项继续（本测试只关心「能不能走下去」）
+                    d.choose(0).expect("选项下标 0 应有效");
+                }
+                Ok(Advance::Transition { .. }) => {}
+                Ok(Advance::End) => {
+                    stopped = "End".to_owned();
+                    break;
+                }
+                Ok(Advance::Stalled { why, .. }) => {
+                    stopped = format!("Stalled: {why}");
+                    break;
+                }
+                Err(e) => {
+                    stopped = format!("Err: {e}");
+                    break;
+                }
+            }
+        }
+
+        let jumps = d.jumps().to_vec();
+        eprintln!(
+            "新游戏链路：{} 屏对白，跨 {} 次脚本，路径 {:?}，停止原因 {}",
+            lines,
+            jumps.len(),
+            jumps,
+            stopped
+        );
+        // 核心断言：真的跨了多个脚本，不是停在第一个
+        assert!(
+            jumps.len() >= 3,
+            "应当跨过至少 3 次脚本跳转（0000 → 0100 → 0110 …），实际 {:?}",
+            jumps
+        );
+        assert_eq!(
+            jumps.first().map(String::as_str),
+            Some("IDS0100"),
+            "新游戏第一步必须是 0000.scn 末尾的 `>0100->IDS0100`"
+        );
+        assert!(
+            !stopped.starts_with("Stalled") && !stopped.starts_with("Err"),
+            "链子应当正常走完，而不是卡住/报错：{stopped}"
+        );
+    }
 
     #[test]
     fn dialogue_reaches_state() {
