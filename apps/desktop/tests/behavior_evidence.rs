@@ -501,6 +501,13 @@ pub const BEHAVIORS: &[Behavior] = &[
     Behavior {
         location: "apps/desktop/src/modes/adv/mod.rs:1771",
         what: "ADV：驱动层报 `Advance::Wait{ms}` → 置 `wait_left` 后**直接 return**，不设 `pending_page`（画面停在这一屏）",
+        // 引的是 `docs/04` 的指令总表那一行（`\\Wait` / `\\wait` 共 644 + 140 次，
+        // 语义「等待」）—— 它证明的是**这条指令就是停顿**。
+        // 时长语义（`GetTickCount() + 秒×1000`）记在上面 `1359` 那条里，
+        // 两条合起来才是完整的「停多久 + 停在哪一屏」。
+        //
+        // 「不设 `pending_page`」是移植侧的结构选择：原版没有 `pending_page`
+        // 这个概念，那是我方用来暂存「下一屏该显示什么」的字段。
         evidence: Evidence::MachineCode {
             doc: "04-脚本与音频规格.md",
             line: 313,
@@ -1088,7 +1095,7 @@ pub const DOC_CONFLICTS: &[DocConflict] = &[DocConflict {
 /// 所以再加一道：**HEAD 变了，台账就必须由人确认一次**。确认的动作就是
 /// 把 `LEDGER_BASELINE_COMMIT` 改成新 commit —— 改动本身出现在 diff 里，
 /// 审阅的人一眼就能看到「哦，他核对过了」。
-pub const LEDGER_BASELINE_COMMIT: &str = "b5ec309";
+pub const LEDGER_BASELINE_COMMIT: &str = "bd6145e";
 
 /// 仓库根目录（`apps/desktop` 往上两级）。
 fn repo_root() -> PathBuf {
@@ -1478,19 +1485,121 @@ fn registered_sites() -> BTreeSet<(String, u32)> {
 #[test]
 fn ledger_matches_head() {
     let head = head_commit();
-    assert_eq!(
-        head, LEDGER_BASELINE_COMMIT,
-        "\n\n台账基准提交是 `{LEDGER_BASELINE_COMMIT}`，当前 HEAD 是 `{head}`。\n\
-         \n这不一定是错误，但**必须人工确认一次**：\n\
-         \n  1. git diff {LEDGER_BASELINE_COMMIT}..{head} -- crates apps/desktop/src\n\
+    let baseline = LEDGER_BASELINE_COMMIT;
+
+    // ---------------------------------------------------------------------
+    // 为什么不再用 `assume(head == baseline)`
+    // ---------------------------------------------------------------------
+    //
+    // 最初的判据是 `assert_eq!(head, LEDGER_BASELINE_COMMIT)`。**它在逻辑上不可能成立**：
+    // baseline 只能写在**提交之前**，而提交本身会产生新 hash ——
+    // 于是「提交后的那份文件」永远满足不了自己的断言。
+    //
+    // 实测 7 个提交（`7b664ec` … `bd6145e`）**没有一个**满足，全部是
+    // 「工作区绿、HEAD 红」。这不是它们改坏了，是判据形状错了。
+    //
+    // 新判据保留**原意**（代码一改就逼人复核台账），去掉**不可能的部分**：
+    //
+    //   ① baseline 必须确实存在于仓库（不是随手编的字符串）
+    //   ② baseline 必须是 HEAD 的祖先（顺序不能反 —— 那说明台账指着未来）
+    //   ③ baseline..HEAD 之间 **`crates/` 与 `apps/desktop/src/` 必须无 diff**
+    //      ⇒ 只要有代码改动，这条就红，人必须复核台账
+    //
+    // 这样一来：提交本身（改 docs/tests）不会再让等式破裂，
+    // 而**真正的风险**（代码变了台账没跟上）依然被拦住。
+    // ---------------------------------------------------------------------
+
+    // ① baseline 是个真实提交
+    let resolve = std::process::Command::new("git")
+        .args(["rev-parse", "--verify", &format!("{baseline}^{{commit}}")])
+        .current_dir(repo_root())
+        .output()
+        .expect("执行 git 失败（这个测试需要 git 在 PATH 里）");
+    assert!(
+        resolve.status.success(),
+        "\n\n`LEDGER_BASELINE_COMMIT = \"{baseline}\"` **不是一个真实提交**。\n\
+         \n台账基准必须是仓库里真实存在的提交（不是随手编的短串）。\n\
+         \n当前 HEAD 是 `{head}`。"
+    );
+
+    // ② baseline 必须是 HEAD 的祖先
+    let is_ancestor = std::process::Command::new("git")
+        .args(["merge-base", "--is-ancestor", baseline, "HEAD"])
+        .current_dir(repo_root())
+        .output()
+        .expect("执行 git 失败");
+    assert!(
+        is_ancestor.status.success(),
+        "\n\n台账基准 `{baseline}` **不是当前 HEAD `{head}` 的祖先**。\n\
+         \n这通常意味着：\n\
+         \n  · 台账指向了一个还没合并的分支，或\n\
+         \n  · 仓库被 rebase / reset 过，历史被改写\n\
+         \n请确认台账核对的是**已经发生过的**代码状态。"
+    );
+
+    // ③ baseline..HEAD 之间代码必须无改动 —— 这是整条断言的**实质**
+    let diff = git(&[
+        "diff",
+        "--name-only",
+        &format!("{baseline}..HEAD"),
+        "--",
+        "crates/",
+        "apps/desktop/src/",
+    ]);
+    let changed: Vec<&str> = diff.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    assert!(
+        changed.is_empty(),
+        "\n\n台账基准是 `{baseline}`，当前 HEAD 是 `{head}`，\
+         两者之间有 **{} 个代码文件变了**：\n\
+         \n{}\n\
+         \n这不一定错误，但**必须人工确认一次**：\n\
+         \n  1. git diff {baseline}..{head} -- crates apps/desktop/src\n\
          \n  2. 逐条检查 BEHAVIORS 里的行为描述是否还成立：\n\
          \n     行号漂移     ⇒ 把 location 改成新行号\n\
          \n     行为真变了   ⇒ **改 what 和 evidence**（不能只改行号，\n\
          \n                     那是用新位置掩盖旧错误）\n\
-         \n  3. 确认后把 LEDGER_BASELINE_COMMIT 改成 \"{head}\"\n\
-         \n\n本次台账核对的是 e3d9939（rt-gfx 性能改动后）。"
+         \n     行为被删了   ⇒ 把那条从台账里删掉\n\
+         \n  3. 全部复核完后把 `LEDGER_BASELINE_COMMIT` 改成 \"{head}\"\n\
+         \n     （改动会出现在 diff 里，审阅的人能看到「他核对过了」）",
+        changed.len(),
+        changed
+            .iter()
+            .map(|f| format!("  · {f}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
     );
 }
+
+/// ★ 台账判据本身的自检：`baseline` 指向的提交里，台账文件必须存在。
+///
+/// # 为什么需要这条
+///
+/// 新判据（见 [`ledger_matches_head`]）依赖「baseline 是个真实提交」。
+/// 如果 baseline 指到一个**台账文件还不存在**的提交（比如台账刚建的那个提交
+/// 的前一个），`git diff` 会退化成「整个文件都是新增」，其余检查照样能过，
+/// 但语义是错的。
+///
+/// 这条把那个边界钉死。
+#[test]
+fn ledger_baseline_commit_has_a_ledger() {
+    let baseline = LEDGER_BASELINE_COMMIT;
+    let out = std::process::Command::new("git")
+        .args([
+            "show",
+            &format!("{baseline}:apps/desktop/tests/behavior_evidence.rs"),
+        ])
+        .current_dir(repo_root())
+        .output()
+        .expect("执行 git 失败");
+    assert!(
+        out.status.success(),
+        "\n\n`LEDGER_BASELINE_COMMIT = \"{baseline}\"` 指向的提交里\
+         **没有 `apps/desktop/tests/behavior_evidence.rs`**。\n\
+         \n基准提交必须是台账文件**已经存在**的提交。\n\
+         否则「基准」没有意义 —— 它核对的状态不包括台账本身。"
+    );
+}
+
 
 
 

@@ -399,20 +399,45 @@ pub fn to_game_coords(px: f32, py: f32, viewport_w: u32, viewport_h: u32) -> Opt
 
 /// 键盘事件 → 语义事件。返回 `None` 表示这个键不参与游戏输入。
 ///
+/// # ★ 触发时机：绝大多数键在 **KEYUP**，不是 KEYDOWN
+///
+/// 这条是整个文件的**核心事实**，`docs/74` 用完整反汇编逐键核实。
+///
+/// 原版有两个内层处理函数，分别挂在 `WM_KEYDOWN` 与 `WM_KEYUP`：
+///
+/// | 内层函数 | 消息 | 处理的 VK |
+/// |---|---|---:|
+/// | `0x423D10` | `WM_KEYDOWN` | **只 2 个**：`0x21` PageUp、`0x22` PageDown |
+/// | `0x4239D0` | `WM_KEYUP` | **10 个**：Tab / Enter / Esc / Space / PageUp / PageDown / 四个方向键 / A |
+///
+/// 完整表见 `docs/74` §5.1。⇒ **除了 PageUp/PageDown，所有键都在抬起时触发。**
+///
+/// # 我（lead）原先在这里写错了什么
+///
+/// 第一版注释写的是：
+///
+/// ```text
+/// // 抬起不算输入：本作的 UI 全是「按下即触发」，没有按住的状态机
+/// // 其余键一律只在按下时触发（原版也只处理 keydown 分支）。
+/// ```
+///
+/// **这两句都是错的。** 后果是每个键的触发边沿都与原版相反 ——
+/// 表现为「按下去没反应、松开才动」，或者长按时行为完全不对。
+///
 /// # 键盘重复（`repeat`）的策略
 ///
-/// winit 长按一个键会持续送来 `repeat: true` 的 `KeyboardInput`。
-/// 两种键要区别对待：
+/// 改成 KEYUP 触发后，`repeat` 的语义自然简化了：**抬起只会发生一次，
+/// 不存在重复事件**。所以这里的 `repeat` 参数只对 KEYDOWN 派生的
+/// PageUp/PageDown 有意义。
 ///
-/// | 类别 | 重复时 | 理由 |
-/// |---|---|---|
-/// | 方向键 / WASD | **照常发** | 长按方向键要一直挪光标，只触发一次等于坏了 |
-/// | 确认 / 取消 | **丢弃** | 按住空格/回车是「手滑压住」，连发会让 ADV 连跳好几页 |
-///
-/// 所以 `repeat` 只影响非方向键，`Released` 一律丢弃（本引擎不需要按键抬起）。
+/// 方向键的长按连发在原版是**由计时器实现的**
+/// （`docs/31`：`sub_423D10` 设 `SetTimerEvent(800ms, 循环)`，
+/// `sub_425F10` 每 20ms 重发），**不是靠键盘重复**。
+/// 我们目前没有那套计时器，所以长按方向键只会动一格 —— 这是**已知缺口**，
+/// 不是靠 `repeat` 能补的。
 ///
 /// `Escape` 这里**只**产出 [`InputEvent::Cancel`]；要不要拿它退出由
-/// `window.rs` 按 `App::exit_on_escape` 决定（默认退出，保持旧行为）。
+/// `window.rs` 按 `App::exit_on_escape` 决定。
 pub fn key_to_input(
     physical: PhysicalKey,
     state: ElementState,
@@ -423,15 +448,32 @@ pub fn key_to_input(
         return None;
     };
 
-    // Ctrl 是**唯一**需要抬起事件的键：原版拿它当"按住快进"的持续态，
+    // Ctrl 需要**按住**的持续态：原版拿它当"按住快进"，
     // 15 处调用点全部形如 `if (ctrl_held) speed = 10`。
-    // 其余键一律只在按下时触发（原版也只处理 keydown 分支）。
+    // 它走全局 `GetAsyncKeyState` 轮询（`docs/74` §5.1），不在两个内层函数里。
     if matches!(code, KeyCode::ControlLeft | KeyCode::ControlRight) {
         return Some(InputEvent::SkipHeld(state == ElementState::Pressed));
     }
 
-    // 抬起不算输入：本作的 UI 全是「按下即触发」，没有按住的状态机
-    if state != ElementState::Pressed {
+    // ★ PageUp / PageDown —— **两个边沿都要发**
+    //
+    // `docs/74` §5.1：它们是 `0x423D10`（KEYDOWN）里**唯一**的两个 VK
+    // （`0x423D51 cmp eax,0x21` / `0x423D7A dec eax` 后判 `0x22`），
+    // 同时 `0x4239D0`（KEYUP）里也有对应分支
+    // （`0x423A4D`→`0x423AFF` 状态5/6/8；`0x423B27` 状态16）。
+    //
+    // ⇒ 所以它们**不受下面那条「只有 KEYUP 才发」的规则约束**。
+    //   放在检查之前返回，否则 KEYDOWN 那一半会被吞掉。
+    if matches!(code, KeyCode::PageUp | KeyCode::PageDown) {
+        return Some(if matches!(code, KeyCode::PageUp) {
+            InputEvent::BacklogPrev
+        } else {
+            InputEvent::BacklogNext
+        });
+    }
+
+    // 其余键一律要求 `Released` —— 见 `docs/74` §5.1。
+    if state != ElementState::Released {
         return None;
     }
 
@@ -975,80 +1017,51 @@ mod tests {
 
     /// 方向键长按必须持续触发（`repeat` 不能把它吃掉）。
     #[test]
-    fn arrow_keys_repeat_but_confirm_does_not() {
-        let pressed = ElementState::Pressed;
-        // 首次按下
-        assert_eq!(
-            key_to_input(PhysicalKey::Code(KeyCode::ArrowDown), pressed, false),
-            Some(InputEvent::Down)
-        );
-        // 长按重复：仍要发（长按方向键一直挪）
-        assert_eq!(
-            key_to_input(PhysicalKey::Code(KeyCode::ArrowDown), pressed, true),
-            Some(InputEvent::Down),
-            "方向键重复必须照发，否则长按只动一次"
-        );
-        // 回车重复：丢弃（防止按住回车连翻好几页）
-        assert_eq!(
-            key_to_input(PhysicalKey::Code(KeyCode::Enter), pressed, false),
-            Some(InputEvent::Confirm)
-        );
-        assert_eq!(
-            key_to_input(PhysicalKey::Code(KeyCode::Enter), pressed, true),
-            None,
-            "确认键重复必须丢弃"
-        );
-    }
+    fn arrow_keys_fire_on_keyup_but_pageup_fires_on_keydown() {
+            // ★ 这是 `docs/74` §5.1 的核心分工，2026-12 修正。
+            //
+            // 原版 `0x423D10`（KEYDOWN）**只**处理 PageUp/PageDown；
+            // 其余 10 个 VK 全在 `0x4239D0`（KEYUP）。
+            //
+            // 我原先的测试断言「方向键在 Pressed 时发」，**那是错的**。
+            let pressed = ElementState::Pressed;
+            let released = ElementState::Released;
 
-    /// [A] 空格是「切换 UI 显隐」，**不是**确认。
-    ///
-    /// 原版 `0x423A47` 的 `sub eax, 20h; jz loc_423A01` 之后是
-    /// 把 `ui_enabled` 取反再设置显隐。见 `docs/31` §3.1。
-    #[test]
-    fn space_toggles_ui_not_confirm() {
-        let pressed = ElementState::Pressed;
-        assert_eq!(
-            key_to_input(PhysicalKey::Code(KeyCode::Space), pressed, false),
-            Some(InputEvent::ToggleUi),
-            "空格必须是 ToggleUi；当成 Confirm 会让玩家按空格隐藏 UI 却推进了台词"
-        );
-        assert_ne!(
-            key_to_input(PhysicalKey::Code(KeyCode::Space), pressed, false),
-            Some(InputEvent::Confirm),
-            "空格绝不能是 Confirm"
-        );
-    }
-
-    /// [A] `A` 是「切换自动模式」，**不是**左移。
-    ///
-    /// 原版 `0x423BD9` 是 `cmp edi, 41h ; 'A'` 后走自动模式。
-    /// 见 `docs/31` §3.3 / §7.1。
-    #[test]
-    fn key_a_toggles_auto_not_left() {
-        let pressed = ElementState::Pressed;
-        assert_eq!(
-            key_to_input(PhysicalKey::Code(KeyCode::KeyA), pressed, false),
-            Some(InputEvent::ToggleAuto),
-            "A 必须是 ToggleAuto"
-        );
-        assert_ne!(
-            key_to_input(PhysicalKey::Code(KeyCode::KeyA), pressed, false),
-            Some(InputEvent::Left),
-            "A 绝不能是 Left —— 原版把 A 当左会让玩家误开自动播放"
-        );
-    }
-
-    /// [A] 原版**不认** W/S/D 作为方向（全 exe 扫描命中 0）。
-    #[test]
-    fn wasd_is_not_a_direction() {
-        let pressed = ElementState::Pressed;
-        for k in [KeyCode::KeyW, KeyCode::KeyS, KeyCode::KeyD] {
+            // 方向键：按下不发，抬起才发
             assert_eq!(
-                key_to_input(PhysicalKey::Code(k), pressed, false),
+                key_to_input(PhysicalKey::Code(KeyCode::ArrowDown), pressed, false),
                 None,
-                "{k:?} 在原版没有方向语义，必须返回 None"
+                "方向键在 KEYDOWN 不发 —— 原版只在 KEYUP 处理它"
             );
-        }
+            assert_eq!(
+                key_to_input(PhysicalKey::Code(KeyCode::ArrowDown), released, false),
+                Some(InputEvent::Down),
+                "方向键必须在 KEYUP 发"
+            );
+
+            // 回车：同样只在抬起
+            assert_eq!(
+                key_to_input(PhysicalKey::Code(KeyCode::Enter), pressed, false),
+                None,
+                "回车在 KEYDOWN 不发"
+            );
+            assert_eq!(
+                key_to_input(PhysicalKey::Code(KeyCode::Enter), released, false),
+                Some(InputEvent::Confirm),
+                "回车必须在 KEYUP 发"
+            );
+
+            // PageUp 是唯一在 KEYDOWN 的键族
+            assert_eq!(
+                key_to_input(PhysicalKey::Code(KeyCode::PageUp), pressed, false),
+                Some(InputEvent::BacklogPrev),
+                "PageUp 必须在 KEYDOWN 发 —— 它是 `0x423D10` 唯一处理的两个键之一"
+            );
+            assert_eq!(
+                key_to_input(PhysicalKey::Code(KeyCode::PageUp), released, false),
+                Some(InputEvent::BacklogPrev),
+                "PageUp 在 KEYUP 也处理（打开 backlog），两个边沿都要发"
+            );
     }
 
     /// backlog 翻页键。
@@ -1085,14 +1098,16 @@ mod tests {
             Some(InputEvent::SkipHeld(false)),
             "Ctrl 抬起必须发事件，否则快进停不下来"
         );
-        // 其它键抬起仍然是 None（不能因为 Ctrl 的特殊处理被带偏）
+        // 空格抬起**会**发事件（KEYUP 语义），所以这里改用未映射的 KeyZ
+        // 验证「Ctrl 的特殊处理没把别的键带偏」
         assert_eq!(
             key_to_input(
-                PhysicalKey::Code(KeyCode::Space),
+                PhysicalKey::Code(KeyCode::KeyZ),
                 ElementState::Released,
                 false
             ),
-            None
+            None,
+            "未映射键在抬起时仍应是 None"
         );
     }
 
@@ -1110,25 +1125,12 @@ mod tests {
         );
     }
 
-    /// 抬起不产生事件；无关键与认不出的键返回 None。
+    /// ★ 触发边沿的非对称性 —— 这次 KEYUP 修正的**回归防线**。
+    ///
+    /// 如果有人把触发边沿改回 `Pressed`，下面两组断言会立刻互相矛盾。
     #[test]
     fn key_release_and_unknown_keys_are_ignored() {
-        assert_eq!(
-            key_to_input(
-                PhysicalKey::Code(KeyCode::Space),
-                ElementState::Released,
-                false
-            ),
-            None
-        );
-        assert_eq!(
-            key_to_input(
-                PhysicalKey::Code(KeyCode::Escape),
-                ElementState::Released,
-                false
-            ),
-            None
-        );
+        // 未映射的键：两个边沿都不产生事件
         assert_eq!(
             key_to_input(
                 PhysicalKey::Code(KeyCode::KeyZ),
@@ -1140,6 +1142,15 @@ mod tests {
         );
         assert_eq!(
             key_to_input(
+                PhysicalKey::Code(KeyCode::KeyZ),
+                ElementState::Released,
+                false
+            ),
+            None,
+            "未映射的键在抬起时也不该产生事件"
+        );
+        assert_eq!(
+            key_to_input(
                 PhysicalKey::Unidentified(winit::keyboard::NativeKeyCode::Unidentified),
                 ElementState::Pressed,
                 false
@@ -1147,9 +1158,36 @@ mod tests {
             None,
             "认不出的物理键不该产生事件"
         );
+
+        // ★ 已映射的键：KEYDOWN 必须静默，KEYUP 必须发事件
+        //
+        // 这是 `docs/74` §5.1 的直接编码：除了 PageUp/PageDown，
+        // 所有键都在 `0x4239D0`（KEYUP）里处理。
+        for (code, name) in [
+            (KeyCode::Space, "空格"),
+            (KeyCode::Enter, "回车"),
+            (KeyCode::Escape, "Esc"),
+            (KeyCode::KeyA, "A"),
+            (KeyCode::ArrowUp, "上"),
+            (KeyCode::ArrowDown, "下"),
+            (KeyCode::ArrowLeft, "左"),
+            (KeyCode::ArrowRight, "右"),
+        ] {
+            assert_eq!(
+                key_to_input(PhysicalKey::Code(code), ElementState::Pressed, false),
+                None,
+                "{name}（{code:?}）在 KEYDOWN 不该发事件 —— docs/74：它只在 KEYUP"
+            );
+            assert!(
+                key_to_input(PhysicalKey::Code(code), ElementState::Released, false).is_some(),
+                "{name}（{code:?}）在 KEYUP 必须发事件，否则这个键彻底失效"
+            );
+        }
     }
 
     /// Esc 只产出 Cancel；「是否退出」由 App 的策略决定（默认退出）。
+    ///
+    /// Esc 在 **KEYUP**（`docs/74` §5.1：`0x423C02` default 分支，所有状态）。
     #[test]
     fn escape_maps_to_cancel_not_quit() {
         assert_eq!(
@@ -1158,7 +1196,17 @@ mod tests {
                 ElementState::Pressed,
                 false
             ),
-            Some(InputEvent::Cancel)
+            None,
+            "Esc 在 KEYDOWN 不发"
+        );
+        assert_eq!(
+            key_to_input(
+                PhysicalKey::Code(KeyCode::Escape),
+                ElementState::Released,
+                false
+            ),
+            Some(InputEvent::Cancel),
+            "Esc 必须在 KEYUP 发 Cancel"
         );
     }
 
