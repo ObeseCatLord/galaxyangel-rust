@@ -13,13 +13,26 @@
 //!
 //! * 按 hash 取脚本、挑一份「能跑」的脚本、驱动首屏台词
 //! * 按 [`GameMode`] 选常驻窗口，把文字层画在最上层
+//! * 处理 `\SceneChg`：查 [`bg::BgTable`] 取背景图，画在**最底层** `(x, y)`
 //!
 //! # 本模块不负责
 //!
 //! * 虚拟机语义（`rt-vm`）与脚本字节格式（`scn-parser`）
 //! * 字形栅格化（`fmt-font`）、窗口表与矩形（[`crate::ui_layout`]）
+//! * `Bg.tbl` 的解析与背景解码 —— 在 [`bg`] 子模块
 //! * 哪种模式该显示哪些窗口的**最终**结论 —— 见 [`GameMode::ambient_windows`]
 //!   里那条 `TODO(lead)`
+//!
+//! # 绘制层序（`docs/33` §6.6 已逆向）
+//!
+//! ```text
+//! 淡变遮罩 0xFFFF  >  UI 0xF000  >  立绘 base+{3,1,5}  >  背景（无优先级）
+//! ```
+//!
+//! 本模块只做**背景**与文字层两件：背景排在最前（`sprites()` 里第一个 push），
+//! UI 窗口随后，文字层最后。立绘与遮罩是别的任务。
+
+mod bg;
 
 use std::cell::RefCell;
 use std::process::ExitCode;
@@ -195,6 +208,29 @@ pub(crate) fn windowed_adv(script: Option<&str>, mode: GameMode) -> ExitCode {
         }
     };
 
+    // 3b) 背景资源（`Bg.tbl` + 容器访问）
+    //
+    // 为什么在开窗前建：`Assets::open_default()` 会打开 200 个容器索引，
+    // 放进去一次就好；`Bg.tbl` 也只解析一次。两者都**失败不致命** ——
+    // 背景是可选表现层，缺了顶多回到旧的「黑屏」行为，不该让台词也看不了。
+    //
+    // 为什么 `assets` 要跟着 `AdvScene` 活：换背景是**运行期**发生的
+    // （玩家按键推进到下一个 `\SceneChg`），那时开窗闭包早就返回了，
+    // 没有别的途径能再拿到资源入口。
+    let assets = match assets_source::Assets::open_default() {
+        Ok(a) => Some(a),
+        Err(e) => {
+            eprintln!("打开资源失败（将不显示背景）：{e}");
+            None
+        }
+    };
+    let bg_table = assets.as_ref().and_then(bg::load_table);
+    match (&bg_table, &assets) {
+        (Some(t), _) => println!("Bg.tbl: BG 段 {} 个数字键，前缀 {}", t.len(), t.prefix()),
+        (None, Some(_)) => println!("Bg.tbl: 未加载（将不显示背景）"),
+        (None, None) => println!("Bg.tbl: 资源未打开（将不显示背景）"),
+    }
+
     println!("开窗 {SCREEN_WIDTH}x{SCREEN_HEIGHT}…（Esc 退出）");
     println!("  回车 / 左键  推进（打字中则先跳过本页）");
     println!("  A           切换自动播页");
@@ -209,11 +245,11 @@ pub(crate) fn windowed_adv(script: Option<&str>, mode: GameMode) -> ExitCode {
     let input_shared = Rc::clone(&shared);
     let frame_shared = Rc::clone(&shared);
 
-    let mut pending = Some((report, font, driver, speakers));
+    let mut pending = Some((report, font, driver, speakers, assets, bg_table));
 
     let app = App::new("GA — ADV 实景", (SCREEN_WIDTH, SCREEN_HEIGHT))
         .on_ready(Box::new(move |renderer: &mut Renderer| {
-            let Some((report, font, driver, speakers)) = pending.take() else {
+            let Some((report, font, driver, speakers, assets, bg_table)) = pending.take() else {
                 // 第二次 resumed：没有要上传的东西，返回空列表（App 保留上一份）
                 return Vec::new();
             };
@@ -245,6 +281,10 @@ pub(crate) fn windowed_adv(script: Option<&str>, mode: GameMode) -> ExitCode {
                 text_tex: None,
                 ui_end: 0,
                 pending_page: true,
+                assets,
+                bg_table,
+                bg_tex: None,
+                bg_shown: None,
             };
             scene.begin_page();
             let sprites = scene.sprites(renderer);
@@ -358,6 +398,22 @@ struct AdvScene {
     ui_end: usize,
     /// 需要重新开始一页（新台词进来时置位）。
     pending_page: bool,
+    /// 资源统一入口。背景是**按场景切换**才读一次的，所以要留着它
+    /// （`Assets::open_default` 会打开 200 个容器，不能每换一次背景重开）。
+    ///
+    /// `None` = 容器一个都打不开。这种情形下 `pick_script` 早就失败了，
+    /// 这里只是让类型如实表达「可能没有」而不是构造一个假的入口。
+    assets: Option<assets_source::Assets>,
+    /// `Bg.tbl` 解析结果。`None` = 表读不到，背景层整体降级（旧行为：黑屏）。
+    bg_table: Option<bg::BgTable>,
+    /// 当前背景贴图的 GPU 句柄。`None` = 还没背景 / 取不到 / 已降级。
+    bg_tex: Option<rt_gfx::TextureId>,
+    /// 当前背景对应的是哪一条 `\SceneChg`。
+    ///
+    /// 与 `bg_tex` 分开存：`bg_tex` 是「画不画」，这个是「该是哪一张」。
+    /// 用 `Option<SceneChange>` 而不是只存 `bg_id`，因为坐标变化也算换图
+    /// （`docs/33` §2.3：`CGMan::Move(obj, arg3, arg4, 1)`）。
+    bg_shown: Option<adv_driver::SceneChange>,
 }
 
 impl AdvScene {
@@ -423,10 +479,16 @@ impl AdvScene {
         }
     }
 
-    /// 当前该画的所有精灵：UI 窗口 + 一张文字层。
+    /// 当前该画的所有精灵：背景 + UI 窗口 + 一张文字层。
     fn sprites(&mut self, renderer: &mut Renderer) -> Vec<SpriteDraw> {
-        let mut sprites = self.layout.sprites();
-        self.ui_end = sprites.len();
+        // 层序（`docs/33` §6.6）：背景在最底，UI 在上，文字层最上。
+        // 这里按 push 顺序表达：先 push 的在下（`rt-gfx` 逐条画，后画的覆盖先画的）。
+        let mut sprites = Vec::new();
+        self.push_background(&mut sprites, renderer);
+
+        let ui = self.layout.sprites();
+        self.ui_end = ui.len();
+        sprites.extend(ui);
 
         let Some(font) = self.font.as_ref() else {
             return sprites;
@@ -454,12 +516,8 @@ impl AdvScene {
         // 落下去只剩 ~199，而半透明的边缘字直接消失。
         // UI 的 `T32` 贴图是直通的，所以它们一直正常，只有字体层会中招。
         let state = self.driver.state().clone();
-        let canvas = adv_text::render_adv_layer_typed(
-            font,
-            &state,
-            &self.typing,
-            self.speakers.as_ref(),
-        );
+        let canvas =
+            adv_text::render_adv_layer_typed(font, &state, &self.typing, self.speakers.as_ref());
         let surf = fmt_image::Surface {
             width: canvas.width,
             height: canvas.height,
@@ -475,5 +533,80 @@ impl AdvScene {
         };
         sprites.push(SpriteDraw::new(tex, 0.0, 0.0));
         sprites
+    }
+
+    /// 把背景精灵 push 到列表最前面（`sprites` 是空的，所以就是最低层）。
+    ///
+    /// # 什么时候重新加载
+    ///
+    /// `driver.state().scene_chg` 变了才换图。判据用 `Copy` 的
+    /// [`adv_driver::SceneChange`] 整体比较，而不是只比 `bg_id` ——
+    /// 原版同一张图换坐标也是合法的 `\SceneChg`（`docs/33` §2.3 的
+    /// `CGMan::Move(obj, arg3, arg4, 1)` 每次都会调）。
+    ///
+    /// # 为什么整张图只在切换时上传一次
+    ///
+    /// 一张背景解码后是 640×480×4 = 1.2 MB。`Renderer::upload` 每次新建
+    /// `Texture` + `Sampler` + `BindGroup` 且**旧的不回收**，每帧上传会
+    /// 几秒内耗光 GPU 资源（`sprites()` 里那段注释记的就是这个坑，
+    /// 文字层靠 `update_texture` 复用一张才没踩到）。
+    /// 背景是**离散切换**的，天然只需要在换图时上传。
+    fn push_background(&mut self, sprites: &mut Vec<SpriteDraw>, renderer: &mut Renderer) {
+        let want = self.driver.state().scene_chg;
+
+        // 换了（含首次出现）就重新取图
+        if want != self.bg_shown {
+            self.bg_shown = want;
+            self.bg_tex = None;
+            let Some(sc) = want else { return };
+            let Some(table) = self.bg_table.as_ref() else {
+                return;
+            };
+            let Some(assets) = self.assets.as_ref() else {
+                return;
+            };
+
+            match bg::load_bg(assets, table, sc.bg_id) {
+                Ok(img) => {
+                    // 背景是整张不透明的底图：直接用直通 alpha 上传即可。
+                    // **不做** `unpremultiply` —— 那是字体层的问题
+                    // （`fmt-font` 出预乘像素），贴图解码出来的是直通值。
+                    let tex = renderer.upload(&img.surface);
+                    // 日志里把「哪个包的哪一条」写全（`full_path` 同时含容器与条目）：
+                    // 换图出问题时，这正是判断「取错容器」还是「取错文件」的证据。
+                    println!(
+                        "  背景 BG {:03} → {}（{}×{}，{}）",
+                        sc.bg_id,
+                        img.full_path,
+                        img.surface.width,
+                        img.surface.height,
+                        if (sc.x, sc.y) == (0, 0) {
+                            "位置 (0,0)".to_string()
+                        } else {
+                            format!("位置 ({},{})", sc.x, sc.y)
+                        }
+                    );
+                    self.bg_tex = Some(tex);
+                }
+                // 「表里有、容器里没有」（`docs/33` §1.3 那 14 个悬空条目，
+                // 含 000）是**数据现状**，安静降级：不画背景，这一屏照旧出字。
+                Err(e) if e.is_expected_absence() => {
+                    println!("  背景 BG {:03} 缺资源：{e} → 不画背景", sc.bg_id);
+                }
+                // 链路问题（表坏了 / 解码失败）：要让人看见，但不打断游戏。
+                Err(e) => {
+                    eprintln!("  背景 BG {:03} 取不到：{e} → 不画背景", sc.bg_id);
+                }
+            }
+        }
+
+        // 有贴图就画，位置取 `\SceneChg` 的 arg3/arg4
+        if let Some(tex) = self.bg_tex {
+            let (x, y) = match self.bg_shown {
+                Some(sc) => (sc.x as f32, sc.y as f32),
+                None => (0.0, 0.0),
+            };
+            sprites.push(SpriteDraw::new(tex, x, y));
+        }
     }
 }

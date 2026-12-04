@@ -53,6 +53,83 @@ pub enum Advance {
     },
 }
 
+/// `\SceneChg(...)` 里本层要用的三个值。
+///
+/// # 为什么只留这三个
+///
+/// 原语是 7 个实参，`docs/33` §3 已逐参逆向。本任务只做到「换背景图」，
+/// 所以只保留绘制背景需要的：
+///
+/// | 实参 | 语义 | `docs/33` 依据 |
+/// |---|---|---|
+/// | 1 | 过渡种类（`1` 淡入型 / `3` 瞬切型） | §3.1，本任务**故意丢弃**（不做过渡动画） |
+/// | 2 | BG 号 | §3 表，`"%03d"` 归一化后 1306/1306 命中 |
+/// | 3 | BG X | §2.3，`CGMan::Move(obj, arg3, arg4, 1)` |
+/// | 4 | BG Y | §2.3 同上 |
+/// | 5–7 | 立绘三槽 | §3.2，本任务不处理 |
+///
+/// # 为什么 `bg_id` 是 `u32`、坐标是 `i32`
+///
+/// BG 号是表的键，本质是下标，负数没有意义；坐标来自
+/// `CGMan::Move(cgman, obj, x, y, 1)`，那个函数的形参是有符号的。
+/// 实测 1306 次里 arg3/arg4 **全是 0**（§2.3），但这里仍然如实保存 ——
+/// 写死 0 就等于把「参数已经接上」这件事变成假的。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SceneChange {
+    /// BG 号（`Bg.tbl:[BG]` 的键，查表前由调用方补零成 3 位十进制）。
+    pub bg_id: u32,
+    /// 背景左上角 X（`\SceneChg` 第 3 参）。
+    pub x: i32,
+    /// 背景左上角 Y（`\SceneChg` 第 4 参）。
+    pub y: i32,
+}
+
+/// 把一个实参原文解析成整数。
+///
+/// # 为什么不能直接 `parse::<i64>()`
+///
+/// `rt_vm::Vm` 交出来的实参原文来自 `Arg::Int/Float/Time/Word/Raw` 五种之一
+/// （见 `crates/rt-vm/src/vm.rs` 的 `arg_raw`），所以同一个位置的字符串可能是
+/// `"530"`、`"005"`（保留前导零）、`"3.0"` 甚至任何 `Word`/`Raw` 文本。
+/// 直接 `parse` 会把后两种整体判死，而它们在这个游戏里**并没有出现过** ——
+/// 但「没出现过」不等于「不能出现」，所以按「先整数、再浮点截断」两级解析，
+/// 都失败才返回 `None`，由调用方决定降级。
+fn parse_arg_int(s: &str) -> Option<i64> {
+    let s = s.trim();
+    if let Ok(v) = s.parse::<i64>() {
+        return Some(v);
+    }
+    // "3.0" / "1.0s" 这类：取前导的数字/符号/小数点部分当浮点
+    let head: String = s
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '-' || *c == '+' || *c == '.')
+        .collect();
+    head.parse::<f64>().ok().map(|f| f as i64)
+}
+
+/// 从 `\SceneChg` 的实参原文里取出 [`SceneChange`]。
+///
+/// # 降级规则（都不 panic）
+///
+/// * 实参不足 2 个 → `None`（连 BG 号都没有，无从下手）
+/// * BG 号不是非负整数 → `None`（`u32` 装不下的值一律不要）
+/// * X / Y 缺失或解析不出 → 按 **0**（`docs/33` §2.3 实测 1306/1306 全 0，
+///   缺失时退回 0 与实测分布一致）
+fn parse_scene_chg(args: &[String]) -> Option<SceneChange> {
+    let bg_id = u32::try_from(parse_arg_int(args.get(1)?)?).ok()?;
+    let coord = |i: usize| -> i32 {
+        args.get(i)
+            .and_then(|s| parse_arg_int(s))
+            .and_then(|v| i32::try_from(v).ok())
+            .unwrap_or(0)
+    };
+    Some(SceneChange {
+        bg_id,
+        x: coord(2),
+        y: coord(3),
+    })
+}
+
 /// ADV 当前画面状态。
 #[derive(Debug, Default, Clone)]
 pub struct AdvState {
@@ -68,6 +145,12 @@ pub struct AdvState {
     pub waiting: bool,
     /// 脚本是否已经结束。
     pub finished: bool,
+    /// 最近一次 `\SceneChg` 指定的背景。
+    ///
+    /// `None` = 本脚本还没遇到过 `\SceneChg`（开场就没有背景指令的情形）。
+    /// 调用方负责把它换算成像素 —— 驱动层**不碰文件、不碰 GPU**，
+    /// 连 BG 号 → 文件名的查表都不在这里做（那是 `Bg.tbl` 的事）。
+    pub scene_chg: Option<SceneChange>,
 }
 
 impl AdvState {
@@ -206,6 +289,18 @@ impl AdvDriver {
                 | Action::Other { .. }
                 | Action::Unknown { .. }
                 | Action::SceneChange { .. } => {
+                    // `\SceneChg` 走的就是 `Action::Other`（见 `rt-vm/src/action.rs:92`
+                    // 的说明：它不是跨文件跳转那个 `Action::SceneChange`）。
+                    //
+                    // 这里顺手把背景参数记下来，但仍然照旧 `side_effects += 1` ——
+                    // 那条计数是既有行为，改变它会让 `--sweep` 一类统计漂移。
+                    if let Action::Other { name, args } = &action {
+                        if name.eq_ignore_ascii_case("SCENECHG") {
+                            if let Some(sc) = parse_scene_chg(args) {
+                                self.state.scene_chg = Some(sc);
+                            }
+                        }
+                    }
                     self.side_effects += 1;
                 }
             }
@@ -296,5 +391,103 @@ mod tests {
         let lines = &d.state().lines;
         assert!(!lines.is_empty(), "应该有对白行");
         assert_eq!(lines[0], "你好", "GBK -> UTF-8 应还原成汉字");
+    }
+
+    // ---------------------------------------------------------- \SceneChg
+
+    /// 真实脚本形态：`\SceneChg(3,530,0,0,0,0,0)` → `bg_id = 530`。
+    ///
+    /// 530 是 `docs/33` 里 `>= 500`（事件 CG）那一族的样本，
+    /// `Bg.tbl:[BG]` 给的是 `pjc3_01a.tbm`（**不是** `pjc530*`）。
+    #[test]
+    fn scene_chg_records_bg_id() {
+        let src = "IDS0001:{\n\\SceneChg(3,530,0,0,0,0,0)\n@1(\n  台词\n@@)\n}/";
+        let script = scn_parser::parse(src).expect("应能解析");
+        let mut d = AdvDriver::new(script);
+        d.start_first().expect("应能启动");
+        d.advance().expect("应能推进");
+        let sc = d.state().scene_chg.expect("应记下 \\SceneChg");
+        assert_eq!(sc.bg_id, 530, "arg2 才是 BG 号，arg1 是过渡种类");
+        assert_eq!((sc.x, sc.y), (0, 0), "实测 1306/1306 的 arg3/arg4 全 0");
+    }
+
+    /// `\SceneChg` 走的是 `Action::Other`，**不是** `Action::SceneChange`
+    /// （后者是跨文件跳转）。这里顺带钉住「没有误伤 side_effects 的语义」。
+    #[test]
+    fn scene_chg_still_counts_as_side_effect() {
+        let src = "IDS0001:{\n\\SceneChg(3,5,0,0,0,0,0)\n@1(\n  台词\n@@)\n}/";
+        let script = scn_parser::parse(src).expect("应能解析");
+        let mut d = AdvDriver::new(script);
+        d.start_first().expect("应能启动");
+        d.advance().expect("应能推进");
+        assert_eq!(
+            d.side_effects, 1,
+            "\\SceneChg 仍要计入 side_effects（既有行为不能变）"
+        );
+    }
+
+    /// 短形式 `5` 与补零形式 `005` 必须得到同一个 `bg_id`。
+    ///
+    /// `docs/33` §1.2：1306 次里 **619 次**写成 `5` / `11` / `28` 这种短形式，
+    /// 补零是运行时（`wsprintfA("%03d")`）做的。驱动层存**整数**，
+    /// 补零留给查表那一步 —— 这样两种写法天然同义。
+    #[test]
+    fn scene_chg_accepts_padded_and_unpadded() {
+        for (arg, want) in [("5", 5u32), ("005", 5), ("066", 66), ("620", 620)] {
+            let src = format!("IDS0001:{{\n\\SceneChg(3,{arg},0,0,0,0,0)\n@1(\n  台词\n@@)\n}}/");
+            let script = scn_parser::parse(&src).expect("应能解析");
+            let mut d = AdvDriver::new(script);
+            d.start_first().expect("应能启动");
+            d.advance().expect("应能推进");
+            let sc = d.state().scene_chg.expect("应记下 \\SceneChg");
+            assert_eq!(sc.bg_id, want, "arg2 = {arg} 应解析成 {want}");
+        }
+    }
+
+    /// 实参不足不能 panic（脚本写错 / 格式异常）。
+    #[test]
+    fn scene_chg_with_short_args_does_not_panic() {
+        // 只有 1 个实参：连 BG 号都没有
+        assert!(parse_scene_chg(&["3".to_string()]).is_none());
+        assert!(parse_scene_chg(&[]).is_none());
+        // 有 BG 号但没有 X/Y：坐标按 0（与实测全 0 的分布一致）
+        assert_eq!(
+            parse_scene_chg(&["3".to_string(), "530".to_string()]),
+            Some(SceneChange {
+                bg_id: 530,
+                x: 0,
+                y: 0
+            })
+        );
+        // 非数字不能 panic，也不能瞎填一个号
+        assert!(parse_scene_chg(&["3".to_string(), "abc".to_string()]).is_none());
+        // 负数 BG 号装不进 u32 → 丢弃整条，而不是变成 0 号背景
+        assert!(parse_scene_chg(&["3".to_string(), "-5".to_string()]).is_none());
+    }
+
+    /// 实参原文可能是浮点/时间形态（`Arg::Float` / `Arg::Time`）。
+    #[test]
+    fn scene_chg_parses_non_integer_arg_forms() {
+        let got = parse_scene_chg(&[
+            "3.0".to_string(),
+            "530.0".to_string(),
+            "1.5s".to_string(),
+            "-2.0".to_string(),
+        ])
+        .expect("浮点形态应能截断成整数");
+        assert_eq!(got.bg_id, 530);
+        assert_eq!(got.x, 1, "1.5s 截断成 1");
+        assert_eq!(got.y, -2, "负坐标要保留符号");
+    }
+
+    /// 没遇到 `\SceneChg` 的脚本，`scene_chg` 必须是 `None`（不能凭空造背景）。
+    #[test]
+    fn no_scene_chg_leaves_background_unset() {
+        let src = "IDS0001:{\n@1(\n  台词\n@@)\n}/";
+        let script = scn_parser::parse(src).expect("应能解析");
+        let mut d = AdvDriver::new(script);
+        d.start_first().expect("应能启动");
+        d.advance().expect("应能推进");
+        assert!(d.state().scene_chg.is_none());
     }
 }
