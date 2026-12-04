@@ -511,6 +511,30 @@ pub(crate) fn windowed_adv(script: Option<&str>, mode: GameMode) -> ExitCode {
                 layer
             };
 
+            // 按钮层：`Adv.tbl` 的 `ADV` 段 `id=0..27`（22 个 T32 + 6 个 TAN）。
+            //
+            // 同样必须在 `assets` 被 move **之前**建（理由同上面的 `rat_layer`：
+            // `ButtonSet::load_default` 只借 `&Assets`，放结构体初始化式里就晚了）。
+            let buttons = {
+                let set = assets
+                    .as_ref()
+                    .and_then(|a| ui_buttons::ButtonSet::load_default(a).ok());
+                match &set {
+                    Some(s) => println!(
+                        "  ADV 按钮：{} 项可用，{} 项跳过（{}），{} 项缺失",
+                        s.len(),
+                        s.skipped().len(),
+                        s.skipped()
+                            .first()
+                            .map(|k| format!("首个：{}", k.resource))
+                            .unwrap_or_else(|| "无".into()),
+                        s.missing().len()
+                    ),
+                    None => println!("  ADV 按钮：`Adv.tbl` 不可用，按钮层降级（不画）"),
+                }
+                set
+            };
+
             let mut scene = AdvScene {
                 layout,
                 ui_visible: true,
@@ -542,7 +566,9 @@ pub(crate) fn windowed_adv(script: Option<&str>, mode: GameMode) -> ExitCode {
                 choice: None,
                 choice_dirty: false,
                 choice_tex: std::collections::HashMap::new(),
+                button_tex: std::collections::HashMap::new(),
                 rat_layer,
+                buttons,
                 effects: effects::Effects::new(),
                 overlay_tex: [None; 8],
                 transition_left: 0.0,
@@ -754,6 +780,17 @@ struct AdvScene {
     /// 选项框会反复开关，每开一次就 `upload` 会把 GPU 纹理耗光
     /// （`rt-gfx` 没有回收 API），所以按名字缓存、一生只 upload 一次。
     choice_tex: std::collections::HashMap<&'static str, rt_gfx::TextureId>,
+    /// 按钮贴图的 GPU 句柄缓存（**文件名 → 贴图**）。
+    ///
+    /// # 为什么按文件名而不是按 `Adv.tbl` 下标
+    ///
+    /// 同一个文件可能被多个槽引用（`pacsr.tan` 在 `id=0` 和 `id=4` 都出现），
+    /// 按文件名去重能让它们共用一次上传。用 `String` 而不是 `&'static str`：
+    /// 名字来自 `Adv.tbl`（运行时解析），不是编译期常量。
+    ///
+    /// **只增不删** —— 按钮图总共 22 张，一辈子也不会撑爆显存；
+    /// 而删了再传会重走容器读取 + 解码，在换行/切换态时造成卡顿。
+    button_tex: std::collections::HashMap<String, rt_gfx::TextureId>,
     /// 大立绘的解码缓存（FACE 号 → 真实尺寸画布 + 头的 posX/posY）。
     ///
     /// 与 [`Self::faces`]（小头像）**是两个段**，别混：
@@ -798,7 +835,25 @@ struct AdvScene {
     /// 这里只持有它并在正确的时机调三个方法（apply、tick、sprites_by_tier）。
     /// 这么切是因为那套逻辑必须能被单元测试直接驱动 —— 同 [`Self::face_layer`] /
     /// [`Self::portrait_layer`] 的理由。
+    /// `\RatShow` / `\RatClear` / `\RatWait` 的叠加层状态。
     rat_layer: rat_layer::RatLayer,
+    /// `Adv.tbl` 里 28 项按钮贴图（A/B/C 三组 × 常态/f/b）。
+    ///
+    /// `None` = 表读不到或全部加载失败，按钮层整体降级（不画，但不报错）。
+    ///
+    /// # 为什么是 `Option`
+    ///
+    /// 按钮是**纯装饰 + 交互提示**，缺了不影响剧情推进。用 `Option` 如实表达
+    /// 「可能没有」，而不是构造一个空集假装加载成功 —— 与 [`Self::bg_table`]
+    /// 同一个取舍。
+    ///
+    /// # 只开 A 组的理由
+    ///
+    /// 见 [`ui_buttons::Visible::TALK_BAR`]：只�� A 组是**唯一有实锤**的
+    /// （用户提供的原版截图里 TALK_WIN 右侧就是 `Auto`/`↕`/`✕` 三枚，
+    /// 位置与 `pabtn03/02/01` 的 T32 头逐一吻合）。B/C 组何时显示**未确认**，
+    /// 所以不画 —— 宁可少画也不猜。
+    buttons: Option<ui_buttons::ButtonSet>,
     /// 画面变换效果的状态机（`\gFade` / `\gCut` / `\gFlash` / `\gShake*` /
     /// `\SceneChg` 淡变）。
     ///
@@ -1257,6 +1312,18 @@ impl AdvScene {
             let ui = self.layout.sprites();
             self.ui_end = ui.len();
             sprites.extend(ui);
+
+            // 按钮栏（A 组 `Auto`/`↕`/`✕`，priority 4384 > TALK_WIN 4368）。
+            //
+            // # 为什么放在 UI 窗口之后、且跟着 `ui_visible` 走
+            //
+            // 按钮是**对话界面的一部分**（贴在 TALK_WIN 上沿），
+            // `priority` 4384 高于 `TALK_WIN` 的 4368，所以必须后 push。
+            // UI 隐藏时按钮也一起藏 —— 原版空格是「看画面」，按钮属于信息层。
+            //
+            // ⚠ **未逐项逆 `sub_42B010` 的对象清单**：这条分组是推断，
+            // 依据是「按钮贴图挂在 TALK_WIN 上沿、属于对话 UI」这个几何事实。
+            self.push_buttons(&mut sprites, renderer);
 
             // 小头像压在 `FACE_WIN` 之上（priority 4368 > 4352，见模块文档）
             self.push_miniface(&mut sprites, renderer);
@@ -1768,8 +1835,66 @@ impl AdvScene {
     /// 所以判断逻辑收进 [`face::FaceLayer`]（纯数据、可单测）：
     /// 它回答「请求谁」与「实际画谁」，本函数只负责按答案
     /// 「画 / 不画 / 去加载」，贴图句柄 `face_tex` 跨隐藏保留供复用。
-    fn push_miniface(&mut self, sprites: &mut Vec<SpriteDraw>, renderer: &mut Renderer) {
-        // 驱动这一帧给的号（可能是 `None`、也可能是 `Some(0)`）；
+    /// 画 `Adv.tbl` 里的按钮栏（A 组：`Auto` / `↕` / `✕`）。
+    ///
+    /// # 数据来源全部是表，没有一处硬编码
+    ///
+    /// * 文件名 ← `Adv.tbl` 的 `ADV` 段 `id=1/2/3`（[`ui_buttons::ButtonSet`]）
+    /// * 位置与尺寸 ← 每张贴图自己 T32 头里的 `pos_x/pos_y/width/height`
+    /// * 层序 ← T32 头的 `priority`（4384，f 态 4386）
+    ///
+    /// 用户的原话是「资源必须还用原来那些只是更换启动器」——
+    /// 文件名一旦散落在代码里，就无法保证用的是原版资源。
+    ///
+    /// # 现在只画常态
+    ///
+    /// `ButtonStates::all_normal()`。**没有悬停/按下/闪烁的实现** ——
+    /// `f`（品红）与 `b`（低对比）的确切触发条件还在逆向（`task-63`）。
+    /// 宁可画常态，也不猜一个假的交互反馈。
+    ///
+    /// 状态机的入口是 [`ui_buttons::ButtonStates::set`]，接线只需把
+    /// 「鼠标位置 → 哪个槽」算出来喂进去，渲染路径不用改。
+    fn push_buttons(&mut self, sprites: &mut Vec<SpriteDraw>, renderer: &mut Renderer) {
+        let Some(set) = self.buttons.as_ref() else {
+            return;
+        };
+        let states = ui_buttons::ButtonStates::all_normal();
+        let plan = ui_buttons::ButtonPlan::build(set, &states, ui_buttons::Visible::TALK_BAR);
+
+        // 先把这一帧要用的 `(resource, x, y)` 收集出来 ——
+        // `plan` 借着 `self.buttons`，而下面上传要可变借 `self.button_tex`
+        // 与 `self.assets`，Rust 不允许同时。收集一次就解开了。
+        let wanted: Vec<(String, i32, i32)> = plan
+            .sprites
+            .iter()
+            .map(|s| (s.resource.to_string(), s.x, s.y))
+            .collect();
+
+        for (resource, x, y) in wanted {
+            let tex = match self.button_tex.get(&resource) {
+                Some(t) => *t,
+                None => {
+                    let Some(assets) = self.assets.as_ref() else {
+                        continue;
+                    };
+                    // `Adv.tbl` 的 `PATH` 前缀是 `dat\gadat032.pak+`，
+                    // 但 `read_path` 接受裸文件名（与 `miniface`/`place` 同一套读法）。
+                    let Ok(bytes) = assets.read_path(&resource) else {
+                        continue;
+                    };
+                    let Ok(surface) = fmt_image::Surface::decode(&bytes) else {
+                        continue;
+                    };
+                    let t = renderer.upload(&surface);
+                    self.button_tex.insert(resource, t);
+                    t
+                }
+            };
+            sprites.push(SpriteDraw::new(tex, x as f32, y as f32));
+        }
+    }
+
+    fn push_miniface(&mut self, sprites: &mut Vec<SpriteDraw>, renderer: &mut Renderer) {        // 驱动这一帧给的号（可能是 `None`、也可能是 `Some(0)`）；
         // `0` 的折叠在 `FaceLayer::observe` 里做，这里不重复判断 ——
         // 「0 是合法的不显示」这条语义只该有一个实现。
         match self.face_layer.observe(self.driver.state().face_id) {

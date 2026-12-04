@@ -1024,6 +1024,171 @@ mod tests {
         assert!(d.state().scene_chg.is_none());
     }
 
+    // -------------------------------------------------- 画面变换指令的驱动行为
+    //
+    // 这一组钉的是**驱动层的契约**：哪些指令会让 `advance()` 停在半路
+    // （`\gFade` 阻塞），哪些必须继续往下跑（`\gCut` 等）。
+    // 表现层的时间轴另有 `effects.rs` 的单元测试，这里只管"脚本走不走"。
+
+    /// `\gFade` 必须让 `advance()` 返回 [`Advance::Transition`] 而不是下一屏台词。
+    ///
+    /// 这是任务书点名要求的语义：原版 `\gFade` 的 handler 返回非 0，
+    /// `sub_421D00` 的 `case '\\'` 因此 `return 0`（**本帧不再取指**）。
+    /// 如果驱动不阻塞，紧跟在 `\gFade` 后面的指令会在同一帧生效 ——
+    /// 典型症状是"淡入淡出完全看不到"。
+    #[test]
+    fn g_fade_blocks_he_script_and_queues_the_effect() {
+        let src = "IDS0001:{\n\\gFade(0,0,1.0)\n@1(\n  台词\n@@)\n}/";
+        let script = scn_parser::parse(src).expect("应能解析");
+        let mut d = AdvDriver::new(script);
+        d.start_first().expect("应能启动");
+
+        // 第一次 advance：先执行 `\gFade`，然后**停住**，不该返回台词
+        match d.advance().expect("应能推进") {
+            Advance::Transition { ms } => {
+                assert_eq!(ms, 1000, "`\\gFade(0,0,1.0)` 的时长是 1 秒");
+            }
+            other => panic!("`\\gFade` 必须让 advance 返回 Transition，实际 {other:?}"),
+        }
+        // 效果已排队（表现层要靠它起淡变）
+        assert_eq!(
+            d.state().effects,
+            vec![EffectCommand::Fade {
+                fade_in: false,
+                color: 0,
+                ms: 1000
+            }]
+        );
+        // 台词还没出来 —— 脚本确实停住了
+        assert!(d.state().lines.is_empty(), "阻塞期间不该有台词");
+
+        // 再推一次：这次才轮到台词
+        assert!(matches!(
+            d.advance().expect("应能推进"),
+            Advance::NextLine
+        ));
+        assert!(!d.state().lines.is_empty());
+    }
+
+    /// `\gCut` **不许**阻塞：它后面紧跟的台词必须在同一次 `advance()` 里出来。
+    ///
+    /// 与上面那条正好相反，所以两条测试必须**分开**写 ——
+    /// 把两者合并成一个"效果类指令"分支，就会丢掉这个区别。
+    #[test]
+    fn g_cut_does_not_block_and_returns_the_next_line() {
+        let src = "IDS0001:{\n\\gCut(2)\n@1(\n  台词\n@@)\n}/";
+        let script = scn_parser::parse(src).expect("应能解析");
+        let mut d = AdvDriver::new(script);
+        d.start_first().expect("应能启动");
+        assert!(
+            matches!(d.advance().expect("应能推进"), Advance::NextLine),
+            "`\\gCut` 不该阻塞，应当直接给出台词"
+        );
+        assert_eq!(d.state().effects, vec![EffectCommand::Cut { mode: 2 }]);
+    }
+
+    /// `\gFlash` / `\gShakeStart` / `\gShakeOff` 都不阻塞，且参数原样排队。
+    #[test]
+    fn flash_and_shake_do_not_block_and_keep_their_parameters() {
+        let src = "IDS0001:{\n\
+                   \\gFlash(1,2,1)\n\
+                   \\gShakeStart(32,32,0,0.5)\n\
+                   \\gShakeOff()\n\
+                   @1(\n  台词\n@@)\n}/";
+        let script = scn_parser::parse(src).expect("应能解析");
+        let mut d = AdvDriver::new(script);
+        d.start_first().expect("应能启动");
+        assert!(
+            matches!(d.advance().expect("应能推进"), Advance::NextLine),
+            "这三条都不阻塞，应当一次走到台词"
+        );
+        assert_eq!(
+            d.state().effects,
+            vec![
+                EffectCommand::Flash {
+                    color: 1,
+                    count: 2,
+                    arg2: Some(1)
+                },
+                EffectCommand::ShakeStart {
+                    amp_x: 32,
+                    amp_y: 32,
+                    period: 0,
+                    arg3_x10: Some(5)
+                },
+                EffectCommand::ShakeOff,
+            ]
+        );
+    }
+
+    /// `\SceneChg` 的过渡种类要存进状态，并且**排一段淡变但不阻塞**。
+    ///
+    /// # 为什么它不阻塞
+    ///
+    /// 原版 `\SceneChg` 的 handler 返回 1，`sub_421D00` 同样 `return 0` ——
+    /// 但推进由**引擎子状态** 2→1→4 自己接管（`sub_424070` 换图 + 起淡入），
+    /// 与 `\gFade` 那条"停在同一条指令上"的阻塞不是一回事。
+    /// 语料佐证：`\gFade(0,…)` → `\SceneChg` → `\gFade(1,…)` 这种配对
+    /// 只有在 `\SceneChg` 不阻塞时才成立（`docs/48abc` §1.2 的样本）。
+    #[test]
+    fn scene_chg_queues_a_600ms_fade_without_blocking() {
+        for (transition, want_color) in [(1i32, 0i32), (2, 1), (3, -1)] {
+            let src = format!(
+                "IDS0001:{{\n\\SceneChg({transition},5,0,0,0,0,0)\n@1(\n  台词\n@@)\n}}/"
+            );
+            let script = scn_parser::parse(&src).expect("应能解析");
+            let mut d = AdvDriver::new(script);
+            d.start_first().expect("应能启动");
+            assert!(
+                matches!(d.advance().expect("应能推进"), Advance::NextLine),
+                "`\\SceneChg({transition})` 不该阻塞"
+            );
+            assert_eq!(d.state().transition, Some(transition));
+            // 过渡种类 1/2 排一段 600 ms 淡变；3（瞬切）什么都不排。
+            if want_color >= 0 {
+                assert_eq!(
+                    d.state().effects,
+                    vec![EffectCommand::SceneFade { color: want_color }],
+                    "transition {transition} 应当排一段 {} 色的 600 ms 淡变",
+                    if want_color == 1 { "白" } else { "黑" }
+                );
+            } else {
+                assert!(
+                    d.state().effects.is_empty(),
+                    "transition {transition} 是瞬切，不该排淡变"
+                );
+            }
+        }
+    }
+
+    /// `\SceneChg` 的立绘三槽仍然写进状态 —— 回归钉子。
+    ///
+    /// 这条逻辑原本靠 `Action::Other{name:"SCENECHG"}` 里的特殊分支运行，
+    /// `rt-vm` 加专用变体后必须跟着搬，否则**整个 ADV 画面白屏**
+    /// （负责人实测抓到过：`state.scene_chg` 恒为 `None`，背景一张都不加载）。
+    #[test]
+    fn scene_chg_writes_background_and_portrait_slots() {
+        let src = "IDS0001:{\n\\SceneChg(3,530,7,9,141,223,336)\n@1(\n  台词\n@@)\n}/";
+        let script = scn_parser::parse(src).expect("应能解析");
+        let mut d = AdvDriver::new(script);
+        d.start_first().expect("应能启动");
+        d.advance().expect("应能推进");
+        assert_eq!(
+            d.state().scene_chg,
+            Some(SceneChange {
+                bg_id: 530,
+                x: 7,
+                y: 9
+            }),
+            "背景号与坐标必须写进状态（否则画面白屏）"
+        );
+        assert_eq!(
+            d.state().portrait_slots,
+            [Some(141), Some(223), Some(336)],
+            "三个立绘槽必须写进状态"
+        );
+    }
+
     // ------------------------------------------------------------ 音频接线
 
     /// **默认静音**：`AdvDriver::new` 不能碰声卡。

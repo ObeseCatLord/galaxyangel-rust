@@ -454,12 +454,72 @@ impl<'a> Iidx<'a> {
     }
 
     /// 按**下标**取 ordinal 条目的值（`adv_rat.tbl` / `adv_sys.tbl` 那种）。
+    ///
+    /// 判据是「`name_off == 0` 且 `key == index`」。
+    /// 如果你手上拿的是「表里声明的下标」（`docs/11` §4.1 的 `#0..#27`、
+    /// 记录里的 `id` 字段），用 [`Iidx::get_by_id`] 语义更直白。
     pub fn get_by_index(&self, section: &str, index: u32) -> Option<&'a [u8]> {
         let sec = self.section_hash(section)?;
         self.records
             .iter()
             .find(|r| r.section == sec && r.name_off == 0 && r.key == index)
             .map(|r| self.value_of(r))
+    }
+
+    /// 按记录里的 **`id` 字段**取 ordinal 条目的值。
+    ///
+    /// # 为什么要和 [`Iidx::get_by_index`] 分开
+    ///
+    /// 两者的判据不同，**在畸形或手工构造的表上会给出不同答案**：
+    ///
+    /// | | 判据 | 语义 |
+    /// |---|---|---|
+    /// | [`Iidx::get_by_index`] | `name_off == 0 && key == index` | 排序键兼当下标 |
+    /// | `get_by_id` | `name_off == 0 && id == index` | 表**自己声明的**下标 |
+    ///
+    /// 全库 301801 条 ordinal 记录上 `id == key` 恒成立（`docs/11` §1.4 已全量验证），
+    /// 所以真实数据里两者结果一致 —— 单测里用一条**改过 `id` 的合成表**钉住了
+    /// 它们确实是两个不同的查询，而不是同一个函数的两个名字。
+    ///
+    /// # 为什么还要多判一次 `name_off == 0`
+    ///
+    /// named 条目的 `id` **恒为 `0xFFFFFFFF`**（`docs/11` §1.4）。只按 `id` 匹配的话，
+    /// `get_by_id(sec, 0xFFFFFFFF)` 会命中**第一条** named 记录，返回一个纯属偶然的
+    /// 名字对应的值 —— 那不是「下标 `0xFFFFFFFF` 的值」，而是「碰巧排在前面的名字」。
+    /// 所以 ordinal 标志位必须一起判。named 条目请走 [`Iidx::get`]。
+    pub fn get_by_id(&self, section: &str, id: u32) -> Option<&'a [u8]> {
+        let sec = self.section_hash(section)?;
+        self.records
+            .iter()
+            .find(|r| r.section == sec && r.name_off == 0 && r.id == id)
+            .map(|r| self.value_of(r))
+    }
+
+    /// 同 [`Iidx::get_by_id`]，但按 UTF-8 转成字符串（不是 UTF-8 时为 `None`）。
+    pub fn get_by_id_str(&self, section: &str, id: u32) -> Option<String> {
+        self.get_by_id(section, id)
+            .and_then(|v| std::str::from_utf8(v).ok())
+            .map(|s| s.to_string())
+    }
+
+    /// 某一段里全部 **ordinal 下标**，升序去重。
+    ///
+    /// 存在的理由：ordinal 的键是**稀疏**的（实测有 `1,2,10,11,…` 这种跳号，
+    /// `docs/11` §1.4），所以「第 n 条记录」不等于「下标 n」。要遍历下标就得
+    /// 先把下标集取出来，不能按下标循环。named 条目（`name_off != 0`）不算下标。
+    pub fn ids_in(&self, section: &str) -> Vec<u32> {
+        let Some(sec) = self.section_hash(section) else {
+            return Vec::new();
+        };
+        let mut ids: Vec<u32> = self
+            .records
+            .iter()
+            .filter(|r| r.section == sec && r.name_off == 0)
+            .map(|r| r.id)
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
     }
 
     /// 按名字取完整条目（含名字/下标等元数据）。
@@ -939,5 +999,130 @@ mod tests {
         let mut bad = raw.clone();
         bad[nrec_off..nrec_off + 4].copy_from_slice(&0x00FF_FFFFu32.to_le_bytes());
         assert!(Iidx::parse(&bad).is_err());
+    }
+
+    // ------------------------------------------------------------ 按 id 取（ordinal）
+    //
+    // 这一组是给 `Adv.tbl` 的 28 条按钮贴图准备的：它们**没有名字**，
+    // 只有 `#0..#27` 的下标，用 `get(段, 名字)` 取不到。
+
+    /// 合成表里的 ordinal 条目 id 就是插入序号（`build_bytes` 的约定），
+    /// 所以这里能直接钉住「按 id 取值」与「按名字取值」互不串味。
+    #[test]
+    fn get_by_id_reads_ordinal_entries() {
+        let raw = sample();
+        let t = Iidx::parse(&raw).unwrap();
+
+        // ADV_RAT 段 3 条 ordinal：#0..#2
+        assert_eq!(t.get_by_id("ADV_RAT", 0), Some(&b"paiscr00.rat"[..]));
+        assert_eq!(t.get_by_index("ADV_RAT", 2), Some(&b"paiscr02.rat"[..]));
+        assert_eq!(t.get_by_id("ADV_RAT", 3), None);
+        assert_eq!(
+            t.get_by_id_str("ADV_RAT", 1).as_deref(),
+            Some("paiscr01.rat")
+        );
+
+        // 段不存在 / 段名写错都只是 None，不 panic
+        assert_eq!(t.get_by_id("NOPE", 0), None);
+        assert_eq!(t.get_by_id_str("NOPE", 0), None);
+    }
+
+    /// named 条目的 `id` 恒为 `0xFFFFFFFF`，所以 `get_by_id(.., 0xFFFFFFFF)`
+    /// **绝不能**命中它 —— 否则会返回「恰巧排在前面那个名字」的值。
+    ///
+    /// 这条判据（`name_off == 0`）与 `docs/11` §1.4 的二分法一致。
+    #[test]
+    fn get_by_id_never_matches_named_entries() {
+        let raw = sample();
+        let t = Iidx::parse(&raw).unwrap();
+        // 表里确实有 named 条目，且它们的 id 是 0xFFFFFFFF
+        assert!(
+            t.records()
+                .iter()
+                .any(|r| r.name_off != 0 && r.id == u32::MAX),
+            "样本里应当有 named 条目"
+        );
+        assert_eq!(
+            t.get_by_id("ADV", u32::MAX),
+            None,
+            "named 条目的 id 是标志位，不是下标"
+        );
+    }
+
+    /// `get_by_id` 与 `get_by_index` 是**两个**查询：
+    /// 把某条记录的 `id` 改掉（`key` 不动）后，两者必须给出不同答案。
+    ///
+    /// 真实数据里 `id == key` 恒成立，所以只有这种合成样本才能证明
+    /// 它们不是同一个函数的两个名字。
+    #[test]
+    fn get_by_id_and_get_by_index_are_distinct_queries() {
+        let raw = sample();
+        let t = Iidx::parse(&raw).unwrap();
+        let nsec = t.section_list().len();
+        let recs_off = 8 + 8 * nsec + 4;
+
+        // 找到第一条 ordinal 记录（`name_off == 0`），把它的 id 从 0 改成 7
+        let first_ord = t
+            .records()
+            .iter()
+            .position(|r| r.name_off == 0)
+            .expect("样本里有 ordinal 条目");
+        assert_eq!(t.records()[first_ord].id, 0);
+        let mut patched = raw.clone();
+        let at = recs_off + first_ord * 24 + 8; // +8 = id 字段
+        patched[at..at + 4].copy_from_slice(&7u32.to_le_bytes());
+
+        let p = Iidx::parse(&patched).unwrap();
+        // key 没动：按 key 查（get_by_index）仍然命中，按 id 查（get_by_id）命中不到 0
+        assert_eq!(
+            p.get_by_index("ADV_RAT", 0),
+            Some(&b"paiscr00.rat"[..]),
+            "key 未改动，按 key 查仍在"
+        );
+        assert_eq!(
+            p.get_by_id("ADV_RAT", 0),
+            None,
+            "id 已改成 7，下标 0 应当查不到"
+        );
+        assert_eq!(
+            p.get_by_id("ADV_RAT", 7),
+            Some(&b"paiscr00.rat"[..]),
+            "按改后的 id 应当命中同一条记录"
+        );
+    }
+
+    /// `ids_in` 返回的是**表声明的下标集**（升序、去重、只含 ordinal）。
+    ///
+    /// 稀疏下标是真实存在的（`docs/11` §1.4：`1,2,10,11,…`），
+    /// 所以这里特意把某条记录的 id 改成 40，验证它出现在集合里且顺序正确。
+    #[test]
+    fn ids_in_reports_sparse_ordinal_ids_sorted_and_deduped() {
+        let raw = sample();
+        let t = Iidx::parse(&raw).unwrap();
+        assert_eq!(t.ids_in("ADV_RAT"), vec![0, 1, 2], "连续下标");
+        assert_eq!(t.ids_in("ADV"), Vec::<u32>::new(), "ADV 段只有 named 条目");
+        assert_eq!(t.ids_in("NOPE"), Vec::<u32>::new(), "段不存在");
+
+        // 造一个稀疏 + 重复的样本
+        let sparse = build(&[(
+            "SPARSE",
+            &[(None, "a"), (None, "b"), (None, "c"), (None, "d")],
+        )]);
+        let t = Iidx::parse(&sparse).unwrap();
+        assert_eq!(t.ids_in("SPARSE"), vec![0, 1, 2, 3]);
+        // 把 id 改成稀疏值（key 不动，仍合法）
+        let nsec = t.section_list().len();
+        let recs_off = 8 + 8 * nsec + 4;
+        let mut patched = sparse.clone();
+        for (i, want) in [(1usize, 10u32), (2, 40), (3, 40)] {
+            let at = recs_off + i * 24 + 8;
+            patched[at..at + 4].copy_from_slice(&want.to_le_bytes());
+        }
+        let p = Iidx::parse(&patched).unwrap();
+        assert_eq!(
+            p.ids_in("SPARSE"),
+            vec![0, 10, 40],
+            "稀疏 + 重复的 id 集应升序去重"
+        );
     }
 }
