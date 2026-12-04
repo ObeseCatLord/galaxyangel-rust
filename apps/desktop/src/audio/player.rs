@@ -82,6 +82,21 @@ pub struct PlayOptions {
     pub max_frames: Option<u64>,
     /// 放完一遍后是否重头再来。
     pub looping: bool,
+    /// **被要求停止时**的淡出曲线（`None` = 立刻停）。
+    ///
+    /// # 为什么淡出必须做在引擎里，而不是调用方
+    ///
+    /// 原版 `StopWave`（`sub_620440A0`）不是直接关 buffer，而是先
+    /// `sub_62042A00(v4, -4700, 0x64)` —— 用 **100ms** 的 `sin()` 斜坡
+    /// 把音量推到 `-4700`（「引擎定义的无声」）再停（`docs/38` §4.7(B)）。
+    ///
+    /// 这个斜坡必须**逐帧乘在样本上**。调用方只持有「停止标志」这一个
+    /// `AtomicBool`，拿不到样本流；能乘包络的只有本文件的驱动循环。
+    /// 所以标志一置上，这里再吐 `duration_ms` 那么长的衰减尾巴，然后才退出。
+    ///
+    /// 少了这一段，「换曲」和「关窗」都会以满幅硬切 —— 听感是「咔」，
+    /// 而不是原版那种 100ms 的收尾。
+    pub fade_out: Option<Fade>,
 }
 
 /// 一次播放的统计量（验收要的全部数字都在这里）。
@@ -282,16 +297,55 @@ where
         }
     };
 
+    // ---- 停止淡出（原版 `StopWave` 的 100ms，`docs/38` §4.7(B)）----
+    //
+    // `fade_out_frames` 是这段衰减尾巴的总帧数；`stop_fade_done` 是
+    // 「已经开始淡出，且已经淡了多少帧」。两者同时为 `Some` 才算在淡出。
+    let fade_out_frames: Option<u64> = opts.fade_out.map(|f| {
+        if sample_rate == 0 {
+            0
+        } else {
+            (f64::from(f.duration_ms()) / 1000.0 * f64::from(sample_rate)).round() as u64
+        }
+    });
+    let mut stop_fade_done: Option<u64> = None;
+    // 淡出包络：`1 - sin(π/2·t/dur)`，与淡入是同一套曲线的镜像。
+    let stop_level = |frames_done: u64| -> f32 {
+        match opts.fade_out {
+            None => 1.0,
+            Some(f) => {
+                let secs = if sample_rate == 0 {
+                    0.0
+                } else {
+                    frames_done as f32 / sample_rate as f32
+                };
+                f.level(secs)
+            }
+        }
+    };
+
     'outer: loop {
         if let Some(max) = opts.max_frames {
             if stats.frames >= max {
                 break;
             }
         }
-        // 外部请求停止（`--title` 关窗时置位）：在缓冲边界退出，
+        // 外部请求停止（`--title` 关窗 / `--adv` 换曲）：在缓冲边界处理，
         // 最多晚一个缓冲（46 ms），不会卡住进程退出。
+        //
+        // 配了 `fade_out` 时**不能立刻 break** —— 那样是满幅硬切（听感是「咔」）。
+        // 原版 `StopWave` 是先用 100ms 斜坡推到 -4700 再停，这里等价：
+        // 进入「淡出尾巴」状态继续吐 `fade_out_frames` 帧，淡完才退出。
         if source.should_stop() {
-            break;
+            let total = fade_out_frames.unwrap_or(0);
+            match stop_fade_done {
+                None if total == 0 => break,
+                None => stop_fade_done = Some(0),
+                // 还在淡，继续吐
+                Some(done) if done < total => {}
+                // 淡完了
+                Some(_) => break,
+            }
         }
 
         // 借一个固定大小的缓冲。它的大小由设备决定（= [`BUFFER_BYTES`]），
@@ -305,6 +359,16 @@ where
             }
             if let Some(max) = opts.max_frames {
                 if stats.frames + filled_frames as u64 >= max {
+                    break;
+                }
+            }
+            // 淡出尾巴剩多少帧：淡完就不要再解码了（解码出来的也放不出去）。
+            //
+            // 这里只比 `done`，**不能**加 `filled_frames` —— `done` 在下面
+            // 每 `take` 一次就同步累加，已经包含当前缓冲里已填的部分。
+            // 两者相加会把进度算成两倍，100ms 的尾巴会缩成 50ms。
+            if let (Some(done), Some(total)) = (stop_fade_done, fade_out_frames) {
+                if done >= total {
                     break;
                 }
             }
@@ -351,17 +415,40 @@ where
                     break;
                 }
             }
+            // 淡出尾巴也不能越过终点：否则最后一个缓冲会在 100ms 之外
+            // 继续按 `level(>=dur) = 0` 写成静音，白白多播几毫秒空气。
+            if let (Some(done), Some(total)) = (stop_fade_done, fade_out_frames) {
+                let allow = total.saturating_sub(done);
+                take = take.min(usize::try_from(allow).unwrap_or(usize::MAX));
+                if take == 0 {
+                    break;
+                }
+            }
 
             let slice = &carry[carry_at..carry_at + take];
             let start = level_at(elapsed_frames);
             let end = level_at(elapsed_frames + take as u64);
+            // 淡出尾巴期间再叠一层停止包络。两个包络**相乘**而不是取小：
+            // 淡入还没走完就被要求停止时，样本必须同时满足「淡入曲线」
+            // 和「淡出曲线」，乘起来是唯一保证单调趋零的合成方式
+            // （取 min 会在淡入上升段跟着上升，听感上是先响一下再收）。
             let dst = &mut buf[filled..filled + take * BYTES_PER_FRAME];
-            gain::write_pcm_ramped(dst, slice, gain_amp, start, end);
+            match (stop_fade_done, fade_out_frames) {
+                (Some(done), Some(_)) => {
+                    let s0 = stop_level(done);
+                    let s1 = stop_level(done + take as u64);
+                    gain::write_pcm_ramped(dst, slice, gain_amp, start * s0, end * s1);
+                }
+                _ => gain::write_pcm_ramped(dst, slice, gain_amp, start, end),
+            }
 
             filled += take * BYTES_PER_FRAME;
             filled_frames += take;
             elapsed_frames += take as u64;
             carry_at += take;
+            if let Some(done) = stop_fade_done.as_mut() {
+                *done += take as u64;
+            }
         }
 
         if filled > 0 {

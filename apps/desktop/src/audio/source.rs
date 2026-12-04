@@ -45,16 +45,21 @@ pub struct WavSource<'a> {
     key: AssetKey,
     /// 解析出来并校正过的 RIFF 头信息。
     info: WavInfo,
-    /// 探测头时越过 `data` 起点的那些字节（0~7 个，是真正的 PCM 数据）。
-    ///
-    /// 必须留着，否则循环时每条流都比上一条少几个字节，块会整体错位。
-    probe_tail: Vec<u8>,
 }
 
 /// `BlockReader` 在这条路径上的具体读取器类型。
 ///
-/// `Chain` 的前半段是 [`WavSource::probe_tail`]（通常为空），后半段是容器流本身。
-pub type DataStream<'a> = io::Chain<io::Cursor<Vec<u8>>, Box<dyn Read + 'a>>;
+/// 就是容器给的流本身（已定位到 `data` 起点）。
+///
+/// # 为什么不再是 `Chain<Cursor, _>`（曾经的真 bug）
+///
+/// 早期版本把「探测头时多读的 0~7 字节」缓存在 `probe_tail` 里，再 `chain`
+/// 到流前面。那在「复用探测那条流」的设计下是对的；但 [`WavSource::reopen`]
+/// 每次都会 `src.open()` 起一条**新流**并精确跳过 `data_offset`，
+/// 此时再拼 `probe_tail` 就把那几个字节**读了两遍**，整个 data 段错位。
+///
+/// 详见 [`WavSource::reopen`] 的注释（含实测数据与影响范围）。
+pub type DataStream<'a> = Box<dyn Read + 'a>;
 
 impl<'a> WavSource<'a> {
     /// 打开一个 wav：读头（流式、只读前缀）并校正 `data_len`。
@@ -66,23 +71,13 @@ impl<'a> WavSource<'a> {
         let logical = src.size(&key).ok();
 
         let mut stream = src.open(&key).map_err(asset_err)?;
-        let (mut prefix, mut info) = probe_header(&mut stream)?;
+        let (prefix, mut info) = probe_header(&mut stream)?;
         fixup_data_len(&prefix, &mut info, logical);
+        // `prefix` 到这里就没用了：`reopen` 会另起一条新流并自己跳过
+        // `data_offset`，不依赖探测阶段读多了多少字节。
+        drop(prefix);
 
-        // 探测时可能读过了 `data_offset`（步长不整除导致的几个字节），
-        // 这几个字节是 **PCM 数据**，不能丢。
-        let probe_tail = if prefix.len() > info.data_offset {
-            prefix.split_off(info.data_offset)
-        } else {
-            Vec::new()
-        };
-
-        Ok(Self {
-            src,
-            key,
-            info,
-            probe_tail,
-        })
+        Ok(Self { src, key, info })
     }
 
     /// 解析出来的头信息（`data_len` 已按容器真实长度校正）。
@@ -130,11 +125,33 @@ impl<'a> WavSource<'a> {
     /// **压缩后**的字节读进内存，实测全库最大 0.72 MiB）。`title.wav` 是 Raw 存储，
     /// 重开是零拷贝。
     pub fn reopen(&self) -> Result<BlockReader<DataStream<'a>>, AudioError> {
+        // **注意：这里起的是全新的一条流**，从头开始读，然后精确跳过
+        // `data_offset` 字节到 `data` 起点。
+        //
+        // # 为什么不能再把 `probe_tail` 拼在前面（曾经的真 bug）
+        //
+        // `probe_tail` 的意思是「探测头时多读过去的那几个字节」。当初的
+        // 设计是复用探测用的**同一条**流，于是这些字节必须补回来。
+        //
+        // 但本函数用的是 `src.open()` —— 一条**新流**，它在 0 位置，
+        // `skip_exact(data_offset)` 之后正好停在 `data` 起点。此时再把
+        // `probe_tail` 拼到前面，就等于把这几个字节**又读了一遍**。
+        //
+        // 后果是**整个 data 段错位 `probe_tail.len()` 个字节**。
+        // 实测：`data_offset = 90` 的文件（所有 SE、所有语音）探测步长是 8，
+        // 于是 `probe_len = 92`、`probe_tail = 2` —— 每一块都错位 2 字节。
+        //
+        // * MS ADPCM：块头 7 字节里有 `bPredictor`，错位后读到 229 这种
+        //   非法值，直接报「坏块」（这就是语音放不出来的原因）；
+        // * IMA ADPCM：块头没有自校验，错位后**不报错**，但解出来是噪音 ——
+        //   更危险，因为「没报错」会被当成「正常」。
+        //
+        // `title.wav` / `BGM_A20.wav` 的 `data_offset = 60` 正好能被 8 整除，
+        // `probe_tail` 为空，所以 BGM 一直是对的 —— 这也是这个 bug 藏了
+        // 这么久的原因：**只有 data_offset 不被 8 整除的文件才会坏**。
         let mut stream = self.src.open(&self.key).map_err(asset_err)?;
         skip_exact(&mut stream, self.info.data_offset as u64)?;
-        // 探测头时多读的那几个字节排在最前面（为空时 Cursor 立刻 EOF）。
-        let chained: DataStream<'a> = io::Cursor::new(self.probe_tail.clone()).chain(stream);
-        BlockReader::new(chained, self.info)
+        BlockReader::new(stream, self.info)
     }
 }
 
@@ -184,12 +201,26 @@ fn probe_header<R: Read>(r: &mut R) -> Result<(Vec<u8>, WavInfo), AudioError> {
     }
 
     loop {
-        // 任何解析错误都只意味着「头还没读全」，继续读；
-        // 真正的格式错误会在读到上限时以 InvalidData 报出来。
-        if let Ok(info) = riff::parse(&buf) {
-            if info.data_offset <= buf.len() {
-                return Ok((buf, info));
+        // 解析错误有两种，**必须分开**：
+        //
+        // * **「头还没读全」**（TooShort / MissingFmt / MissingData）——
+        //   继续读就是了；
+        // * **「这个文件就是不支持」**（NotRiff / NotWave / FmtTooShort /
+        //   UnsupportedFormat）—— 再读 64 KiB 也不会有用。
+        //
+        // 早期版本把两者一律当「没读全」，于是遇到 MS ADPCM（wFormatTag=2）
+        // 的 wav 时会一路读到 64 KiB 上限，报出
+        // 「wav 头超过 65536 字节仍未解析出 data 块」——
+        // **完全误导**：那个文件的头只有 82 字节，问题在格式不是长度。
+        // 实测 `ADV_SE` 有 89/97 个、语音 100% 是这个格式，
+        // 所以这条错误信息曾经把「缺解码器」伪装成「文件损坏」。
+        match riff::parse(&buf) {
+            Ok(info) if info.data_offset <= buf.len() => return Ok((buf, info)),
+            Ok(_) => {} // data 块头还没读全，继续
+            Err(e) if is_definitive(&e) => {
+                return Err(AudioError::Wav(e));
             }
+            Err(_) => {} // 只是没读全，继续
         }
         if buf.len() >= HEADER_PROBE_LIMIT {
             return Err(AudioError::Io(io::Error::new(
@@ -208,6 +239,28 @@ fn probe_header<R: Read>(r: &mut R) -> Result<(Vec<u8>, WavInfo), AudioError> {
             )));
         }
     }
+}
+
+/// 这个解析错误是「文件本质不支持」还是「还没读全」？
+///
+/// 判据：**多读几个字节有没有可能让它变好**。
+///
+/// # `FmtTooShort` **不在**这一类里（踩过一次）
+///
+/// `riff::parse` 算 `fmt ` 的 `take = min(ck_size, available)`；
+/// 当头只读到一部分时，`take < 16` 就会返回 `FmtTooShort`。
+/// 也就是说它**绝大多数情况正是「还没读全」**。
+/// 把它归成「确定不支持」会让所有正常 wav 在头没读全时立刻失败 ——
+/// 实测这条一改，`source.rs` 自己的 4 条测试全红（`Wav(FmtTooShort)`）。
+fn is_definitive(e: &fmt_audio::WavError) -> bool {
+    use fmt_audio::WavError as W;
+    matches!(
+        e,
+        // 12 字节 magic 已经读到，错就是错。
+        W::NotRiff | W::NotWave
+        // `riff::parse` 只在 fmt 与 data 都找到之后才判格式，所以这条是终局。
+        | W::UnsupportedFormat(_)
+    )
 }
 
 /// 按 `riff::parse` 的口径校正 `data_len`。

@@ -24,9 +24,13 @@
 //! 而实际输出的是噪音，那种 bug 最难查。
 
 use crate::ima::{WAVE_FORMAT_IMA_ADPCM, WAVE_FORMAT_PCM};
+use crate::msadpcm::WAVE_FORMAT_MS_ADPCM;
 
 /// `fmt ` chunk 里去掉 `cbSize` 之后的固定部分长度。
 const FMT_BASE_LEN: usize = 16;
+
+/// ADPCM 扩展区里系数表的**最大**项数（Microsoft 规范的 `wNumCoef` 上界）。
+const MAX_NUM_COEF: usize = 7;
 
 /// 解析后的 `fmt ` 信息。
 ///
@@ -34,22 +38,39 @@ const FMT_BASE_LEN: usize = 16;
 /// `docs/38` §6.2 那些反编译片段逐字对照，改名会让对照变难。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WavFormat {
-    /// `WAVE_FORMAT_*`，本作实测恒为 17（IMA ADPCM）。
+    /// `WAVE_FORMAT_*`。本作实测只有两种：17（IMA ADPCM，37 首 BGM + 6 个音效）
+    /// 与 2（MS ADPCM，全部语音 + 89 个音效）。
     pub format_tag: u16,
-    /// 声道数，本作实测恒为 2。
+    /// 声道数。BGM/音效/语音实测**全部是 1 或 2**（IMA 的 BGM 是 2，
+    /// MS 的语音与音效是 1）。
     pub channels: u16,
-    /// 采样率，本作实测恒为 44100。
+    /// 采样率。IMA 的 BGM 是 44100，MS 的语音是 44100、音效是 22050。
     pub sample_rate: u32,
     /// `nAvgBytesPerSec`，本作实测 44251 —— 注意它**不等于**
     /// `sample_rate * block_align`（ADPCM 是压缩格式，别拿它算时长）。
     pub avg_bytes_per_sec: u32,
-    /// `nBlockAlign`，ADPCM 时是**块**大小，本作实测 2048。
+    /// `nBlockAlign`，ADPCM 时是**块**大小。IMA 的 BGM 是 2048，
+    /// MS 的语音是 1024、音效是 512。
     pub block_align: u16,
     /// 位深。ADPCM 时是 nibble 位深 4，不是解码后的 16。
     pub bits_per_sample: u16,
     /// `cbSize` 之后的扩展字节里的 `wSamplesPerBlock`（仅 ADPCM 有意义，
     /// 没有就为 0）。
     pub samples_per_block: u16,
+    /// MS ADPCM 的 `wNumCoef`（系数表项数）。IMA / PCM 恒为 0。
+    ///
+    /// # 为什么要把它带出来
+    ///
+    /// MS ADPCM 的 `bPredictor` 合法范围是「系数表项数 - 1」，而
+    /// **文件可以自带一张表**。实测本作 12872 个 tag=2 文件都是 7 项、
+    /// 且与标准表逐字节相同 —— 但「实测相同」不等于「可以硬编码」：
+    /// mod 换过数据后硬编码会**静默**解错，而这种错听起来只是「音质差」。
+    pub num_coef: u16,
+    /// MS ADPCM 的系数表（`num_coef` 对 `i16`，其余位置为 0）。
+    ///
+    /// 固定 7 项数组而不是 `Vec`：`WavFormat` 要能 `Copy`（上层到处按值传），
+    /// 而 7 是规范的硬上界，不需要动态长度。
+    pub coefs: [[i16; 2]; MAX_NUM_COEF],
 }
 
 impl WavFormat {
@@ -58,9 +79,28 @@ impl WavFormat {
         self.format_tag == WAVE_FORMAT_IMA_ADPCM
     }
 
+    /// 是否是 MS ADPCM。
+    pub const fn is_ms_adpcm(&self) -> bool {
+        self.format_tag == WAVE_FORMAT_MS_ADPCM
+    }
+
     /// 是否是线性 PCM。
     pub const fn is_pcm(&self) -> bool {
         self.format_tag == WAVE_FORMAT_PCM
+    }
+
+    /// 本层能解的分块 ADPCM 格式（IMA 或 MS）。
+    pub const fn is_block_adpcm(&self) -> bool {
+        self.is_ima_adpcm() || self.is_ms_adpcm()
+    }
+
+    /// MS ADPCM 的系数表切片（只有前 `num_coef` 项有效）。
+    ///
+    /// 返回空切片表示「文件没带表」—— 调用方应当回退到标准表
+    /// （[`crate::msadpcm::Coefficients::STANDARD`]）。
+    pub fn coef_slice(&self) -> &[[i16; 2]] {
+        let n = (self.num_coef as usize).min(MAX_NUM_COEF);
+        &self.coefs[..n]
     }
 }
 
@@ -230,14 +270,39 @@ pub fn parse(buf: &[u8]) -> Result<WavInfo, WavError> {
                 } else {
                     0
                 };
+                // MS ADPCM 还要再往后读：wNumCoef(2) + wNumCoef 对 (i16,i16)。
+                //
+                // 实测本作 tag=2 的 `fmt ` 长度恰好 **50 字节**
+                // （16 固定 + 2 cbSize + 2 spb + 2 wNumCoef + 7·4 系数 = 50），
+                // cbSize 声明 32 = 2 + 2 + 28，自洽。
+                let tag = u16le(p, 0).ok_or(WavError::FmtTooShort)?;
+                let mut num_coef = 0u16;
+                let mut coefs = [[0i16; 2]; MAX_NUM_COEF];
+                if tag == WAVE_FORMAT_MS_ADPCM && take >= 22 {
+                    // 用 min 夹住：声明值可以比实际字节多（坏数据），
+                    // 读不到的对保持 0（随后 `coef_slice` 只返回读到的部分）。
+                    let declared = usize::from(u16le(p, 20).unwrap_or(0)).min(MAX_NUM_COEF);
+                    let available = (take - 22) / 4;
+                    let n = declared.min(available);
+                    for (i, slot) in coefs.iter_mut().enumerate().take(n) {
+                        let at = 22 + 4 * i;
+                        // i16（有符号）：系数里有 -256 / -208 这类负值，
+                        // 按 u16 读会把它们变成 65280 这种天文数字。
+                        slot[0] = u16le(p, at).unwrap_or(0) as i16;
+                        slot[1] = u16le(p, at + 2).unwrap_or(0) as i16;
+                    }
+                    num_coef = n as u16;
+                }
                 format = Some(WavFormat {
-                    format_tag: u16le(p, 0).ok_or(WavError::FmtTooShort)?,
+                    format_tag: tag,
                     channels: u16le(p, 2).ok_or(WavError::FmtTooShort)?,
                     sample_rate: u32le(p, 4).ok_or(WavError::FmtTooShort)?,
                     avg_bytes_per_sec: u32le(p, 8).ok_or(WavError::FmtTooShort)?,
                     block_align: u16le(p, 12).ok_or(WavError::FmtTooShort)?,
                     bits_per_sample: u16le(p, 14).ok_or(WavError::FmtTooShort)?,
                     samples_per_block,
+                    num_coef,
+                    coefs,
                 });
             }
             b"fact" => {
@@ -260,7 +325,7 @@ pub fn parse(buf: &[u8]) -> Result<WavInfo, WavError> {
 
     let format = format.ok_or(WavError::MissingFmt)?;
     let (data_offset, data_len) = data.ok_or(WavError::MissingData)?;
-    if !format.is_ima_adpcm() && !format.is_pcm() {
+    if !format.is_block_adpcm() && !format.is_pcm() {
         return Err(WavError::UnsupportedFormat(format.format_tag));
     }
 

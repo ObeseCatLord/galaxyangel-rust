@@ -1,0 +1,1446 @@
+//! ADV 场景音频：把 `\Bgm` / `\Se` / `\Voice` 三个脚本动作变成**真能听见的声音**。
+//!
+//! # 这个文件解决什么问题
+//!
+//! 在它之前，`adv_driver.rs` 把 `Action::PlayBgm` / `PlaySe` / `PlayVoice`
+//! 全部吞进 `side_effects += 1` —— 数字在涨，但**一个采样都没进设备**。
+//! 本模块补上「查表 → 找容器 → 起播放线程 → 换曲时收掉上一路」这条链路。
+//!
+//! # 三层结构（每层的职责边界是硬的）
+//!
+//! | 层 | 在这 | 做什么 |
+//! |---|---|---|
+//! | 语义层 | [`ChannelSet`] | 编号 → 文件名（`adv_sound.tbl`）、几路并发、谁该打断谁 |
+//! | 线程层 | [`VoiceChannel`] | 每一路一个线程 + 一个停止标志 |
+//! | 设备层 | [`crate::audio::play_with_stop`] | 已有代码，一行没改语义 |
+//!
+//! # 为什么「一路一个线程」而不是自己写 mixer
+//!
+//! 原版是**软件混音**：9 路（7 SE + 1 语音 + 1 BGM）的声音在 exe 里
+//! 相加成一路再交给 DirectSound 的**单个** buffer（`docs/38` §4.4）。
+//! 我们没有那台 mixer，但 `waveOut` 本身支持**多个设备句柄**，
+//! 于是让 Windows 的混音器替我们做件事：
+//!
+//! * 每一路 `waveOutOpen` 一个句柄，操作系统混；
+//! * 每路一条线程，互不阻塞（BGM 无限循环时不会挡住 SE）；
+//! * 停止 = 置标志，线程在 ≤46 ms 内收尾（并走 100ms 淡出）。
+//!
+//! **代价**（必须写清楚，不能假装没有）：原版是**一个** buffer、一段
+//! 确定的软件混音；我们是 N 个 buffer 交给系统混。两者听感等价，
+//! 但**采样级不等价** —— 所以 `PlayReport` 的数字只能证明「这一路自己
+//! 吐了多少样本」，不能证明「原版在同一时刻是什么波形」。
+//!
+//! # 与 `BackgroundBgm`（`--title` 用的那个）的区别
+//!
+//! `BackgroundBgm` 是**一次性**的：起一个线程、播一首、关窗时停，生命周期
+//! 等于窗口。ADV 需要的是**可反复换曲的通道**：播 35 次不同的 BGM、
+//! 76 次不同的 SE，中间还要互相打断。所以这里不复用 `BackgroundBgm`，
+//! 而是把「一路声音」抽象成 [`VoiceChannel`]（名字沿用「声道」的旧义），
+//! 由 [`ChannelSet`] 管多路。
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+
+use fmt_tbl::Iidx;
+
+use super::library::Library;
+use super::{gain, play_with_stop, PlayReport, PlayRequest};
+use asset_source::AssetKey;
+
+/// `adv_sound.tbl` 的容器位置：`gadat000.pak` 第 7 条（`docs/35` §6.2 实测）。
+///
+/// 不写死「打开哪个容器」而是按名字全局搜（[`SoundTable::open`]），
+/// 是因为写死编号会在换数据版本时静默失效 —— 而静默失效的音频最难查。
+const SOUND_TABLE_NAME: &str = "adv_sound.tbl";
+
+/// BGM 表段名（字节级证据：exe 里 `0x000E2318` 处有字面量 `ADV_BGM`）。
+const SECTION_BGM: &str = "ADV_BGM";
+
+/// 音效表段名（字节级证据：exe 里 `0x000E2E34` 处有字面量 `ADV_SE`）。
+const SECTION_SE: &str = "ADV_SE";
+
+/// ADV 场景最多几路音效并发（`sub_41D960` 的 `v10 = 7`，`docs/38` §4.4）。
+pub const MAX_SE_CHANNELS: usize = 7;
+
+/// 一个脚本里的音频动作，已经解析成「要播哪个文件」。
+///
+/// # 为什么要把「编号」和「文件名」分开
+///
+/// `\Bgm(0,35,3,2.0,3.0)` 里的 `35` 是**表的键**，不是文件名。
+/// 表把 `35` 映射到 `BGM_A16.wav`（`ADV_BGM` 段）。
+/// 直接把 `35` 拼成 `BGM_A35.wav` 会静默找不到文件 ——
+/// 这正是本任务开始前的状态（而且 `BGM_A35` 根本不存在，只到 A24）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdvSound {
+    /// 播这一首 BGM（文件名已查表得到，如 `BGM_A16.wav`）。
+    Bgm { file: String },
+    /// 停 BGM（脚本里 `\Bgm(0,0,...)`；id 0 在 `ADV_BGM` 里没有条目）。
+    StopBgm,
+    /// 播这个音效。
+    Se { file: String, id: u32 },
+    /// 这个 SE 编号在表里有条目但值是空的（`ADV_SE` 的 4、5）——
+    /// **不是错误**，是原版数据里就「没有声音」。
+    SeSilent { id: u32 },
+    /// 编号在表里查不到。附上编号与段名，报告里能直接看出是哪张表的洞。
+    Missing { section: &'static str, id: u32 },
+}
+
+/// `adv_sound.tbl` 的样子：两张「编号 → 文件名」的映射。
+///
+/// # 为什么要在内存里解析成 `HashMap` 而不是每次查表
+///
+/// `Iidx` 的 `get_by_index` 是**线性扫描**（`records.iter().find(...)`）。
+/// 一个 30 分钟的 ADV 场景会发上百次音频动作，每次线性扫 134 条记录
+/// 加起来仍然是微秒级 —— 但更要紧的是：解析成 map 之后，
+/// 「这个编号在不在表里」变成**一次哈希**，错误处理路径变短，
+/// 而错误处理正是这里最容易出 bug 的地方（见 [`AdvSound::Missing`]）。
+pub struct SoundTable {
+    /// BGM：编号 → 文件名。
+    bgm: std::collections::HashMap<u32, String>,
+    /// SE：编号 → 文件名（空串表示「这条声音是空的」）。
+    se: std::collections::HashMap<u32, String>,
+}
+
+impl SoundTable {
+    /// 从资源库找到并解析 `adv_sound.tbl`。
+    ///
+    /// # 为什么整块读进内存
+    ///
+    /// 表只有 **1315 字节**（`tools/iidx_dump.py` 实测 decomp=1315）。
+    /// 「真流式」铁律针对的是 4 MB 的 wav，不是 1.3 KB 的索引 ——
+    /// 为了 1.3 KB 去搞一个流式表解析器是本末倒置。
+    pub fn open(lib: &Library) -> Result<Self, String> {
+        let key = AssetKey::path(SOUND_TABLE_NAME);
+        let (src, key) = lib
+            .locate(&key)
+            .ok_or_else(|| format!("容器里找不到 {SOUND_TABLE_NAME}"))?;
+        let size = src.size(&key).map_err(|e| e.to_string())?;
+        // 设上限防止把「一个 4 MB 的同名 wav」当表读进来。
+        const MAX_TABLE_BYTES: u64 = 256 * 1024;
+        if size > MAX_TABLE_BYTES {
+            return Err(format!(
+                "{SOUND_TABLE_NAME} 有 {size} 字节，超过 {MAX_TABLE_BYTES} 的上限，疑似认错文件"
+            ));
+        }
+        let buf = src.read_small(&key, MAX_TABLE_BYTES as usize)
+            .map_err(|e| e.to_string())?;
+        let table = Iidx::parse(&buf).map_err(|e| format!("{SOUND_TABLE_NAME} 解析失败: {e}"))?;
+
+        Ok(Self {
+            bgm: collect_section(&table, SECTION_BGM),
+            se: collect_section(&table, SECTION_SE),
+        })
+    }
+
+    /// 直接从一个表的字节构造（单测用，不碰容器）。
+    #[cfg(test)]
+    #[allow(dead_code, reason = "留给将来的合成表单测；当前所有测试都走真实容器")]
+    fn from_bytes(buf: &[u8]) -> Result<Self, String> {
+        let table = Iidx::parse(buf).map_err(|e| e.to_string())?;
+        Ok(Self {
+            bgm: collect_section(&table, SECTION_BGM),
+            se: collect_section(&table, SECTION_SE),
+        })
+    }
+
+    /// BGM 编号对应的文件名。`None` = 表里没有这一条。
+    pub fn bgm_file(&self, id: u32) -> Option<&str> {
+        self.bgm.get(&id).map(String::as_str).filter(|s| !s.is_empty())
+    }
+
+    /// SE 编号对应的文件名。空串也返回 `Some("")`，由调用方区分「空条目」。
+    pub fn se_file(&self, id: u32) -> Option<&str> {
+        self.se.get(&id).map(String::as_str)
+    }
+
+    /// 表里有多少条 BGM（诊断用）。
+    pub fn bgm_len(&self) -> usize {
+        self.bgm.len()
+    }
+
+    /// 表里有多少条 SE（诊断用）。
+    pub fn se_len(&self) -> usize {
+        self.se.len()
+    }
+
+    /// 把 `\Bgm` 的编号解析成动作。
+    ///
+    /// # id 0 = 「停 BGM」是**推断**，不是实证
+    ///
+    /// 依据（三条都只是强相关，不是直接读到分支）：
+    /// 1. `ADV_BGM` 段里**没有** 0 这一条；
+    /// 2. 脚本里 `\Bgm(0,0,...)` 出现 17 次，**每次都紧跟** `\gfade` / `\gCut` /
+    ///    `\SceneChg` —— 全是「场景要换掉了」的位置；
+    /// 3. 其余 1402 次 `\bgm` 的第 2 参从不落在 0 以外的空档。
+    ///
+    /// 反向证据不存在（没有哪一处 `\Bgm(0,...)` 看起来像要播东西）。
+    /// 所以按「停」实现，**但调用方必须知道这是推断**：
+    /// 万一是「播 BGM 编号 0」，我们的行为是不出声，而不是放错曲子。
+    pub fn resolve_bgm(&self, id: u32) -> AdvSound {
+        if id == 0 {
+            return AdvSound::StopBgm;
+        }
+        match self.bgm_file(id) {
+            Some(f) => AdvSound::Bgm { file: f.to_owned() },
+            None => AdvSound::Missing {
+                section: SECTION_BGM,
+                id,
+            },
+        }
+    }
+
+    /// 把 `\Se` 的编号解析成动作。
+    pub fn resolve_se(&self, id: u32) -> AdvSound {
+        match self.se_file(id) {
+            Some("") => AdvSound::SeSilent { id },
+            Some(f) => AdvSound::Se {
+                file: f.to_owned(),
+                id,
+            },
+            None => AdvSound::Missing {
+                section: SECTION_SE,
+                id,
+            },
+        }
+    }
+}
+
+/// 把一个段里的 ordinal 条目收成 `编号 → 文件名`。
+///
+/// # 为什么值要按 Latin-1 解
+///
+/// 文件名字段是**纯 ASCII**（`BGM_A16.wav`），但 `Iidx` 的值是原始字节，
+/// 若某条含 0x80 以上的字节，`from_utf8` 会整条失败并把它变成「查不到」——
+/// 那是**静默丢声音**。`value_latin1` 永远不会失败，最坏情况是名字里
+/// 出现几个乱码字符（随后 `locate` 找不到，报 `Missing`，可诊断）。
+fn collect_section(table: &Iidx<'_>, section: &str) -> std::collections::HashMap<u32, String> {
+    let mut out = std::collections::HashMap::new();
+    for entry in table.entries_in(section) {
+        // `adv_sound.tbl` 的两段都是 **ordinal** 条目：名字字段为空
+        // （`name_off == 0`，物化后就是 `Entry::name == None`），
+        // 编号存在 `key` 里。named 条目没有编号，强行当编号用会跟真正的
+        // 编号撞车（同段里若两者都有），所以跳过。
+        if entry.name.is_some() {
+            continue;
+        }
+        out.insert(entry.key, entry.value_latin1());
+    }
+    out
+}
+
+/// 一路声音（BGM / 一句语音 / 一个音效）的播放线程。
+///
+/// # 生命周期
+///
+/// `start` 起线程 → 线程自己跑 `play_with_stop` 到播完/被打断 → 主线程
+/// 要么 `stop`（打断，等线程收尾），要么让它自己跑完再 `collect` 取报告。
+///
+/// **`Drop` 会 stop**：一路声音忘在手里不能变成「进程退了还在响」，
+/// 也不能变成「线程泄漏」。所以这里宁可多等一个缓冲（≤46 ms + 100ms 淡出）。
+pub struct VoiceChannel {
+    /// 停止标志（`true` = 请收尾）。
+    stop: Arc<AtomicBool>,
+    /// 线程句柄。`stop`/`collect` 会取走它。
+    handle: Option<std::thread::JoinHandle<Result<PlayReport, String>>>,
+    /// 这一路在播什么（报告用）。
+    label: String,
+}
+
+impl VoiceChannel {
+    /// 起一路。`label` 只用于报告。
+    ///
+    /// # 为什么 `Library` 要 `move` 进去
+    ///
+    /// 线程需要 `'static`。`Library` 里有 `HubArchive`，而 `HubArchive`
+    /// 里的文件句柄池是 `Mutex`（见 `crates/fmt-hub/src/archive.rs`），
+    /// 结构上**不能**廉价共享给多个线程的 `'static` 生命周期。
+    /// 所以每个通道各持一份 `Library`（12 个容器索引，每个 ≤152 KiB，
+    /// 实测总计约 1.2 MB）。9 路并发最多 11 MB —— 相比 16 GB 内存可接受，
+    /// 而且**这就是不写 mixer 的代价**，明写在这里而不是藏起来。
+    fn start(lib: Library, req: PlayRequest, label: String) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_for_thread = Arc::clone(&stop);
+
+        let handle = std::thread::spawn(move || -> Result<PlayReport, String> {
+            play_with_stop(&lib, &req, Some(stop_for_thread)).map_err(|e| e.to_string())
+        });
+
+        Self {
+            stop,
+            handle: Some(handle),
+            label,
+        }
+    }
+
+    /// 这一路在播什么（`BGM_A16.wav` / `SE sea_0003.wav` 之类）。
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
+    /// 请求停止，并**等线程收尾**（含 100ms 淡出）。
+    ///
+    /// 返回这一路实际播了多少；线程 panic 或出错时返回 `Err`。
+    pub fn stop(mut self) -> Result<PlayReport, String> {
+        self.stop.store(true, Ordering::Relaxed);
+        match self.handle.take() {
+            Some(h) => h.join().unwrap_or_else(|_| Err("播放线程 panic 了".to_owned())),
+            None => Err("线程已经取走过".to_owned()),
+        }
+    }
+
+    /// 不等：只置标志。用于「要收好几路，先一起置位再一起等」。
+    fn request_stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+
+    /// 线程是否已经结束（非阻塞，用于 SE 回收）。
+    fn is_finished(&self) -> bool {
+        self.handle.as_ref().is_some_and(|h| h.is_finished())
+    }
+
+    /// 取回一个**已经结束**的线程的报告（未结束则返回 `None`，不阻塞）。
+    fn take_if_finished(&mut self) -> Option<Result<PlayReport, String>> {
+        if !self.is_finished() {
+            return None;
+        }
+        self.handle
+            .take()
+            .map(|h| h.join().unwrap_or_else(|_| Err("播放线程 panic 了".to_owned())))
+    }
+}
+
+impl Drop for VoiceChannel {
+    fn drop(&mut self) {
+        // 兜底：不 join 会泄漏线程；不置标志会一直循环下去。
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// 一个 ADV 场景的全部音频通道。
+///
+/// # 通道上限（照 `docs/38` §4.4）
+///
+/// | 通道 | 路数 | 原版证据 |
+/// |---|---:|---|
+/// | BGM | 1（换曲即打断旧的） | `sub_41D860` → `sub_4033B0` 单槽 |
+/// | 语音 | 1（新语音打断旧语音） | `sub_41FBE0` 单槽 `this+234` |
+/// | 音效 | 7（满了丢最旧的） | `sub_41D960` 的 `v10 = 7` |
+///
+/// 7 路 SE **不是上限而是固定轮数**：原版就是 7 个槽循环复用，
+/// 所以「第 8 个 SE」会盖掉最早那个 —— 这里如实照做，而不是无限起线程。
+pub struct ChannelSet {
+    /// 共享的「编号 → 文件名」表（所有通道一份）。
+    table: SoundTable,
+    /// 数据目录（每起一路要新开一份 `Library`）。
+    lib_dir: std::path::PathBuf,
+    /// 当前 BGM（`None` = 没在放）。
+    bgm: Option<VoiceChannel>,
+    /// 当前语音。
+    voice: Option<VoiceChannel>,
+    /// 最多 7 路音效。
+    se: Vec<VoiceChannel>,
+    /// 全局增益（原版配置块里的三路音量）。
+    gains: Gains,
+    /// 累计起了多少路（报告用：证明「真的有声音进了设备」）。
+    started: u64,
+    /// 累计正常播完多少路。
+    finished: u64,
+    /// 已播完各路的报告（序号、标签、报告），报告里贴实测数字。
+    pub reports: Vec<(String, PlayReport)>,
+    /// 起线程失败的次数（容器打不开之类）。
+    pub failures: Vec<String>,
+    /// 已停止的 BGM 次数（`\Bgm(0,...)`）。
+    pub bgm_stops: u64,
+    /// 因为表里没有而跳过的次数（按段名分组）。
+    pub missing: std::collections::BTreeMap<(&'static str, u32), u64>,
+    /// 单调递增的「总播出帧数」，供外部采样（证明在动）。
+    pub frames_total: Arc<AtomicU64>,
+}
+
+/// 三路增益（原版配置块的 `+20` / `+28` / `+36`）。
+///
+/// # 为什么单独一个结构体
+///
+/// `docs/38` 与任务书对「语音 / 音效」哪个是 179、哪个是 658 **说法相反**
+/// （见 [`Gains::DEFAULT`] 的注释）。把它们收进一个结构体之后，
+/// 将来仲裁结果出来只需要改**一处**，不必去三个调用点各改一遍。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Gains {
+    /// BGM（配置块 `+20`，`sub_40C650` 返回 700）。
+    pub bgm: i32,
+    /// 语音（配置块 `+28`，`sub_40C660` 返回 179）。
+    pub voice: i32,
+    /// 音效（配置块 `+36`，`sub_40C670` 返回 658）。
+    pub se: i32,
+}
+
+impl Gains {
+    /// 原版默认值。
+    ///
+    /// # ⚠ 语音/音效这两个数存在文档冲突，这里跟 exe 反汇编
+    ///
+    /// * `docs/38` L233-244 / L464-468：`sub_40C660()` 返回 **179** 标为
+    ///   **语音**（`+28`），`sub_40C670()` 返回 **658** 标为 **音效**（`+36`）。
+    /// * 任务书说「阶段 2 音效 179」「阶段 3 语音 658」—— **正好相反**。
+    ///
+    /// 这里采用 `docs/38` 的版本，因为它是**按地址逐函数抄下来的**，
+    /// 而任务书那一行没有给地址。若仲裁结果相反，改 `DEFAULT` 三行即可。
+    pub const DEFAULT: Self = Self {
+        bgm: gain::DEFAULT_BGM_GAIN,
+        voice: gain::DEFAULT_VOICE_GAIN,
+        se: gain::DEFAULT_SE_GAIN,
+    };
+}
+
+impl ChannelSet {
+    /// 打开表并准备通道（**不起任何声音**）。
+    pub fn open() -> Result<Self, String> {
+        let lib = Library::open_default()?;
+        let table = SoundTable::open(&lib)?;
+        Ok(Self {
+            table,
+            lib_dir: fmt_hub::data_dir(),
+            bgm: None,
+            voice: None,
+            se: Vec::new(),
+            gains: Gains::DEFAULT,
+            started: 0,
+            finished: 0,
+            reports: Vec::new(),
+            failures: Vec::new(),
+            bgm_stops: 0,
+            missing: std::collections::BTreeMap::new(),
+            frames_total: Arc::new(AtomicU64::new(0)),
+        })
+    }
+
+    /// 覆盖三路增益（单测 / 验收用）。
+    pub fn with_gains(mut self, gains: Gains) -> Self {
+        self.gains = gains;
+        self
+    }
+
+    /// 表里有几条 BGM / SE（诊断）。
+    pub fn table_sizes(&self) -> (usize, usize) {
+        (self.table.bgm_len(), self.table.se_len())
+    }
+
+    /// 只查表、不出声：编号 → BGM 解析结果（`--play-adv-sound` 的解析预览）。
+    pub fn resolve_bgm_for_report(&self, id: u32) -> AdvSound {
+        self.table.resolve_bgm(id)
+    }
+
+    /// 只查表、不出声：编号 → SE 解析结果。
+    pub fn resolve_se_for_report(&self, id: u32) -> AdvSound {
+        self.table.resolve_se(id)
+    }
+
+    /// 起了多少路 / 正常播完多少路。
+    pub fn counts(&self) -> (u64, u64) {
+        (self.started, self.finished)
+    }
+
+    /// 当前 BGM 的标签（`None` = 没在放）。
+    pub fn bgm_label(&self) -> Option<&str> {
+        self.bgm.as_ref().map(VoiceChannel::label)
+    }
+
+    /// 当前语音的标签。
+    pub fn voice_label(&self) -> Option<&str> {
+        self.voice.as_ref().map(VoiceChannel::label)
+    }
+
+    /// 当前在放的音效标签（最多 7 个）。
+    pub fn se_labels(&self) -> Vec<&str> {
+        self.se.iter().map(VoiceChannel::label).collect()
+    }
+
+    /// 起一路新声音（内部用）。
+    ///
+    /// `Library::open_default()` 在这里调用 —— **每路一份**，理由见
+    /// [`VoiceChannel::start`] 的注释。失败只记进 `failures` 不 panic：
+    /// 一次容器打不开不该让整个 ADV 卡死（画面还要继续）。
+    fn spawn(&mut self, req: PlayRequest, label: String) -> Option<VoiceChannel> {
+        let lib = match Library::open_dir(&self.lib_dir) {
+            Ok(l) => l,
+            Err(e) => {
+                self.failures.push(format!("{label}: 打开容器失败 {e}"));
+                return None;
+            }
+        };
+        self.started += 1;
+        Some(VoiceChannel::start(lib, req, label))
+    }
+
+    /// 换 BGM。**旧的先淡出收掉，再起新的**（原版 `sub_4033B0` 是单槽覆盖，
+    /// 覆盖前那次 `StopWave` 就带 100ms 淡出）。
+    ///
+    /// # 为什么停止要同步等
+    ///
+    /// 先置标志、`join`，再起新的。看起来「等一个缓冲 + 100ms」很浪费，
+    /// 但这是**唯一**能保证「换曲时不会两首同时响」的做法：若新旧并行，
+    /// 重叠期就是两首 BGM 混在一起（明显不是原版行为）。
+    ///
+    /// 最多阻塞 `46 (缓冲) + 100 (淡出) + 200 (设备排空) ≈ 350 ms`，
+    /// 脚本驱动是一屏一屏推进的，这个量级不会被感知。
+    pub fn play_bgm(&mut self, id: u32) {
+        match self.table.resolve_bgm(id) {
+            AdvSound::StopBgm => self.stop_bgm(),
+            AdvSound::Bgm { file } => {
+                let req = PlayRequest {
+                    key: AssetKey::path(&file),
+                    gain: self.gains.bgm,
+                    // **未确认**：ADV BGM 的淡入时长。
+                    //
+                    // `sub_41D860` 调 `sub_403420(*(this+1), 1u, 0, v4)`，
+                    // 第 4 参 `v4` 被透传成 `PlayWave` 的淡入时长
+                    // （`docs/38` §4.6）—— 但 `v4` 的**取值文档里没有**，
+                    // 只知它来自脚本参数，可能就是我们丢弃的 `\Bgm` 第 4/5 参
+                    // （那两个浮点时间，实测 `2.0` / `3.0` / `1.5`）。
+                    //
+                    // 这里取 0（不淡入）而不是猜 3000：猜 3000 会让「每首 BGM
+                    // 前 3 秒渐强」变成一个我们**编造**的效果；取 0 至少是
+                    // 「原版参数尚未破译」的诚实表达。要改只需改这一行。
+                    fade_in_ms: 0,
+                    looping: true, // `sub_403420(..., 1u, ...)` 第 2 参 = 循环
+                    max_secs: None,
+                    fade_out_ms: super::STOP_FADE_OUT_MS,
+                };
+                let label = format!("BGM {file}");
+                // 先收旧的（若有），保证单槽语义。
+                self.reap_stopped_bgm();
+                if let Some(ch) = self.spawn(req, label) {
+                    self.bgm = Some(ch);
+                }
+            }
+            AdvSound::Missing { section, id } => {
+                *self.missing.entry((section, id)).or_insert(0) += 1;
+            }
+            // BGM 通道不会收到这两种（它们在 SE 段），保守地忽略而不是 panic。
+            AdvSound::Se { .. } | AdvSound::SeSilent { .. } => {}
+        }
+    }
+
+    /// 停 BGM（`\Bgm(0,...)`）。
+    pub fn stop_bgm(&mut self) {
+        self.bgm_stops += 1;
+        if let Some(ch) = self.bgm.take() {
+            match ch.stop() {
+                Ok(r) => {
+                    self.finished += 1;
+                    self.frames_total
+                        .fetch_add(r.frames, Ordering::Relaxed);
+                    self.reports.push(("BGM(停止)".to_owned(), r));
+                }
+                Err(e) => self.failures.push(format!("停 BGM: {e}")),
+            }
+        }
+    }
+
+    /// 播一个音效。
+    ///
+    /// # 满了怎么办
+    ///
+    /// 原版是 7 个固定槽依次覆盖，等价于「第 8 个盖掉第 1 个」。
+    /// 这里用「满了就停最旧那个再起新的」达成同样效果 ——
+    /// 差别只在「最旧那个是被淡出收回还是被硬覆盖」，听感上更接近
+    /// 原版（原版覆盖前也会走 `StopWave`）。
+    pub fn play_se(&mut self, id: u32) {
+        // 先回收已经自然播完的槽，别让它们白占位置。
+        self.reap_finished_se();
+        match self.table.resolve_se(id) {
+            AdvSound::SeSilent { .. } => {
+                // 表里有条目、值是空串 —— 原版数据就是「这条没声音」。
+                // 不记 missing（那不是洞），也不出声。
+            }
+            AdvSound::Se { file, id } => {
+                let req = PlayRequest {
+                    key: AssetKey::path(&file),
+                    gain: self.gains.se,
+                    fade_in_ms: 0,
+                    looping: false, // SE 是单次
+                    max_secs: None,
+                    fade_out_ms: super::STOP_FADE_OUT_MS,
+                };
+                if self.se.len() >= MAX_SE_CHANNELS {
+                    // 停最旧的一路，给新的腾位置。
+                    let old = self.se.remove(0);
+                    match old.stop() {
+                        Ok(r) => {
+                            self.finished += 1;
+                            self.frames_total.fetch_add(r.frames, Ordering::Relaxed);
+                            self.reports.push((format!("SE {file}"), r));
+                        }
+                        Err(e) => self.failures.push(format!("停最旧 SE: {e}")),
+                    }
+                }
+                let label = format!("SE {file}");
+                if let Some(ch) = self.spawn(req, label) {
+                    self.se.push(ch);
+                }
+                let _ = id;
+            }
+            AdvSound::Missing { section, id } => {
+                *self.missing.entry((section, id)).or_insert(0) += 1;
+            }
+            AdvSound::Bgm { .. } | AdvSound::StopBgm => {}
+        }
+    }
+
+    /// 播一句语音（新语音打断旧语音，`sub_41FBE0` 单槽）。
+    pub fn play_voice(&mut self, name: &str) {
+        // 原版语音槽只有一个：先收旧的。
+        self.stop_voice();
+        // 语音文件名不带扩展名（脚本里是 `GAE01002`），表里存的也是裸名。
+        // 加 `.wav` 是因为容器里的键带扩展名（`gae01002.wav` 实测存在）。
+        let file = if name.to_ascii_lowercase().ends_with(".wav") {
+            name.to_owned()
+        } else {
+            format!("{name}.wav")
+        };
+        let req = PlayRequest {
+            key: AssetKey::path(&file),
+            gain: self.gains.voice,
+            fade_in_ms: 0,
+            // 语音是单次；播完要能通知脚本推进（原版靠 `WM_USER` 完成通知，
+            // 我们暂不接那套，见 docs/38 §4.8 —— 只在报告里体现播完）。
+            looping: false,
+            max_secs: None,
+            fade_out_ms: super::STOP_FADE_OUT_MS,
+        };
+        let label = format!("VOICE {file}");
+        if let Some(ch) = self.spawn(req, label) {
+            self.voice = Some(ch);
+        }
+    }
+
+    /// 停当前语音（打断）。
+    fn stop_voice(&mut self) {
+        if let Some(ch) = self.voice.take() {
+            match ch.stop() {
+                Ok(r) => {
+                    self.finished += 1;
+                    self.frames_total.fetch_add(r.frames, Ordering::Relaxed);
+                    self.reports.push(("VOICE(打断)".to_owned(), r));
+                }
+                Err(e) => self.failures.push(format!("停语音: {e}")),
+            }
+        }
+    }
+
+    /// 把已经自己播完的 SE 槽收出来（不进 `reports` 就永远看不到数字）。
+    pub fn reap_finished_se(&mut self) {
+        let mut i = 0;
+        while i < self.se.len() {
+            if let Some(res) = self.se[i].take_if_finished() {
+                let ch = self.se.remove(i);
+                let label = ch.label().to_owned();
+                match res {
+                    Ok(r) => {
+                        self.finished += 1;
+                        self.frames_total.fetch_add(r.frames, Ordering::Relaxed);
+                        self.reports.push((label, r));
+                    }
+                    Err(e) => self.failures.push(format!("{label}: {e}")),
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// 若 BGM 线程已经自己结束，把它收掉。
+    ///
+    /// # 为什么通常什么都不做
+    ///
+    /// ADV 的 BGM 是**循环**的（`sub_403420(..., 1u, ...)`），正常情况下
+    /// 永远不会自己结束。这个函数只在「设备打不开 / 解码失败导致线程
+    /// 提前退出」时才有活干 —— 那种情况下槽位是死的，必须收掉，
+    /// 否则下一次换曲会留下一个永远不响的 `Some(ch)`。
+    fn reap_stopped_bgm(&mut self) {
+        let Some(ch) = self.bgm.as_mut() else {
+            return;
+        };
+        if !ch.is_finished() {
+            // 关键：先把旧的停掉（含 100ms 淡出），否则会有两首同时响。
+            let old = self.bgm.take().expect("刚判过 Some");
+            match old.stop() {
+                Ok(r) => {
+                    self.finished += 1;
+                    self.frames_total.fetch_add(r.frames, Ordering::Relaxed);
+                    self.reports.push(("BGM(换曲)".to_owned(), r));
+                }
+                Err(e) => self.failures.push(format!("换曲停旧 BGM: {e}")),
+            }
+        }
+    }
+
+    /// 收尾：停掉全部通道（场景结束 / 进程退出）。
+    ///
+    /// # 顺序
+    ///
+    /// SE → 语音 → BGM。BGM 最后停，因为它是 100ms 淡出里最长听感的一项，
+    /// 先停会让「结尾拖一条声音的尾巴」变成「BGM 在 SE 之后突兀消失」。
+    pub fn shutdown(&mut self) {
+        // 一起置位（并行收尾），再逐个 join —— 总耗时是 max(各路) 而不是 sum。
+        for ch in &self.se {
+            ch.request_stop();
+        }
+        if let Some(ch) = &self.voice {
+            ch.request_stop();
+        }
+        if let Some(ch) = &self.bgm {
+            ch.request_stop();
+        }
+        self.reap_finished_se();
+        self.stop_voice();
+        self.stop_bgm();
+    }
+
+    /// 有没有还在响的声音。
+    pub fn is_playing(&self) -> bool {
+        self.bgm.is_some() || self.voice.is_some() || !self.se.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 数据目录不存在就跳过（CI 上没有游戏数据，项目里的统一约定）。
+    fn set_or_skip() -> Option<ChannelSet> {
+        let dir = fmt_hub::data_dir();
+        if !dir.is_dir() {
+            eprintln!("跳过：{} 不存在", dir.display());
+            return None;
+        }
+        match ChannelSet::open() {
+            Ok(s) => Some(s),
+            Err(e) => {
+                eprintln!("跳过：打开 adv_sound.tbl 失败 {e}");
+                None
+            }
+        }
+    }
+
+    // ------------------------------------------------------- 查表（纯逻辑）
+
+    /// 编号 **必须** 经过 `adv_sound.tbl`，不能自己拼 `BGM_A{id}.wav`。
+    ///
+    /// `35 → BGM_A16.wav` 是本文件存在的全部理由：`\Bgm(0,35,...)` 出现
+    /// 15 次，而 `BGM_A35.wav` **不存在**（容器里只有 A01..A24）。
+    /// 自己拼名字的话，玩家听到的是「这首歌没有声音」而不是报错。
+    #[test]
+    fn bgm_id_maps_through_table_not_by_name() {
+        let Some(set) = set_or_skip() else { return };
+        assert_eq!(
+            set.table.resolve_bgm(35),
+            AdvSound::Bgm {
+                file: "BGM_A16.wav".to_owned()
+            },
+            "编号 35 必须是 BGM_A16.wav（A 族只到 A24，35 拼不出来）"
+        );
+        assert_eq!(
+            set.table.resolve_bgm(39),
+            AdvSound::Bgm {
+                file: "title.wav".to_owned()
+            },
+            "编号 39 是标题曲"
+        );
+    }
+
+    /// **编号 35 找不到 `BGM_A35.wav`** 这条要作为「反向证据」钉住：
+    /// 如果哪天有人把查表改回拼名字，这个断言会先失败。
+    #[test]
+    fn naive_filename_scheme_would_miss() {
+        let Some(set) = set_or_skip() else { return };
+        for id in [35u32, 36, 37, 40, 41, 42, 44] {
+            let naive = format!("BGM_A{id:02}.wav");
+            let via_table = match set.table.resolve_bgm(id) {
+                AdvSound::Bgm { file } => Some(file),
+                _ => None,
+            };
+            assert!(
+                via_table.is_some(),
+                "编号 {id} 应在表里（拼名方案给的是 {naive}）"
+            );
+            assert_ne!(
+                via_table.as_deref(),
+                Some(naive.as_str()),
+                "编号 {id} 不该恰好等于拼名结果 —— 若相等这条反向证据就失效了"
+            );
+        }
+    }
+
+    /// `\Bgm(0,...)` = 停 BGM。**这是推断**（见 [`SoundTable::resolve_bgm`]）。
+    ///
+    /// 断言的是「我们的选择」，不是「原版如此」—— 所以测试名里写 inferred。
+    #[test]
+    fn bgm_id_zero_is_inferred_as_stop() {
+        let Some(set) = set_or_skip() else { return };
+        assert_eq!(
+            set.table.resolve_bgm(0),
+            AdvSound::StopBgm,
+            "id 0 在 ADV_BGM 里没有条目，按「停」处理"
+        );
+    }
+
+    /// `ADV_SE` 的 4、5 两条**值是空串**：原版数据就是「这条没声音」。
+    ///
+    /// 必须与「编号不在表里」区分开 —— 前者是合法的静音，后者是数据洞。
+    #[test]
+    fn empty_se_entries_are_silent_not_missing() {
+        let Some(set) = set_or_skip() else { return };
+        for id in [4u32, 5] {
+            assert_eq!(
+                set.table.resolve_se(id),
+                AdvSound::SeSilent { id },
+                "ADV_SE 的 {id} 是空条目，应判为「静音」而不是「缺失」"
+            );
+        }
+    }
+
+    /// `ADV_SE` 的**全部**编号必须与实测一致。
+    ///
+    /// # 为什么钉全表而不是抽样
+    ///
+    /// 初版这条测试用了 `[6, 10, 11, 20, 27, 100, 130, 151, ...]` —— 其中
+    /// **100 根本不在表里**（真表是 `90..99` 然后跳到 `110`），于是测试
+    /// 立刻失败。这正说明「凭想象填编号」必然出错：`ADV_SE` 的编号是
+    /// 稀疏的、有洞的（缺 8、9、14-17、31、35、39、45-59、73-89、100-109、
+    /// 208、306-899、906+）。把**全部 97 个**键钉死之后，任何「表变了」
+    /// 或「解析漂了」都会立刻暴露。
+    #[test]
+    fn adv_se_has_exactly_the_measured_keys() {
+        let Some(set) = set_or_skip() else { return };
+        let mut keys: Vec<u32> = set.table.se.keys().copied().collect();
+        keys.sort_unstable();
+        let expected: Vec<u32> = vec![
+            1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29,
+            30, 32, 33, 34, 36, 37, 38, 40, 41, 42, 43, 44, 60, 61, 62, 63, 64, 65, 66, 67, 68,
+            69, 70, 71, 72, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 110, 111, 112, 113, 114,
+            115, 130, 131, 132, 133, 134, 135, 136, 150, 151, 200, 201, 202, 203, 204, 205, 206,
+            207, 209, 210, 211, 212, 300, 301, 302, 303, 304, 305, 900, 901, 902, 903, 904, 905,
+        ];
+        assert_eq!(keys, expected, "ADV_SE 的编号集合必须与实测一致");
+        assert_eq!(keys.len(), 97, "实测 97 条");
+    }
+
+    /// `ADV_BGM` 的编号集合与文件名映射必须与实测一致。
+    ///
+    /// 关键几条：`35 → BGM_A16.wav`（不是 A35）、`39 → title.wav`、
+    /// `43 → BGM_S04.wav`。`ADV_BGM` 里**没有 0**，这就是「id 0 = 停」的
+    /// 主要依据之一。
+    #[test]
+    fn adv_bgm_has_exactly_the_measured_keys() {
+        let Some(set) = set_or_skip() else { return };
+        let mut keys: Vec<u32> = set.table.bgm.keys().copied().collect();
+        keys.sort_unstable();
+        let expected: Vec<u32> = vec![
+            1, 2, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28,
+            29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
+        ];
+        assert_eq!(keys, expected, "ADV_BGM 的编号集合必须与实测一致");
+        assert_eq!(keys.len(), 37, "实测 37 条");
+        assert!(!keys.contains(&0), "ADV_BGM 里没有 0（这是 id 0 = 停的依据）");
+    }
+
+    /// 真实脚本里出现过的 SE 编号必须都能解析出文件名。
+    ///
+    /// 这组编号是上一条「全表钉死」的子集，取的是**真实脚本里出现过**的
+    /// 那些（`\Se` 第 4 参的实测分布），并且刻意覆盖 `sea_` / `ses_` 两族
+    /// 与 900 段。
+    #[test]
+    fn script_se_ids_all_resolve() {
+        let Some(set) = set_or_skip() else { return };
+        let ids = [6u32, 7, 10, 13, 20, 27, 30, 44, 60, 99, 110, 151, 200, 212, 300, 305, 900];
+        for id in ids {
+            match set.table.resolve_se(id) {
+                AdvSound::Se { file, .. } => {
+                    assert!(
+                        file.to_ascii_lowercase().ends_with(".wav"),
+                        "编号 {id} 的文件名应带 .wav，实际 {file:?}"
+                    );
+                }
+                other => panic!("编号 {id} 应有音效文件，实际 {other:?}"),
+            }
+        }
+    }
+
+    /// 不存在的编号必须报 `Missing`（而不是 panic、也不是静默当成静音）。
+    #[test]
+    fn unknown_id_reports_missing() {
+        let Some(set) = set_or_skip() else { return };
+        assert_eq!(
+            set.table.resolve_bgm(9999),
+            AdvSound::Missing {
+                section: SECTION_BGM,
+                id: 9999
+            }
+        );
+        assert_eq!(
+            set.table.resolve_se(9999),
+            AdvSound::Missing {
+                section: SECTION_SE,
+                id: 9999
+            }
+        );
+    }
+
+    // ------------------------------------------------------------ 真出声
+
+    /// **实际播放验证**：起 BGM / SE / 语音三路，让它真播，再核对数字。
+    ///
+    /// # 这个测试证明什么
+    ///
+    /// 1. `waveOutOpen` 返回 0（设备真的打开了）；
+    /// 2. `waveOutWrite` 成功次数 > 0，字节数 ≈ 秒数 × 44100 × 2；
+    /// 3. 循环 BGM 的 `passes >= 2`（真的从头重播了）；
+    /// 4. 三路**同时**存在（7 SE + 1 语音 + 1 BGM 的上限允许）；
+    /// 5. 换曲时旧的被打断（`BGM(换曲)` 报告里有非零帧数）。
+    ///
+    /// # 为什么要 `--ignored`
+    ///
+    /// 它要真开声卡、真出声 3 秒。默认 `cargo test` 跑上千个测试，
+    /// 不该让其中一个把音频设备占住、还在 CI 上必然失败。
+    /// 所以标 `#[ignore]`，验收时显式跑：
+    ///
+    /// ```text
+    /// cargo test --offline -p desktop --all-targets -- --ignored --nocapture adv_audio
+    /// ```
+    #[test]
+    #[ignore = "要真开声卡并出声约 3 秒；验收时用 --ignored 显式跑"]
+    fn real_playback_bgm_se_voice() {
+        let Some(mut set) = set_or_skip() else { return };
+        println!("=== 实际播放验证 ===");
+
+        // ① BGM：编号 39 = title.wav（100 秒，循环）。放 2 秒后换曲。
+        set.play_bgm(39);
+        assert_eq!(
+            set.bgm_label(),
+            Some("BGM title.wav"),
+            "BGM 应已起播"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2000));
+
+        // ② 换曲：编号 43 = BGM_S04.wav。旧的必须被收掉（进 reports）。
+        set.play_bgm(43);
+        assert_eq!(set.bgm_label(), Some("BGM BGM_S04.wav"), "应已换曲");
+        let switched: Vec<_> = set
+            .reports
+            .iter()
+            .filter(|(l, _)| l.contains("换曲") || l.contains("停止"))
+            .collect();
+        assert!(
+            !switched.is_empty(),
+            "换曲后应留下上一首的报告（被打断的那一路）"
+        );
+        for (label, r) in &switched {
+            println!(
+                "{label}: 帧 {} | 缓冲 {} | 字节 {} | 音频 {:.3}s | 遍数 {}",
+                r.frames,
+                r.buffers,
+                r.bytes,
+                r.audio_secs(),
+                r.passes
+            );
+            assert!(r.frames > 0, "{label} 被打断前应真的播出过样本");
+            assert!(r.buffers > 0, "{label} 应真的 write 过缓冲");
+            if let Some(c) = r.call_report {
+                assert_eq!(c.open, 0, "waveOutOpen 必须成功");
+                assert!(c.write_ok > 0, "waveOutWrite 必须成功过");
+                assert_eq!(c.write_fail, 0, "不该有失败的 write");
+                println!(
+                    "  waveOut: open={} write_ok={} write_fail={} reset={} close={}",
+                    c.open, c.write_ok, c.write_fail, c.reset, c.close
+                );
+            }
+        }
+
+        // ③ SE：起 3 路。
+        //
+        // 历史：补 MS ADPCM 解码器之前，`ADV_SE` 的 97 条里只有 6 条能播
+        // （其余 89 条是 wFormatTag=2）。解码器接入后 **93/93 全部可解码**
+        // （见 `se_format_census_ima_vs_ms_adpcm`），所以这里可以随便挑。
+        //
+        // 挑的这 3 路刻意**混着两种格式**，这样一次就能覆盖两条解码路径：
+        //   id 3   = ses_0003.wav  tag=17（IMA ADPCM）1.149s
+        //   id 131 = sea_0502.wav  tag=17（IMA ADPCM）1.000s
+        //   id 903 = ses_0304.wav  tag=2 （**MS ADPCM**）1.513s ← 最长
+        //
+        // **实测时长**（wav 头 fact/rate，非估算，全是 22050 Hz）：
+        let se_before = set.se_labels().len();
+        set.play_se(3);
+        set.play_se(131);
+        set.play_se(903);
+        let se_now = set.se_labels().len();
+        println!("SE 槽位：起 3 路前 {se_before} 个，起完 {se_now} 个");
+        assert!(
+            se_now <= MAX_SE_CHANNELS,
+            "并发 SE 不得超过 {MAX_SE_CHANNELS} 路（原版 sub_41D960 的 7 轮）"
+        );
+
+        // ④ 语音：GAE01002（真实脚本里出现过的名字）。
+        //
+        // 语音是 **MS ADPCM(2)**，解码器补齐后**能出声了**。
+        // 这里断言它真的播出样本（帧数 > 0），而不只是「通道接受了动作」——
+        // 「能打开」和「能出声」是两件事，必须验证到帧。
+        set.play_voice("GAE01002");
+        assert_eq!(set.voice_label(), Some("VOICE GAE01002.wav"));
+
+        // ⑤ 三路并发：BGM + SE + 语音的槽位必须能同时在。
+        assert!(set.is_playing(), "应有多路同时在播");
+
+        // ⑥ 等语音放一会儿（它 4.02 秒，比 SE 长），确认它在真的吐样本。
+        std::thread::sleep(std::time::Duration::from_millis(1900));
+        // `reap_finished_se` 只在 `play_se` / `shutdown` 里被调 —— 播完的 SE
+        // 不会自己「冒」进 `reports`。这里必须显式收一次，否则下面数到 0。
+        set.reap_finished_se();
+        let se_reports: Vec<_> = set
+            .reports
+            .iter()
+            .filter(|(l, _)| l.starts_with("SE "))
+            .collect();
+        println!("自然播完的 SE 报告数：{}", se_reports.len());
+        // 3 路 SE 都必须是 IMA ADPCM、都该完整播完。
+        assert_eq!(
+            se_reports.len(),
+            3,
+            "3 路 IMA SE 都应完整播完；失败：{:?}",
+            set.failures
+        );
+        // 播完的 SE 必须真的吐过样本（不是空跑）。
+        let se_frames: u64 = set
+            .reports
+            .iter()
+            .filter(|(l, _)| l.starts_with("SE "))
+            .map(|(_, r)| r.frames)
+            .sum();
+        println!("SE 合计帧数：{se_frames}");
+        assert!(se_frames > 0, "SE 应真的播出过样本");
+
+        // ⑥ 收尾（每路走 100ms 淡出）。
+        set.shutdown();
+        assert!(!set.is_playing(), "shutdown 后不应还有声音");
+
+        let (started, finished) = set.counts();
+        println!("起播 {started} 路 | 收尾 {finished} 路");
+        println!("累计帧数 {}", set.frames_total.load(Ordering::Relaxed));
+        for (label, r) in &set.reports {
+            println!(
+                "  {label}: 帧 {} 缓冲 {} 字节 {} {:.3}s 遍 {}",
+                r.frames,
+                r.buffers,
+                r.bytes,
+                r.audio_secs(),
+                r.passes
+            );
+        }
+        assert!(started >= 6, "应起过至少 6 路（2 BGM + 3 SE + 1 语音）");
+        // 解码器补齐后，**不该再有格式导致的失败**。
+        //
+        // 这条断言以前写的是「恰好 1 条语音 MS ADPCM 失败」——
+        // 那是当时的真实现状。现在 MS ADPCM 能解了，所以改成「零失败」。
+        // 若它再变红，说明又出现了放不出声音的资源，必须查清而不是放宽。
+        assert!(
+            set.failures.is_empty(),
+            "不该有失败（语音 MS ADPCM 已支持）：{:?}",
+            set.failures
+        );
+        // 语音必须真的播出过样本 —— 这是「语音能出声了」的硬证据。
+        let voice_reports: Vec<_> = set
+            .reports
+            .iter()
+            .filter(|(l, _)| l.starts_with("VOICE"))
+            .collect();
+        for (label, r) in &voice_reports {
+            println!("{label}: 帧 {} | {:.3}s", r.frames, r.audio_secs());
+            assert!(r.frames > 0, "{label} 应真的播出过样本");
+        }
+        assert_eq!(
+            set.missing.len(),
+            0,
+            "用的编号都该在表里，缺的是 {:?}",
+            set.missing
+        );
+    }
+
+    /// **格式盘点**：把「哪些 SE 能播、哪些不能」用实测钉住。
+    ///
+    /// # 这个测试为什么必须存在
+    ///
+    /// 它是一台**能力缺口的报警器**。第一版写它的时候，
+    /// `ADV_SE` 97 条里有 **89 条是 MS ADPCM（wFormatTag = 2）**，
+    /// 而 `crates/fmt-audio` 只解 PCM(1) / IMA ADPCM(17) ——
+    /// 于是脚本里绝大多数音效根本放不出声音，能播的只有 6 个。
+    ///
+    /// 当时这条测试把「只有 6 个能播」钉死，并在注释里写明
+    /// 「将来补了 MS ADPCM 解码器，这条测试会失败并提醒更新」。
+    /// **它确实在解码器接入后失败了**，这就是它该有的行为：
+    /// 能力变了，报告和注释必须跟着变，不能靠人记得去改。
+    ///
+    /// 现在解码器已补齐，断言改为「全部可解码」。
+    #[test]
+    fn se_format_census_ima_vs_ms_adpcm() {
+        let Some(set) = set_or_skip() else { return };
+        let lib = match Library::open_default() {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("跳过：{e}");
+                return;
+            }
+        };
+
+        let mut ima = Vec::new();
+        let mut ms = Vec::new();
+        let mut missing = Vec::new();
+        for (id, name) in &set.table.se {
+            if name.is_empty() {
+                continue;
+            }
+            let key = AssetKey::path(name);
+            let Some((src, k)) = lib.locate(&key) else {
+                missing.push(*id);
+                continue;
+            };
+            // 只用 `WavSource::open` 判定：它内部会流式读头并做格式校验，
+            // 正是我们要区分的那件事。
+            //
+            // **不要**先用 `read_small` 探一眼 —— `read_small` 对超过内部
+            // 上限的资源直接拒绝（`sea_0103.wav` 就超了），于是所有 SE
+            // 都会被误判成「容器缺失」。第一版就是这么错的：
+            // 报「容器缺失 95 个、可播 0 个」，而真相是 6 个可播、89 个
+            // 是 MS ADPCM。
+            match super::super::source::WavSource::open(src, k) {
+                Ok(_) => ima.push(*id),
+                Err(e) => match err_tag(&e) {
+                    // 格式认得、只是别的原因失败 —— 算可播。
+                    Some(17) | Some(1) => ima.push(*id),
+                    _ => ms.push(*id),
+                },
+            }
+        }
+
+        ima.sort_unstable();
+        ms.sort_unstable();
+        println!(
+            "ADV_SE 格式盘点：能打开 {} 个 | 打不开 {} 个 {:?} | 容器缺失 {:?}",
+            ima.len(),
+            ms.len(),
+            ms,
+            missing
+        );
+
+        // 这是「解码器补齐之后」的实测基线：**95 个 SE 全部能打开**。
+        //
+        // 算术（实测，不是推算）：
+        //   `ADV_SE` 段共 **97** 条记录
+        //   − **2** 条空值（id 4、5，合法的「这条没声音」，
+        //     见 `empty_se_entries_are_silent_not_missing`）
+        //   = **95** 条有文件名，全部可解码。
+        assert_eq!(
+            ima.len(),
+            95,
+            "能打开的 SE 应有 95 个（97 条 - 2 条空值 4/5）；实际 {} 个，打不开的是 {:?}",
+            ima.len(),
+            ms
+        );
+        assert!(
+            ms.is_empty(),
+            "不该还有打不开的 SE（MS ADPCM 解码器已接入）：{ms:?}"
+        );
+        assert!(missing.is_empty(), "不该有容器里找不到的 SE：{missing:?}");
+        println!("✅ 结论：95/95 个 SE 全部可解码（含 89 个 MS ADPCM）");
+    }
+
+    /// 语音格式盘点：真实语音全是 MS ADPCM，**解码器现在支持它**。
+    ///
+    /// # 这条测试曾经的样子
+    ///
+    /// 补 MS ADPCM 解码器之前，这里断言的是「全部 tag=2，且打不开」——
+    /// 它当时正确地反映了「语音一句都放不出来」。
+    /// 解码器接入后**它失败了**，这就是它存在的意义：提醒
+    /// 「能力缺口变了，注释和报告要跟着改」。
+    ///
+    /// 现在断言的是：这 4 个真实语音**都能打开、都能解出样本**。
+    /// 抽 4 个名字覆盖 `GA*` / `GA1*` / `3B*` 三族。
+    #[test]
+    fn voice_files_decode_with_ms_adpcm() {
+        let Some(_set) = set_or_skip() else { return };
+        let lib = match Library::open_default() {
+            Ok(l) => l,
+            Err(_) => return,
+        };
+        let names = [
+            "gae01002.wav",
+            "ga101003.wav",
+            "ga198010_bl.wav",
+            "3b309001.wav",
+        ];
+        let mut checked = 0;
+        for n in names {
+            let key = AssetKey::path(n);
+            let Some((src, k)) = lib.locate(&key) else {
+                eprintln!("跳过 {n}：容器里没有");
+                continue;
+            };
+            // 走真正要用的那条路：能打开就说明 MS ADPCM 已被支持。
+            match super::super::source::WavSource::open(src, k) {
+                Ok(wav) => {
+                    let rate = wav.sample_rate();
+                    let fact = wav.fact_frames();
+                    println!("{n}: 可解码 | {rate} Hz | fact {fact:?}");
+                    assert!(rate > 0, "{n} 应报出采样率");
+                    checked += 1;
+                }
+                Err(e) => panic!("{n} 应能解码（MS ADPCM 已支持），实际失败：{e}"),
+            }
+        }
+        assert!(checked >= 3, "至少应验证 3 个语音文件，实际 {checked}");
+        println!("✅ 结论：语音（MS ADPCM）现在可解码 ⇒ 能出声");
+    }
+
+    /// **流式解码 vs 整块解码必须一致**（MS ADPCM 专用回归）。
+    ///
+    /// # 这个测试是怎么来的
+    ///
+    /// 补了 MS ADPCM 解码器之后，`decode_all_mono` 与 ffmpeg **逐样本完全
+    /// 相等**（实测 5 个文件、max diff = 0）。但**真播放**时语音报：
+    ///
+    /// ```text
+    /// MS ADPCM 解码失败: 块 1 的声道 0 的 bPredictor=229 超出系数表范围（坏块）
+    /// ```
+    ///
+    /// `bPredictor=229` 明显不是「系数表越界」，而是**读到了错误的位置**：
+    /// 块头被解成了别的字节。播放走的是 `BlockReader`（流式，一块一块读），
+    /// 而 `decode_all_mono` 走的是整块内存。两条路结果必须一致 ——
+    /// 不一致就说明流式的**定位/分块**有问题。
+    ///
+    /// 这条测试把两者钉在一起，任何一条路坏掉都会红。
+    #[test]
+    fn streaming_matches_batch_for_ms_adpcm() {
+        let lib = match Library::open_default() {
+            Ok(l) => l,
+            Err(_) => return,
+        };
+        // 挑一个**多块**的 MS ADPCM（块 1 就出错，说明不是首块问题）。
+        for name in ["gae01002.wav", "sea_0103.wav"] {
+            let key = AssetKey::path(name);
+            let Some((src, k)) = lib.locate(&key) else {
+                eprintln!("跳过 {name}");
+                continue;
+            };
+            let mut rd = match src.open(&k) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("跳过 {name}: {e}");
+                    continue;
+                }
+            };
+            let mut wav = Vec::new();
+            if rd.read_to_end(&mut wav).is_err() {
+                continue;
+            }
+            // ① 整块解（参照）
+            let (_, batch) = match fmt_audio::decode_all_mono(&wav) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("跳过 {name}: 整块解码失败 {e}");
+                    continue;
+                }
+            };
+            // ② 流式解（真播放用的那条路）：`reopen()` 直接给 BlockReader
+            let wav_src = match super::super::source::WavSource::open(src, k) {
+                Ok(w) => w,
+                Err(e) => panic!("{name} 应能打开: {e}"),
+            };
+            let mut reader = match wav_src.reopen() {
+                Ok(r) => r,
+                Err(e) => panic!("{name} 应能重开流: {e}"),
+            };
+            let mut streamed = Vec::new();
+            loop {
+                match reader.next_chunk() {
+                    Ok(Some(c)) => streamed.extend_from_slice(&c),
+                    Ok(None) => break,
+                    Err(e) => panic!("{name} 流式解码失败：{e}（整块解出 {} 帧）", batch.len()),
+                }
+            }
+            // ③ 逐样本比
+            let n = streamed.len().min(batch.len());
+            let mut worst = 0i32;
+            let mut first_bad = None;
+            for i in 0..n {
+                let d = (i32::from(streamed[i]) - i32::from(batch[i])).abs();
+                if d != 0 && first_bad.is_none() {
+                    first_bad = Some(i);
+                }
+                worst = worst.max(d);
+            }
+            println!(
+                "{name}: 整块 {} 帧 | 流式 {} 帧 | 比较 {n} | max diff {worst} | 首个不同 {:?}",
+                batch.len(),
+                streamed.len(),
+                first_bad
+            );
+            assert_eq!(
+                first_bad, None,
+                "{name} 流式与整块解码在该样本处开始不一致"
+            );
+            assert!(
+                streamed.len() >= batch.len(),
+                "{name} 流式帧数 {} 少于整块 {}",
+                streamed.len(),
+                batch.len()
+            );
+        }
+    }
+
+    /// **一次性对拍工具**（不是回归测试）：把某个 wav 解出来的 PCM 写成
+    /// 裸 `i16` 小端文件，供外部参考解码器（ffmpeg）逐样本比较。
+    ///
+    /// 用法：
+    /// ```text
+    /// GA_DUMP_WAV=gae01002.wav GA_DUMP_OUT=C:\tmp\a.pcm \
+    ///   cargo test --offline -p desktop -- --ignored --nocapture dump_decoded
+    /// ```
+    ///
+    /// 「能出声」不等于「解对了」—— MS ADPCM 的 nibble 顺序、声道交错、
+    /// 预测系数、`idelta` 更新时机，任何一处错都仍然是「有声音」，
+    /// 只是听起来像噪音或音调错。所以必须和独立实现逐样本比。
+    #[test]
+    #[ignore = "手工对拍工具，需要 GA_DUMP_WAV / GA_DUMP_OUT"]
+    fn dump_decoded_for_reference() {
+        use std::io::Write as _;
+        // 没给环境变量就**正常跳过**，不 panic —— 否则
+        // `cargo test -- --ignored` 会把它算成一次失败，
+        // 掩盖真正的问题（第一版就是这么把验收搞成 3 passed / 1 failed 的）。
+        let (Ok(name), Ok(out)) = (
+            std::env::var("GA_DUMP_WAV"),
+            std::env::var("GA_DUMP_OUT"),
+        ) else {
+            eprintln!("跳过：没设 GA_DUMP_WAV / GA_DUMP_OUT（这是手工对拍工具）");
+            return;
+        };
+        let lib = Library::open_default().expect("容器应能打开");
+        let key = AssetKey::path(&name);
+        let (src, k) = lib.locate(&key).expect("容器里应有这个文件");
+        let mut rd = src.open(&k).expect("应能开流");
+        let mut wav = Vec::new();
+        rd.read_to_end(&mut wav).expect("应能读完");
+        let (info, pcm) = fmt_audio::decode_all_mono(&wav).expect("应能解码");
+        let mut f = std::fs::File::create(&out).expect("应能写");
+        for s in &pcm {
+            f.write_all(&s.to_le_bytes()).expect("写样本");
+        }
+        println!(
+            "{}: tag={} rate={} frames={} fact={:?} -> {}",
+            name,
+            info.format.format_tag,
+            info.format.sample_rate,
+            pcm.len(),
+            info.fact_samples,
+            out
+        );
+    }
+
+    /// 从 `WavSource::open` 的错误里取出 `wFormatTag`。
+    ///
+    /// # 为什么按**类型**匹配而不是按错误串
+    ///
+    /// `e.to_string()` 的措辞会随文案改动漂移，用 `contains("0x0002")`
+    /// 这种方式分类，等于把测试的稳定性绑在中文提示语上。
+    /// `AudioError::Wav(WavError::UnsupportedFormat(tag))` 才是**结构化的**真相。
+    fn err_tag(e: &fmt_audio::AudioError) -> Option<u16> {
+        match e {
+            fmt_audio::AudioError::Wav(fmt_audio::WavError::UnsupportedFormat(t)) => Some(*t),
+            _ => None,
+        }
+    }
+
+    /// **循环验证**：短曲子放久一点，`passes` 必须 > 1。
+    ///
+    /// # 为什么单独一条
+    ///
+    /// 上面那条只放 2 秒，`title.wav` 有 100 秒，永远进不了第二遍 ——
+    /// 于是「循环」这个本任务最要紧的行为**完全没被验证**。
+    /// 这条挑一首能在几秒内放完的曲子，放够两遍的时间。
+    ///
+    /// 循环语义照 `docs/38` §4.6：`loop { seek 回 data 起点 }`，
+    /// 不看 `smpl`（wav 里根本没有那个块）。
+    #[test]
+    #[ignore = "要真开声卡并出声数秒；验收时用 --ignored 显式跑"]
+    fn real_playback_bgm_loops() {
+        let Some(mut set) = set_or_skip() else { return };
+
+        // 在表里找一首**盒子最小**的 BGM —— 最短的曲子最快进第二遍。
+        let lib = Library::open_default().expect("容器应能打开");
+        let mut shortest: Option<(u32, String, u64)> = None;
+        for id in 1..=44u32 {
+            let AdvSound::Bgm { file } = set.table.resolve_bgm(id) else {
+                continue;
+            };
+            let key = AssetKey::path(&file);
+            let Some((src, k)) = lib.locate(&key) else {
+                continue;
+            };
+            let Ok(size) = src.size(&k) else { continue };
+            if shortest.as_ref().is_none_or(|(_, _, s)| size < *s) {
+                shortest = Some((id, file, size));
+            }
+        }
+        let Some((id, file, size)) = shortest else {
+            eprintln!("跳过：表里一首 BGM 都找不到");
+            return;
+        };
+        println!("挑最短的一首：编号 {id} = {file}（{size} 字节）");
+
+        // 先只读头，拿到真实时长来决定等多久 —— 不猜。
+        let (src, k) = lib.locate(&AssetKey::path(&file)).expect("刚找到过");
+        let wav = super::super::source::WavSource::open(src, k).expect("wav 头应能解析");
+        let secs = wav.sample_rate();
+        let frames = wav.fact_frames().expect("BGM 应有 fact");
+        let duration = f64::from(frames) / f64::from(secs);
+        println!(
+            "  采样率 {secs} Hz | fact {frames} 帧 | 时长 {duration:.3}s"
+        );
+        // 放 1.6 遍，确保确实跨过接缝进入第二遍。
+        let wait = (duration * 1.6).min(40.0);
+        println!("  放 {wait:.2} 秒（≈1.6 遍），期望 passes >= 2");
+
+        set.play_bgm(id);
+        std::thread::sleep(std::time::Duration::from_secs_f64(wait));
+        set.shutdown();
+
+        // shutdown 会走 100ms 淡出，报告里拿到的是「播到这里为止」的数字。
+        let mut total_passes = 0u32;
+        let mut total_frames = 0u64;
+        for (label, r) in &set.reports {
+            println!(
+                "  {label}: 帧 {} | {:.3}s | 遍数 {} | 缓冲 {}",
+                r.frames,
+                r.audio_secs(),
+                r.passes,
+                r.buffers
+            );
+            total_passes = total_passes.max(r.passes);
+            total_frames += r.frames;
+        }
+        println!(
+            "  合计帧 {total_frames} / 最大遍数 {total_passes}（一次回放 {frames} 帧 = 1 遍）"
+        );
+
+        // **硬断言**：真的播了至少一整遍 + 进入下一遍。
+        assert!(
+            total_frames > u64::from(frames),
+            "总帧数应超过一遍（{total_frames} vs {frames}）"
+        );
+        assert!(
+            total_passes >= 2,
+            "循环应进入第二遍，实际 passes = {total_passes}"
+        );
+    }
+}

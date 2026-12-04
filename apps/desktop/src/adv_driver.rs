@@ -171,15 +171,98 @@ pub struct AdvDriver {
     state: AdvState,
     /// 已经消费掉多少条"副作用"动作（Bgm/Se/Face 等），用于统计。
     pub side_effects: usize,
+    /// ADV 音频通道（`None` = 静音模式，不碰声卡）。
+    ///
+    /// # 为什么是 `Option` 而不是「总是有」
+    ///
+    /// 这个驱动被三种模式共用（`--adv` / `--sweep` / `--headless`），
+    /// 单元测试也直接 `AdvDriver::new(script)`。开工位声卡在
+    /// `--sweep` 里是纯噪音（扫 243 个脚本会放 243 遍 BGM），
+    /// 在 CI 上更是必然失败（没有音频设备）。
+    ///
+    /// 所以**默认静音**，只有 `--adv` 显式调 [`Self::enable_audio`] 才出声。
+    /// 这样 `AdvDriver::new` 的签名与语义都没变，既有调用点一行不用改。
+    audio: Option<AudioDriver>,
+}
+
+/// 驱动里的音频接线状态。
+///
+/// # 为什么把「通道集合」和「失败原因」放一起
+///
+/// 音频起不来**不能**让 ADV 停摆（画面还要继续跑）。所以失败只记在
+/// `error` 里，`channels` 为 `None`，`advance` 照常推进 ——
+/// 结果是「画面正常、没有声音、报告里写清为什么」，
+/// 而不是「进程 panic」或「静默假成功」。
+struct AudioDriver {
+    /// 通道集合（`None` = 初始化失败，见 `error`）。
+    channels: Option<crate::audio::adv_audio::ChannelSet>,
+    /// 初始化失败的原因（只报一次，不刷屏）。
+    error: Option<String>,
 }
 
 impl AdvDriver {
-    /// 用一份脚本启动。
+    /// 用一份脚本启动（**静音**，不起任何声音）。
     pub fn new(script: scn_parser::Script) -> Self {
         Self {
             vm: Vm::new(script),
             state: AdvState::default(),
             side_effects: 0,
+            audio: None,
+        }
+    }
+
+    /// 打开 ADV 音频（`\Bgm` / `\Se` / `\Voice` 开始真的出声）。
+    ///
+    /// # 为什么是「后开」而不是构造时就开
+    ///
+    /// 构造函数不能失败（返回 `Self`），而打开音频要读 `adv_sound.tbl`、
+    /// 要开 12 个容器 —— 那都会失败。做成后开的 `&mut self` 方法之后，
+    /// 失败可以**记在驱动里**继续跑（画面优先），而不是把构造搞成
+    /// `Result` 逼所有调用点处理。
+    ///
+    /// 返回失败原因（`Ok` = 音频已就绪）。
+    pub fn enable_audio(&mut self) -> Result<(), String> {
+        if self.audio.is_some() {
+            return Ok(());
+        }
+        match crate::audio::adv_audio::ChannelSet::open() {
+            Ok(set) => {
+                self.audio = Some(AudioDriver {
+                    channels: Some(set),
+                    error: None,
+                });
+                Ok(())
+            }
+            Err(e) => {
+                // 记下来但不静音退出：`error` 里留着原因，报告会贴出来。
+                self.audio = Some(AudioDriver {
+                    channels: None,
+                    error: Some(e.clone()),
+                });
+                Err(e)
+            }
+        }
+    }
+
+    /// 音频通道（`None` = 静音模式或初始化失败）。
+    pub fn audio(&self) -> Option<&crate::audio::adv_audio::ChannelSet> {
+        self.audio.as_ref().and_then(|a| a.channels.as_ref())
+    }
+
+    /// 音频通道（可变）。
+    pub fn audio_mut(&mut self) -> Option<&mut crate::audio::adv_audio::ChannelSet> {
+        self.audio.as_mut().and_then(|a| a.channels.as_mut())
+    }
+
+    /// 音频初始化失败的原因（诊断用）。
+    pub fn audio_error(&self) -> Option<&str> {
+        self.audio.as_ref().and_then(|a| a.error.as_deref())
+    }
+
+    /// 收掉全部声音（场景结束 / 退出前调）。
+    pub fn shutdown_audio(&mut self) {
+        if let Some(ch) = self.audio_mut() {
+            ch.shutdown();
         }
     }
 
@@ -223,13 +306,30 @@ impl AdvDriver {
     }
 
     /// 选一个选择支（`index` 从 0 开始）。
-    #[allow(dead_code, reason = "选项交互还没接 UI")]
-    pub fn choose(&mut self, index: usize) {
+    ///
+    /// # 为什么返回 `Result` 而不是 `()`
+    ///
+    /// `modes/adv/mod.rs` 需要把「选项回填失败」报到屏幕上（原版分支表
+    /// 越界就回填失败，见 `docs/32` §13.4）。以前这里静默吞掉
+    /// 「没有选项」「下标越界」两种情况，调用方**无法区分**
+    /// 「选成功了」和「什么都没发生」—— 那会让「选项点了没反应」
+    /// 变成一个查不出来的 bug。
+    ///
+    /// # 错误
+    ///
+    /// * 当前没有待选支（`Advance::Choices` 还没发生或已经选过）
+    /// * `index >= 选项数`
+    pub fn choose(&mut self, index: usize) -> Result<(), String> {
         let n = self.state.choices.len();
-        if n > 0 {
-            self.vm.choose(index, n);
-            self.state.choices.clear();
+        if n == 0 {
+            return Err("当前没有待选支".to_owned());
         }
+        if index >= n {
+            return Err(format!("选项下标 {index} 越界（共 {n} 项）"));
+        }
+        self.vm.choose(index, n);
+        self.state.choices.clear();
+        Ok(())
     }
 
     /// 一直消费动作，直到遇到需要玩家介入的东西。
@@ -282,10 +382,31 @@ impl AdvDriver {
                     self.state.waiting = false;
                     return Ok(Advance::End);
                 }
-                Action::PlayBgm { .. }
-                | Action::PlaySe { .. }
-                | Action::PlayVoice { .. }
-                | Action::Wait { .. }
+                Action::PlayBgm { id } => {
+                    // `\Bgm` 的第 2 参才是 BGM 号（`arg_int(args, 1)`，
+                    // 见 `crates/rt-vm/src/vm.rs`）。表把编号映射成文件名，
+                    // **不能**自己拼 `BGM_A{id}.wav` —— 编号 35 对应 A16。
+                    if let Some(ch) = self.audio_mut() {
+                        ch.play_bgm(id);
+                    }
+                    // 计数器仍然照旧 +1：`--sweep` 一类统计依赖这个数，
+                    // 而「静音时它也涨」是既有行为，不能因为接了音频就变。
+                    self.side_effects += 1;
+                }
+                Action::PlaySe { id } => {
+                    if let Some(ch) = self.audio_mut() {
+                        ch.play_se(id);
+                    }
+                    self.side_effects += 1;
+                }
+                Action::PlayVoice { name, .. } => {
+                    // `name` 是裸 wav 名（`GAE01002`），不带扩展名。
+                    if let Some(ch) = self.audio_mut() {
+                        ch.play_voice(&name);
+                    }
+                    self.side_effects += 1;
+                }
+                Action::Wait { .. }
                 | Action::Other { .. }
                 | Action::Unknown { .. }
                 | Action::SceneChange { .. } => {
@@ -489,5 +610,97 @@ mod tests {
         d.start_first().expect("应能启动");
         d.advance().expect("应能推进");
         assert!(d.state().scene_chg.is_none());
+    }
+
+    // ------------------------------------------------------------ 音频接线
+
+    /// **默认静音**：`AdvDriver::new` 不能碰声卡。
+    ///
+    /// `--sweep` 要扫 243 个脚本、单测也直接构造这个驱动。如果构造就开音频：
+    /// * `--sweep` 会放 243 遍 BGM（纯噪音，还可能把机器卡住）；
+    /// * CI 上没有音频设备，`cargo test` 会整批失败。
+    #[test]
+    fn audio_is_off_by_default() {
+        let src = "IDS0001:{\n\\Bgm(0,35,3,2.0,3.0)\n@1(\n  台词\n@@)\n}/";
+        let script = scn_parser::parse(src).expect("应能解析");
+        let mut d = AdvDriver::new(script);
+        assert!(d.audio().is_none(), "默认不该有音频通道");
+        assert!(d.audio_error().is_none(), "默认也不该有「音频失败」");
+        d.start_first().expect("应能启动");
+        let adv = d.advance().expect("应能推进");
+        assert!(matches!(adv, Advance::NextLine), "got {adv:?}");
+        assert!(d.audio().is_none(), "静音模式下不该被动作打开");
+    }
+
+    /// 三个音频动作都必须**仍然计入 `side_effects`**。
+    ///
+    /// # 为什么这条不能少
+    ///
+    /// 接线之前这三个动作和其它副作用共用一个 `+= 1` 的分支，
+    /// `--sweep` / `--headless` 的统计依赖那个数。把它们拆出来单独处理后，
+    /// 最容易犯的错就是「拆走时忘了继续计数」—— 那会让 `--sweep`
+    /// 的数字静默变小，而没有任何测试会报错。
+    #[test]
+    fn audio_actions_still_count_as_side_effects() {
+        let src = "IDS0001:{\n\\Bgm(0,35,3,2.0,3.0)\n\\Se(0,0,0,10)\n\\Voice(GAE01002)\n@1(\n  台词\n@@)\n}/";
+        let script = scn_parser::parse(src).expect("应能解析");
+        let mut d = AdvDriver::new(script);
+        d.start_first().expect("应能启动");
+        d.advance().expect("应能推进");
+        assert_eq!(
+            d.side_effects, 3,
+            "\\Bgm + \\Se + \\Voice 三条都该计入副作用"
+        );
+    }
+
+    /// `\Bgm(0,...)` 的 id 0 在静音模式下也必须被消费掉（不能卡住/报错）。
+    #[test]
+    fn bgm_id_zero_is_consumed_silently() {
+        let src = "IDS0001:{\n\\Bgm(0,0,3,2.0,3.0)\n@1(\n  台词\n@@)\n}/";
+        let script = scn_parser::parse(src).expect("应能解析");
+        let mut d = AdvDriver::new(script);
+        d.start_first().expect("应能启动");
+        let adv = d.advance().expect("应能推进");
+        assert!(matches!(adv, Advance::NextLine), "got {adv:?}");
+        assert_eq!(d.side_effects, 1);
+    }
+
+    /// **真接线**：`enable_audio` 之后，`\Bgm` 必须真的起一路播放。
+    ///
+    /// 跳过条件：没有数据目录 / 没有声卡。这条要真开设备，所以标 `#[ignore]`，
+    /// 验收时用 `--ignored` 跑（和 `audio::adv_audio` 那两条一致）。
+    #[test]
+    #[ignore = "要真开声卡并出声；验收时用 --ignored 显式跑"]
+    fn enable_audio_wires_bgm_action_to_real_playback() {
+        let dir = fmt_hub::data_dir();
+        if !dir.is_dir() {
+            eprintln!("跳过：{} 不存在", dir.display());
+            return;
+        }
+        let src = "IDS0001:{\n\\Bgm(0,39,3,2.0,3.0)\n@1(\n  台词\n@@)\n}/";
+        let script = scn_parser::parse(src).expect("应能解析");
+        let mut d = AdvDriver::new(script);
+        if let Err(e) = d.enable_audio() {
+            eprintln!("跳过：音频起不来 {e}");
+            return;
+        }
+        d.start_first().expect("应能启动");
+        d.advance().expect("应能推进");
+
+        let ch = d.audio().expect("开了音频就该有通道");
+        // `\Bgm(0,39,...)` 的 2nd 参 = 39 → `title.wav`（tset 表）。
+        assert_eq!(
+            ch.bgm_label(),
+            Some("BGM title.wav"),
+            "\\Bgm 的 id 39 应真的起播 title.wav"
+        );
+        assert!(ch.is_playing(), "应真的在响");
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        d.shutdown_audio();
+        assert!(!ch_is_playing(&d), "shutdown 后不该还有声音");
+    }
+
+    fn ch_is_playing(d: &AdvDriver) -> bool {
+        d.audio().is_some_and(|c| c.is_playing())
     }
 }

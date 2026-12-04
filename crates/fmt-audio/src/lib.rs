@@ -1,4 +1,4 @@
-//! 音频格式层：RIFF/WAVE 解析 + IMA ADPCM 块解码。
+//! 音频格式层：RIFF/WAVE 解析 + ADPCM（IMA / MS）块解码。
 //!
 //! # 分层位置
 //!
@@ -13,53 +13,178 @@
 //! iOS 用 `AVAudioEngine` —— 三套后端共用这一层。一旦这里混进 `winmm`，
 //! 那一层就废了。
 //!
-//! # 为什么自己解 IMA ADPCM
+//! # 两种 ADPCM（本作两种都用到了）
+//!
+//! | `wFormatTag` | 算法 | 模块 | 本作用途（实测） |
+//! |---|---|---|---|
+//! | 17 (`0x11`) | IMA ADPCM | [`ima`] | `ADV_BGM` 37 首 + `ADV_SE` 6 个 |
+//! | **2** (`0x02`) | **MS ADPCM** | [`msadpcm`] | **全部语音 + `ADV_SE` 89 个** |
+//!
+//! 两种算法**没有共用解码循环**：IMA 是「一个预测值 + 一个 step 索引」，
+//! MS 是「两个历史采样 + delta + 系数表」。共用会把两边的边界条件搅在一起，
+//! 而 tag 17 的 37 首 BGM 本来就能播 —— 加 tag 2 不该冒弄坏它的风险。
+//! 它们只在 [`BlockReader`] 的**分派点**汇合（见 [`Codec::for_format`]）。
+//!
+//! # 为什么自己解 ADPCM
 //!
 //! 1. `vendor/`（241 个 crate）里**没有** `rodio` / `cpal` / `symphonia` /
 //!    `hound`，而本项目是**离线构建**（`--offline`，无网络）—— 加依赖装不上。
 //! 2. `docs/04 §11.2` 建议「直接透传给 `hound`」，那条建议是**错的**：
 //!    `hound` 不支持 ADPCM。见 `docs/38` §11.4。
 //!
-//! 算法本体很短（两张查表 + nibble 循环，见 [`ima`]），自己写反而可测。
+//! 算法本体都很短（几张查表 + nugget 循环），自己写反而可测。
 //!
 //! # 流式（项目铁律）
 //!
-//! **不许把整个文件解压进内存**。IMA ADPCM 天生是块结构（每块自带
-//! predictor 初值，块间状态不连续），所以：
+//! **不许把整个文件解压进内存**。两种 ADPCM 都天生是块结构（每块自带
+//! 状态初值，块间状态不连续），所以：
 //!
 //! ```text
-//!                            ┌─ 一次只读一个块 ─┐
-//! 容器流 ──▶ BlockReader ──▶ │ ima::decode_block │ ──▶ 单声道 i16 → 播放缓冲
-//!                            └──────────────────┘
+//!                              ┌─ 一次只读一个块 ─┐
+//! 容器流 ──▶ BlockReader ──▶   │ ima / msadpcm   │ ──▶ 单声道 i16 → 播放缓冲
+//!                              │ ::decode_block  │
+//!                              └─────────────────┘
 //! ```
 //!
 //! [`BlockReader`] 只持有「容器读取器 + 一个块大小的缓冲」，内存恒定
-//! （`nBlockAlign` 字节 ≈ 2 KiB），与 wav 总长无关。
+//! （`nBlockAlign` 字节 ≈ 0.5~2 KiB），与 wav 总长无关。
 //!
 //! # 用法
 //!
 //! ```ignore
 //! // 1) 只读头：确定格式与 data 范围
 //! let info = fmt_audio::riff::parse(&header_bytes)?;
-//! // 2) 流式解：一个块一个块出 PCM
+//! // 2) 流式解：一个块一个块出 PCM（tag 2 / 17 自动分派）
 //! let mut br = fmt_audio::BlockReader::new(reader, info)?;
 //! while let Some(pcm) = br.next_chunk()? {
 //!     // pcm 是单声道 i16，直接喂播放缓冲
 //! }
 //! ```
 //!
-//! 真实数据的完整用法见 `crates/fmt-audio/tests/real_data.rs`。
+//! 真实数据的完整用法见 `crates/fmt-audio/tests/real_data.rs`（IMA）
+//! 与 `crates/fmt-audio/tests/ms_adpcm_real.rs`（MS）。
+//!
+//! # ⚠ 调用方注意：`data_len` 必须是**真实载荷长度**
+//!
+//! [`riff::parse`] 会把 `data_len` 夹到「传入缓冲里还剩多少字节」。
+//! 只喂头部字节（流式播放的正确做法）时，`data_len` 会变成几十字节，
+//! 于是 [`BlockReader`] 只解一小截。**必须用资源真实长度重新夹一次**
+//! （`apps/desktop/src/audio/source.rs` 的 `fixup_data_len` 做的就是这件事）。
+//!
+//! 这不只是「解少了」：`data` 的 `ckSize` 如果是**奇数**，后面会跟 1 个
+//! RIFF 填充字节。`BlockReader` 靠 `data_len` 记账，才不会把那个填充字节
+//! 当音频（实测 `ga101003.wav` 的 `ckSize = 903187`，多读 1 字节就会
+//! **多解 1 个样本**）。
+
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
 pub mod ima;
+pub mod msadpcm;
 pub mod riff;
 
 pub use ima::{BlockLayout, ImaError};
+pub use msadpcm::{Coefficients, MsAdpcmError, MsAdpcmLayout};
 pub use riff::{WavError, WavFormat, WavInfo};
 
 use std::io::{self, Read};
+
+/// 解码器类型：块结构决定的参数。
+///
+/// # 为什么用 enum 而不是「一个通用的 layout 结构体」
+///
+/// IMA 与 MS ADPCM 的块头长度、每块样本数公式、甚至「前两个样本从哪来」
+/// 都不同。把它们硬塞进一个「字段都一样」的结构体，会让「拿 IMA 的 layout
+/// 去解 MS 块」这种错误在类型上无法发现 —— 而那种错误的表现是
+/// **长度正确、内容全是噪音**，最难查。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Codec {
+    /// IMA ADPCM（tag 17）。
+    Ima(BlockLayout),
+    /// MS ADPCM（tag 2）+ 它的系数表（文件自带，或标准表）。
+    Ms {
+        /// 块参数。
+        layout: MsAdpcmLayout,
+        /// 系数表。
+        coefs: Coefficients,
+    },
+}
+
+impl Codec {
+    /// 从解析好的 `fmt ` 里选解码器。
+    fn for_format(f: &WavFormat) -> Result<Self, AudioError> {
+        if f.is_ms_adpcm() {
+            let layout =
+                MsAdpcmLayout::new(f.channels, f.block_align, f.samples_per_block)?;
+            // 文件自带系数表就用它；没带（或带得不完整）才回退标准表。
+            let coefs = if f.num_coef > 0 {
+                Coefficients::new(f.coef_slice())?
+            } else {
+                Coefficients::STANDARD
+            };
+            Ok(Self::Ms { layout, coefs })
+        } else if f.is_ima_adpcm() {
+            Ok(Self::Ima(BlockLayout::new(
+                f.channels,
+                f.block_align,
+                f.samples_per_block,
+            )?))
+        } else {
+            Err(AudioError::NotAdpcm(f.format_tag))
+        }
+    }
+
+    /// 声道数。
+    const fn channels(self) -> u16 {
+        match self {
+            Self::Ima(l) => l.channels,
+            Self::Ms { layout, .. } => layout.channels,
+        }
+    }
+
+    /// 每块字节数（流式读取的循环单元）。
+    const fn block_align(self) -> u16 {
+        match self {
+            Self::Ima(l) => l.block_align,
+            Self::Ms { layout, .. } => layout.block_align,
+        }
+    }
+
+    /// 每块解出的**每声道**样本数。
+    const fn samples_per_block(self) -> u16 {
+        match self {
+            Self::Ima(l) => l.samples_per_block,
+            Self::Ms { layout, .. } => layout.samples_per_block,
+        }
+    }
+
+    /// 解一个块，把交错样本追加到 `out`，返回追加的样本个数。
+    fn decode(
+        self,
+        block: &[u8],
+        samples_wanted: u16,
+        block_index: u32,
+        out: &mut Vec<i16>,
+    ) -> Result<usize, AudioError> {
+        match self {
+            Self::Ima(layout) => Ok(ima::decode_partial_block(
+                layout,
+                block,
+                samples_wanted,
+                out,
+            )),
+            Self::Ms { layout, coefs } => Ok(msadpcm::decode_partial_block_numbered(
+                layout,
+                &coefs,
+                block,
+                samples_wanted,
+                block_index,
+                out,
+            )?),
+        }
+    }
+}
 
 /// 流式块解码器：每调用一次 [`next_chunk`](Self::next_chunk) 解一个块。
 ///
@@ -70,17 +195,38 @@ use std::io::{self, Read};
 /// 「缓冲见底就补一块」的控制。
 ///
 /// 内存：恒定 `nBlockAlign`（块缓冲）+ 一块 PCM（约 4 KiB）。
+///
+/// # 支持两种 ADPCM
+///
+/// tag 17（IMA）与 tag 2（MS）都走这里，由 `fmt ` 自动分派。
+/// 播放层不需要知道是哪一种 —— 它只认「单声道 i16 的块」。
 pub struct BlockReader<R: Read> {
     /// 底层解压后的字节流（容器读取器）。
     src: R,
-    /// 分块参数。
-    layout: BlockLayout,
+    /// 用哪个解码器（以及它的块参数）。
+    codec: Codec,
     /// 采样率（原样带出来，播放层要用）。
     sample_rate: u32,
     /// 源 wav 声明的每声道总样本数（`fact` 优先）。
     total_samples: Option<u32>,
     /// 已经解出的每声道样本数（用于按 `total_samples` 截断最后一块）。
     produced: u32,
+    /// `data` chunk 声明的字节数还没读的部分。
+    ///
+    /// # 为什么必须自己记账，不能「读到流结束为止」
+    ///
+    /// RIFF 规定**奇数长度的 chunk 后面补 1 个填充字节**。本作
+    /// `gadat011.pak` 里就有 `data` 的 `ckSize` 是奇数（903187）的语音，
+    /// 那个填充字节不是音频，却会被 `read` 当成块数据的一部分：
+    /// 最后一块因此多出 2 个 nibble → **多解出 1 个样本**。
+    ///
+    /// 实测影响：`ga101003.wav` 的 `fact` 声明 1795779，
+    /// 按 `data` 真实长度算只能解出 1795778（ffmpeg 也是 1795778）。
+    /// 不记账就会多出 1 个样本 —— 单看是「差 1」，但它意味着流式路径
+    /// 与批量路径（`decode_all_mono` 会先按 `data_len` 切片）**结果不一致**。
+    data_left: usize,
+    /// 已经读过多少个块（错误信息里要能指出「第几块坏了」）。
+    blocks_read: u32,
     /// 一个块的原始字节缓冲（复用，不每块新分配）。
     block_buf: Vec<u8>,
     /// 解出来的交错样本（复用）。
@@ -94,8 +240,10 @@ pub struct BlockReader<R: Read> {
 pub enum AudioError {
     /// RIFF 头解析失败。
     Wav(WavError),
-    /// ADPCM 参数不合法。
+    /// IMA ADPCM 参数不合法。
     Ima(ImaError),
+    /// MS ADPCM 参数或数据不合法（含坏块）。
+    MsAdpcm(MsAdpcmError),
     /// 读取容器流时出错。
     Io(io::Error),
     /// `fmt ` 声明的格式本层不处理（例如 PCM 走错了 AMP 路径）。
@@ -107,8 +255,11 @@ impl std::fmt::Display for AudioError {
         match self {
             Self::Wav(e) => write!(f, "WAV 解析失败: {e}"),
             Self::Ima(e) => write!(f, "ADPCM 参数不合法: {e:?}"),
+            Self::MsAdpcm(e) => write!(f, "MS ADPCM 解码失败: {e}"),
             Self::Io(e) => write!(f, "读取音频流失败: {e}"),
-            Self::NotAdpcm(tag) => write!(f, "期望 IMA ADPCM(17)，实际 wFormatTag={tag}"),
+            Self::NotAdpcm(tag) => {
+                write!(f, "期望 ADPCM(2=MS / 17=IMA)，实际 wFormatTag={tag}")
+            }
         }
     }
 }
@@ -123,6 +274,11 @@ impl From<WavError> for AudioError {
 impl From<ImaError> for AudioError {
     fn from(e: ImaError) -> Self {
         Self::Ima(e)
+    }
+}
+impl From<MsAdpcmError> for AudioError {
+    fn from(e: MsAdpcmError) -> Self {
+        Self::MsAdpcm(e)
     }
 }
 impl From<io::Error> for AudioError {
@@ -143,16 +299,15 @@ impl<R: Read> BlockReader<R> {
     ///   是否为 0 自然覆盖 —— 见 [`with_stream_at_data`](Self::with_stream_at_data)。
     pub fn new(src: R, info: WavInfo) -> Result<Self, AudioError> {
         let f = info.format;
-        if !f.is_ima_adpcm() {
-            return Err(AudioError::NotAdpcm(f.format_tag));
-        }
-        let layout = BlockLayout::new(f.channels, f.block_align, f.samples_per_block)?;
+        let codec = Codec::for_format(&f)?;
         Ok(Self {
             src,
-            layout,
+            codec,
             sample_rate: f.sample_rate,
             total_samples: info.fact_samples,
             produced: 0,
+            blocks_read: 0,
+            data_left: info.data_len,
             block_buf: Vec::new(),
             interleaved: Vec::new(),
             finished: false,
@@ -166,7 +321,7 @@ impl<R: Read> BlockReader<R> {
 
     /// 声道数（源 wav 的，不是输出的）。
     pub const fn channels(&self) -> u16 {
-        self.layout.channels
+        self.codec.channels()
     }
 
     /// `fact` 声明的每声道总样本数（没有就是 `None`）。
@@ -201,11 +356,18 @@ impl<R: Read> BlockReader<R> {
             return Ok(None);
         }
 
-        let ba = self.layout.block_align as usize;
+        let ba = self.codec.block_align() as usize;
+        // 只读 `data` 声明范围内的字节：超出的是 RIFF 的奇数填充字节或
+        // 后面的其它 chunk，都不是音频（见 `data_left` 的注释）。
+        let want_bytes = ba.min(self.data_left);
+        if want_bytes == 0 {
+            self.finished = true;
+            return Ok(None);
+        }
         // 复用块缓冲：读到多少算多少（最后一块可能不满）。
-        self.block_buf.resize(ba, 0);
+        self.block_buf.resize(want_bytes, 0);
         let mut filled = 0usize;
-        while filled < ba {
+        while filled < want_bytes {
             match self.src.read(&mut self.block_buf[filled..]) {
                 Ok(0) => break,
                 Ok(n) => filled += n,
@@ -217,25 +379,23 @@ impl<R: Read> BlockReader<R> {
             self.finished = true;
             return Ok(None);
         }
+        self.data_left -= filled;
 
         // 能解出多少样本/声道：优先信 fact 的剩余量，其次信块本身能装多少。
-        let mut want = self.layout.samples_per_block;
+        let mut want = self.codec.samples_per_block();
         if let Some(rem) = remaining {
             want = want.min(rem.min(u16::MAX as usize) as u16);
         }
 
         self.interleaved.clear();
-        let n_interleaved = if filled == ba {
-            // 满块：走快路径（不检查块内剩余字节）
-            ima::decode_partial_block(self.layout, &self.block_buf, want, &mut self.interleaved)
-        } else {
-            ima::decode_partial_block(
-                self.layout,
-                &self.block_buf[..filled],
-                want,
-                &mut self.interleaved,
-            )
-        };
+        let block_index = self.blocks_read;
+        self.blocks_read = self.blocks_read.saturating_add(1);
+        let n_interleaved = self.codec.decode(
+            &self.block_buf[..filled],
+            want,
+            block_index,
+            &mut self.interleaved,
+        )?;
 
         if n_interleaved == 0 {
             self.finished = true;
@@ -244,12 +404,12 @@ impl<R: Read> BlockReader<R> {
 
         // 立体声 → 单声道：原版 DS 主缓冲就是单声道（docs/38 §4.2），
         // 左右声道信息在它那一步就丢了。这里取平均，避免「只在一侧的音效变哑」。
-        let mono = ima::downmix_to_mono(&self.interleaved, self.layout.channels);
-        let produced_now = n_interleaved / usize::from(self.layout.channels);
+        let mono = ima::downmix_to_mono(&self.interleaved, self.codec.channels());
+        let produced_now = n_interleaved / usize::from(self.codec.channels());
         self.produced = self.produced.saturating_add(produced_now as u32);
 
-        // 不足一个整块说明到底了（容器流读完了）。
-        if filled < ba {
+        // 不足一个整块说明到底了（数据流读完了，或 data 只剩不满一块）。
+        if filled < want_bytes || want_bytes < ba {
             self.finished = true;
         }
         if let Some(t) = self.total_samples {

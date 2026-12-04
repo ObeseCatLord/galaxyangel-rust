@@ -31,6 +31,7 @@
 //! 这是**故意**的：Android 要 `AudioTrack`、iOS 要 `AVAudioEngine`，
 //! 那是另外的任务；在这里塞一个假实现会让「静音」看起来像「没接线」。
 
+pub mod adv_audio;
 pub mod gain;
 pub mod library;
 pub mod meter;
@@ -48,6 +49,20 @@ use crate::audio::library::Library;
 use crate::audio::player::{PlayOptions, PlayStats, WavChunkSource};
 use crate::audio::source::WavSource;
 
+/// `StopWave` 内置的停止淡出时长（毫秒）。
+///
+/// `sub_620440A0` 在停止前调 `sub_62042A00(v4, -4700, 0x64)`，
+/// `0x64 = 100`。见 `docs/38` §4.7(B)。BGM / 语音这类**能被打断**的
+/// 长播放都该用它，换曲才不是硬切。
+pub const STOP_FADE_OUT_MS: u32 = 100;
+
+/// 标题 BGM 的停止淡出（`SetFadeOut(h, 0xC8)` = 200ms）。
+///
+/// 标题画面与 ADV 用的是**两条不同的停止路径**：`sub_41AB70`（标题）
+/// 显式传 `0xC8`，而 ADV 的 BGM 走通用 `StopWave`（内置 100ms）。
+/// 这里分开常量是为了别把「标题的 200」错套到「ADV 的 100」上。
+pub const TITLE_STOP_FADE_OUT_MS: u32 = 200;
+
 /// 播放一个 wav 的一次请求。
 #[derive(Debug, Clone)]
 pub struct PlayRequest {
@@ -61,6 +76,11 @@ pub struct PlayRequest {
     pub looping: bool,
     /// 只播前多少秒（`None` = 播完/一直循环）。验收脚本用它拿报告。
     pub max_secs: Option<f64>,
+    /// 被要求停止时的淡出时长（毫秒，`0` = 立刻停）。
+    ///
+    /// 原版 `StopWave` 内置 **100ms**（`docs/38` §4.7(B)），所以
+    /// 「能被打断的长播放」（BGM、语音）应当填 100，让换曲/关窗是收尾而不是硬切。
+    pub fade_out_ms: u32,
 }
 
 impl PlayRequest {
@@ -72,6 +92,7 @@ impl PlayRequest {
             fade_in_ms: 0,
             looping: false,
             max_secs: None,
+            fade_out_ms: 0,
         }
     }
 
@@ -86,6 +107,8 @@ impl PlayRequest {
             fade_in_ms: gain::DEFAULT_FADE_IN_MS,
             looping: true,
             max_secs: None,
+            // 标题 BGM 停止是 `SetFadeOut(h, 0xC8)` = 200ms（`sub_41AB70`，`docs/38` §4.7）
+            fade_out_ms: TITLE_STOP_FADE_OUT_MS,
         }
     }
 
@@ -226,6 +249,11 @@ impl BackgroundBgm {
                 },
                 max_frames: once_play_marker(req.max_secs, sample_rate),
                 looping: req.looping,
+                fade_out: if req.fade_out_ms == 0 {
+                    None
+                } else {
+                    Some(gain::Fade::fade_out(req.fade_out_ms))
+                },
             };
 
             let mut source = WavChunkSource::new(wav, req.looping)
@@ -322,6 +350,26 @@ fn once_play_marker(max_secs: Option<f64>, sample_rate: u32) -> Option<u64> {
 /// `buffers` 是真实 `waveOutWrite` 次数，`bytes` 是真实字节数，
 /// `mem` 是每次 `submit` 时刻采样的内存。
 pub fn play(lib: &Library, req: &PlayRequest) -> Result<PlayReport, Box<dyn std::error::Error>> {
+    play_with_stop(lib, req, None)
+}
+
+/// 同 [`play`]，但可以挂一个**外部停止标志**。
+///
+/// # 为什么需要单独这个入口
+///
+/// ADV 的 `\Bgm` / `\Voice` 是**能被打断**的：换曲、换场景、玩家跳过，
+/// 都要在下一个缓冲边界（≤46 ms）停下来并走 100ms 淡出。
+/// 打断信号来自**另一个线程**（脚本执行线程），所以只能是一个
+/// `Arc<AtomicBool>`；而 [`play`] 是同步的、阻塞到播完，没法从外面置位。
+///
+/// 调用方（[`adv_audio`]）把它放进自己的线程里跑，主线程持有另一份
+/// `Arc` 随时置位 —— 这是本文件唯一新增的能力，
+/// 「一次播放」的语义没有变，所以两条入口共用同一段实现。
+pub fn play_with_stop(
+    lib: &Library,
+    req: &PlayRequest,
+    stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<PlayReport, Box<dyn std::error::Error>> {
     // ① 找到能提供这个资源的那一层（只查索引，不开流）。
     let (src, key) = lib.locate(&req.key).ok_or_else(|| {
         format!(
@@ -345,10 +393,18 @@ pub fn play(lib: &Library, req: &PlayRequest) -> Result<PlayReport, Box<dyn std:
         },
         max_frames: once_play_marker(req.max_secs, sample_rate),
         looping: req.looping,
+        fade_out: if req.fade_out_ms == 0 {
+            None
+        } else {
+            Some(gain::Fade::fade_out(req.fade_out_ms))
+        },
     };
 
     // ③ 打开第一遍的块流。之后每一块由 `BlockReader` 现解现给。
     let mut source = WavChunkSource::new(wav, req.looping)?;
+    if let Some(flag) = stop {
+        source = source.with_stop_flag(flag);
+    }
 
     #[cfg(target_os = "windows")]
     {

@@ -79,17 +79,24 @@ pub const MAX_ATTENUATION_CB: i32 = 0;
 
 /// BGM 默认增益（`sub_40C650` → `700`）。
 ///
-/// 阶段 2（`--title` 下播放 BGM）会用它；现在只有 [`crate::audio::PlayRequest::title_bgm`]
-/// 与单测引用 —— 那个入口也已有测试覆盖，所以不是死代码，只是**暂时没有调用方**。
-#[allow(dead_code, reason = "原版配置块默认值；--title 内嵌 BGM（阶段 2）接入后启用")]
+/// 现在有两个真实调用方：[`crate::audio::PlayRequest::title_bgm`]（标题 BGM）、
+/// 以及 [`crate::audio::adv_audio::Gains::DEFAULT`]（ADV 的 `\Bgm` 通道）。
+#[allow(dead_code, reason = "原版配置块默认值；由 PlayRequest 与 adv_audio::Gains 引用")]
 pub const DEFAULT_BGM_GAIN: i32 = 700;
 
 /// 语音默认增益（`sub_40C660` → `179`）。
-#[allow(dead_code, reason = "原版配置块默认值；语音通道尚未接线")]
+///
+/// ⚠ **与任务书的说法相反**：任务书写「阶段 3 语音 658」，但 `docs/38`
+/// 按地址抄下来的是 `sub_40C660() → 179` 对应配置块 `+28`（语音）。
+/// 本仓采用 `docs/38` 的版本。依据见 [`crate::audio::adv_audio::Gains::DEFAULT`]。
+#[allow(dead_code, reason = "原版配置块默认值；由 adv_audio::Gains::DEFAULT 引用")]
 pub const DEFAULT_VOICE_GAIN: i32 = 179;
 
 /// 音效默认增益（`sub_40C670` → `658`）。
-#[allow(dead_code, reason = "原版配置块默认值；音效通道尚未接线")]
+///
+/// ⚠ 同上，与任务书的「阶段 2 音效 179」相反。见
+/// [`crate::audio::adv_audio::Gains::DEFAULT`]。
+#[allow(dead_code, reason = "原版配置块默认值；由 adv_audio::Gains::DEFAULT 引用")]
 pub const DEFAULT_SE_GAIN: i32 = 658;
 
 /// 原版 `PlayWave` 的全局默认淡入时长（`0xBB8` = 3000 ms，exe 里出现 23 次）。
@@ -170,11 +177,10 @@ impl Fade {
 
     /// 淡出。
     ///
-    /// 当前没有调用方（`--title` 的 BGM 只在关窗时直接停；原版 `StopWave`
-    /// 内置 100ms 淡出，那是阶段 3 的事）。写在这里是因为
-    /// 「淡入淡出必须是同一套 sin 包络的镜像」这件事**已经被单测钉住**了
-    /// （`fade_out_is_complement`），将来接线时不该再发明一条曲线。
-    #[allow(dead_code, reason = "阶段 3（StopWave 的 100ms 淡出）接线时启用；单测已覆盖")]
+    /// 现在有真实调用方：[`crate::audio::player::PlayOptions::fade_out`]
+    /// （换曲 / 关窗时的 100ms 收尾，对应原版 `StopWave` 的内置淡出）。
+    /// 与淡入是**同一套 sin 包络的镜像**，这件事已被单测
+    /// `fade_out_is_complement` 钉住。
     pub const fn fade_out(duration_ms: u32) -> Self {
         Self::new(FadeDirection::Out, duration_ms)
     }
