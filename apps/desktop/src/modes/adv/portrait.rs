@@ -557,9 +557,9 @@ impl PortraitLayer {
     ///
     /// 只在还能减小的时候写，避免长跑后累积浮点误差（虽然无害）。
     pub fn tick(&mut self, dt_ms: f32) {
-        for slot in 0..SLOT_COUNT {
-            if self.fade_ms[slot] > 0.0 {
-                self.fade_ms[slot] = (self.fade_ms[slot] - dt_ms).max(0.0);
+        for left in &mut self.fade_ms {
+            if *left > 0.0 {
+                *left = (*left - dt_ms).max(0.0);
             }
         }
     }
@@ -607,6 +607,10 @@ pub fn reword(e: &FaceMissing) -> PortraitMissing {
 ///
 /// 存在的理由与 [`super::face::FaceTable::face_len`] 相同 —— 它已经是公开 API，
 /// 这里只是给立绘层的日志一个不依赖字段名的入口。
+///
+/// 目前只有测试用它（`real_face_section_is_in_gadat031`）：
+/// 运行期的启动日志直接调 `FaceTable::face_len()`，不必再过一层。
+#[cfg(test)]
 pub fn table_len(table: &FaceTable) -> usize {
     table.face_len()
 }
@@ -640,16 +644,19 @@ mod tests {
         let Some(assets) = real_assets() else { return };
 
         // (FACE 号, 表里的值, 容器内下标, 存储大小, 解压大小, posX, posY, W, H, parts)
-        let cases: [(u32, &str, u32, u32, u32, i32, i32, u32, u32, u32); 3] = [
-            (221, "pjf07_01.t32", 336, 210_297, 722_032, 109, 0, 376, 480, 4),
-            (271, "pjf11_01.t32", 216, 121_756, 393_136, 164, 124, 276, 356, 4),
-            (46, "pjf02_29.t32", 479, 135_936, 408_552, 205, 36, 230, 444, 2),
+        struct FaceCase(u32, &'static str, u32, u32, u32, i32, i32, u32, u32, u32);
+        let cases = [
+            FaceCase(221, "pjf07_01.t32", 336, 210_297, 722_032, 109, 0, 376, 480, 4),
+            FaceCase(271, "pjf11_01.t32", 216, 121_756, 393_136, 164, 124, 276, 356, 4),
+            FaceCase(46, "pjf02_29.t32", 479, 135_936, 408_552, 205, 36, 230, 444, 2),
         ];
 
         let arch = fmt_hub::HubArchive::open(&fmt_hub::data_dir(), 31)
             .expect("gadat031.pak 应能打开（大立绘与小头像同包）");
 
-        for (id, want_name, want_index, want_stored, want_decomp, px, py, w, h, parts) in cases {
+        for FaceCase(id, want_name, want_index, want_stored, want_decomp, px, py, w, h, parts) in
+            cases
+        {
             let name = t
                 .lookup_face(id)
                 .unwrap_or_else(|| panic!("FACE {id} 应能查到"));
