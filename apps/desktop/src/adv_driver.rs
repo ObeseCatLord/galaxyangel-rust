@@ -566,12 +566,11 @@ impl AdvDriver {
                     self.state.waiting = false;
                     return Ok(Advance::End);
                 }
-                Action::PlayBgm { id } => {
-                    // `\Bgm` 的第 2 参才是 BGM 号（`arg_int(args, 1)`，
+                Action::PlayBgm { id, fade_in_x10, fade_out_x10 } => {                    // `\Bgm` 的第 2 参才是 BGM 号（`arg_int(args, 1)`，
                     // 见 `crates/rt-vm/src/vm.rs`）。表把编号映射成文件名，
                     // **不能**自己拼 `BGM_A{id}.wav` —— 编号 35 对应 A16。
                     if let Some(ch) = self.audio_mut() {
-                        ch.play_bgm(id);
+                        ch.play_bgm_with_fade(id, fade_in_x10, fade_out_x10);
                     }
                     // 计数器仍然照旧 +1：`--sweep` 一类统计依赖这个数，
                     // 而「静音时它也涨」是既有行为，不能因为接了音频就变。

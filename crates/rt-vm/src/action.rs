@@ -50,6 +50,30 @@ pub enum Action {
         /// 语义未验证，不进 [`Action`]，但可通过 [`crate::Action::Other`] 之外的
         /// 统计接口看到（见 [`crate::VmStats`]）。
         id: u32,
+
+        /// 第 4 个实参：淡入时长，单位 **0.1 秒**（脚本里是浮点秒，这里避开浮点）。
+        ///
+        /// # 依据（`docs/60` §三 H5，机器码证实）
+        ///
+        /// `docs/48efg` §5.1 和 `docs/49` 曾写「`\Bgm` 只读前 3 参，后 2 参引擎
+        /// 根本不看」—— **那是错的**。机器码：
+        ///
+        /// ```text
+        /// 0041F74E  call 0x41F410        ; 3 个整数（编号等）
+        /// 0041F7F9  call 0x41F350        ; ← 第 4 参
+        /// 0041F84C  call 0x41F350        ; ← 第 5 参
+        /// ```
+        ///
+        /// 而 `0x41F350` 内部 `0041F35F call 0x495948`，`0x495948` 是 **atof**
+        /// 的浮点解析例程。⇒ 引擎**真的读了**这两个参数，且按**浮点秒**解析。
+        ///
+        /// 实测取值 `2.0` / `3.0` / `1.5`。
+        ///
+        /// `None` = 脚本没给该参数（多数调用是短形式）。
+        fade_in_x10: Option<i64>,
+
+        /// 第 5 个实参：淡出时长，单位 **0.1 秒**。依据同 [`Self::PlayBgm::fade_in_x10`]。
+        fade_out_x10: Option<i64>,
     },
 
     /// 播放语音：`\Voice(name,n)`。
@@ -421,7 +445,10 @@ impl fmt::Display for Action {
                     write!(f, "ShowFace({id};立绘 {},{},{})", slots[0], slots[1], slots[2])
                 }
             }
-            Self::PlayBgm { id } => write!(f, "PlayBgm({id})"),
+            Self::PlayBgm { id, fade_in_x10, fade_out_x10 } => write!(
+                f,
+                "PlayBgm({id}, fade {fade_in_x10:?}->{fade_out_x10:?} @0.1s)"
+            ),
             Self::PlayVoice { name, arg2 } => write!(f, "PlayVoice({name},{arg2:?})"),
             Self::PlaySe { slot, id } => write!(f, "PlaySe(槽{slot},{id})"),
             Self::SeStateChg { slot } => write!(f, "SeStateChg(槽{slot})"),
@@ -488,7 +515,11 @@ mod tests {
                 id: 1,
                 slots: [0, 0, 0],
             },
-            Action::PlayBgm { id: 20 },
+            Action::PlayBgm {
+                id: 20,
+                fade_in_x10: None,
+                fade_out_x10: None,
+            },
             Action::PlayVoice {
                 name: "GAE01002".into(),
                 arg2: Some(3),

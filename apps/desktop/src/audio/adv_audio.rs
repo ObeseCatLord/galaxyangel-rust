@@ -365,6 +365,20 @@ pub struct ChannelSet {
     /// 用 `Vec` + 「满了踢最旧」是**我们发明的策略，原版没有** ——
     /// 那会让「脚本指定第 3 槽」变成「实际进了某个随机空槽」。
     se: [Option<VoiceChannel>; MAX_SE_CHANNELS],
+
+    /// 下一次 [`Self::play_bgm`] 调用要用的淡入时长（毫秒）。
+    ///
+    /// # 这是权宜之计，不是设计
+    ///
+    /// `\Bgm(a,b,c,d,e)` 的第 4 参是淡入、第 5 参是淡出（浮点秒），
+    /// 由 `adv_driver` 解出来。但 `play_bgm(id)` 的签名只有编号，
+    /// 而 `ChannelSet` 里也没有别的地方能带这两个值进来。
+    ///
+    /// 与其把 `play_bgm` 的签名改宽（会让另外 3 个测试调用点都要改），
+    /// 先用一个「一次性参数」字段：`play_bgm_with_fade` 设它，`play_bgm` 读完就清零。
+    ///
+    /// **如果将来 `play_bgm` 的调用点变多，应该改成显式参数而不是这个字段。**
+    pending_bgm_fade_in_ms: u32,
     /// 全局增益（原版配置块里的三路音量）。
     gains: Gains,
     /// 累计起了多少路（报告用：证明「真的有声音进了设备」）。
@@ -438,6 +452,7 @@ impl ChannelSet {
             // `[None; 7]` 要求 `Option<VoiceChannel>: Copy`，`VoiceChannel` 不是。
             // 用 `std::array::from_fn` 逐个生成，语义一样且不要求 `Copy`。
             se: std::array::from_fn(|_| None),
+            pending_bgm_fade_in_ms: 0,
             gains: Gains::DEFAULT,
             started: 0,
             finished: 0,
@@ -541,6 +556,44 @@ impl ChannelSet {
     ///
     /// 最多阻塞 `46 (缓冲) + 100 (淡出) + 200 (设备排空) ≈ 350 ms`，
     /// 脚本驱动是一屏一屏推进的，这个量级不会被感知。
+    /// 播 BGM，并显式指定淡入/淡出时长（**这是 `\Bgm` 的正确入口**）。
+    ///
+    /// # 两个参数的来源
+    ///
+    /// `\Bgm(a,b,c,d,e)` 的第 4/5 参，单位是**浮点秒**，`rt-vm` 已按 0.1 秒
+    /// 转成整数（[`rt_vm::Action::PlayBgm::fade_in_x10`]）。
+    ///
+    /// # 为什么第 5 参（淡出）暂时不用
+    ///
+    /// 淡出需要「到时间点再开始降音量」的调度，而 [`PlayRequest`] 目前只支持
+    /// 一个 `fade_out_ms`（用于**停止时**的收尾，`STOP_FADE_OUT_MS`）。
+    /// 把 `\Bgm` 的淡出塞进那个字段会导致「BGM 播完就自动淡出」——
+    /// 那是**另一个语义**，会把长 BGM 提前切掉。
+    ///
+    /// 所以这里只用淡入，淡出**记下来但不用**，等 `PlayRequest` 支持
+    /// 「定时淡出」再接。见本函数参数的 `_fade_out_x10`。
+    ///
+    /// # 依据
+    ///
+    /// `docs/60-伪C复查.md` §三 H5（机器码证实引擎真的读这两个参数）：
+    /// `0x41F7F9` / `0x41F84C` 两次 `call 0x41F350`，而 `0x41F350` 内部
+    /// `0x41F35F call 0x495948` = **atof**（浮点解析）。
+    pub fn play_bgm_with_fade(&mut self, id: u32, fade_in_x10: Option<i64>, _fade_out_x10: Option<i64>) {
+        // 0.1 秒单位 → 毫秒。负数或离谱值一律当 0（不淡入），
+        // 不钳到某个「看起来合理」的上限 —— 那会掩盖解析错误。
+        self.pending_bgm_fade_in_ms = match fade_in_x10 {
+            Some(x) if x > 0 && x <= 600 => (x * 100) as u32, // ≤ 60 秒
+            _ => 0,
+        };
+        self.play_bgm(id);
+        // `play_bgm` 会读这个字段；读完清零，避免泄漏到下一次播 BGM。
+        self.pending_bgm_fade_in_ms = 0;
+    }
+
+    /// 播 BGM（不带淡入参数；淡入取 [`Self::pending_bgm_fade_in_ms`]）。
+    ///
+    /// 外部代码应优先用 [`Self::play_bgm_with_fade`] —— 它带 `\Bgm` 的真实参数。
+    /// 本函数保留给测试和「没有 fade 信息」的调用点。
     pub fn play_bgm(&mut self, id: u32) {
         match self.table.resolve_bgm(id) {
             AdvSound::StopBgm => self.stop_bgm(),
@@ -556,10 +609,7 @@ impl ChannelSet {
                     // 只知它来自脚本参数，可能就是我们丢弃的 `\Bgm` 第 4/5 参
                     // （那两个浮点时间，实测 `2.0` / `3.0` / `1.5`）。
                     //
-                    // 这里取 0（不淡入）而不是猜 3000：猜 3000 会让「每首 BGM
-                    // 前 3 秒渐强」变成一个我们**编造**的效果；取 0 至少是
-                    // 「原版参数尚未破译」的诚实表达。要改只需改这一行。
-                    fade_in_ms: 0,
+                    fade_in_ms: self.pending_bgm_fade_in_ms,
                     looping: true, // `sub_403420(..., 1u, ...)` 第 2 参 = 循环
                     max_secs: None,
                     fade_out_ms: super::STOP_FADE_OUT_MS,

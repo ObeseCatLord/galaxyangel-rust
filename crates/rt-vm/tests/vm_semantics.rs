@@ -778,7 +778,7 @@ fn face_bgm_se_voice_map_to_their_real_argument_indices() {
         Action::ShowFace { id: 223, slots: [0, 0, 0] }
     ));
     assert!(
-        matches!(vm.step().unwrap(), Action::PlayBgm { id: 37 }),
+        matches!(vm.step().unwrap(), Action::PlayBgm { id: 37, .. }),
         "BGM 编号取第 2 个实参（020 → BGM_A20.wav）"
     );
     assert!(
