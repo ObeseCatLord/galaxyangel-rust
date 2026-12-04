@@ -14,12 +14,14 @@
 //! * 按 hash 取脚本、挑一份「能跑」的脚本、驱动首屏台词
 //! * 按 [`GameMode`] 选常驻窗口，把文字层画在最上层
 //! * 处理 `\SceneChg`：查 [`bg::BgTable`] 取背景图，画在**最底层** `(x, y)`
+//! * 处理 `\Face` 的 arg1：查 [`face::FaceTable`] 取小头像，画进 `FACE_WIN`
 //!
 //! # 本模块不负责
 //!
 //! * 虚拟机语义（`rt-vm`）与脚本字节格式（`scn-parser`）
 //! * 字形栅格化（`fmt-font`）、窗口表与矩形（[`crate::ui_layout`]）
 //! * `Bg.tbl` 的解析与背景解码 —— 在 [`bg`] 子模块
+//! * `Face.tbl` 的解析与小头像解码 —— 在 [`face`] 子模块
 //! * 哪种模式该显示哪些窗口的**最终**结论 —— 见 [`GameMode::ambient_windows`]
 //!   里那条 `TODO(lead)`
 //!
@@ -29,10 +31,19 @@
 //! 淡变遮罩 0xFFFF  >  UI 0xF000  >  立绘 base+{3,1,5}  >  背景（无优先级）
 //! ```
 //!
-//! 本模块只做**背景**与文字层两件：背景排在最前（`sprites()` 里第一个 push），
-//! UI 窗口随后，文字层最后。立绘与遮罩是别的任务。
+//! 本模块做**背景**、**UI 窗口**、**小头像**、**文字层**四件，按 push 顺序
+//! 从下到上：背景 → UI 窗口（含 `FACE_WIN` 空框）→ 小头像 → 文字层。
+//! 立绘与遮罩是别的任务。
+//!
+//! 小头像为什么排在 UI 窗口**之后**而不是之前：MINIFACE 的 T32 头
+//! `priority` 是 **4368**，`FACE_WIN`（`pafwin.t32`）是 **4352**，
+//! 数值大 = 后画 = 在上（[`crate::ui_layout::priority_order`] 的约定）。
+//! 而且 `pafwin.t32` 内部那层玻璃底色 alpha≈204，头像压在它下面就整体暗 20%。
 
 mod bg;
+mod choice;
+mod face;
+mod place;
 
 use std::cell::RefCell;
 use std::process::ExitCode;
@@ -55,6 +66,79 @@ use crate::ui_layout::{self, DrawOrder};
 ///
 /// 走 [`assets_source::Assets`] 而不是直接 `HubArchive::open`，
 /// 这样将来插 mod 覆盖层时这里不用改（`docs/23-可维护性与扩展性.md` §5）。
+/// 按脚本名加载（`--script 7080`、`--script 7080.scn` 都行）。
+///
+/// # 为什么允许只写数字
+///
+/// 脚本名全是 `NNNN.scn` 的四位数字（`7080`、`8093`…），而容器 hash
+/// （`41098DED`）对人来说完全不可记忆 —— 排查时反复要「这个脚本叫什么」
+/// 再去算 hash，徒增摩擦。名字表（`assets/list.txt`）本来就在仓库里，
+/// 直接用 `nametable::filehash` 换算即可，和 `--sweep` 走同一条路径。
+///
+/// # 为什么保留 hash 入口
+///
+/// 名字表是 Xbox 版附带的第三方资源（`.gitignore` 掉的），不是每台机器
+/// 都有。没有名字表时 hash 仍然可用，所以两个入口都要留。
+fn load_script_by_name(name: &str) -> Result<scn_parser::Script, String> {
+    // 接受 `7080` / `7080.scn` / `scenario\7080.scn` 三种写法：
+    // 用户不会记得 `list.txt` 里到底带不带目录前缀。
+    let candidates = {
+        let n = name.trim();
+        if n.to_ascii_lowercase().ends_with(".scn") {
+            vec![n.to_owned()]
+        } else {
+            vec![format!("{n}.scn"), n.to_owned()]
+        }
+    };
+    let assets = assets_source::Assets::open_default()?;
+    for cand in &candidates {
+        let hash = nametable::filehash(cand);
+        if let Ok(bytes) = assets.read_hash(hash) {
+            return scn_parser::parse_bytes(&bytes).map_err(|e| format!("解析失败：{e}"));
+        }
+    }
+    Err(format!(
+        "按名字找不到脚本 `{name}`（试过 {}）。\
+         注意名字表 assets/list.txt 可能不存在 —— 那种情况下请改用 `--script <8位hash>`",
+        candidates.join(" / ")
+    ))
+}
+
+/// 判断 `--script` 的参数是 hash 还是脚本名。
+///
+/// 8 位以内纯十六进制**且含 a-f 或长度 != 4** 才当 hash。
+/// 因为脚本名恰好是 4 位纯数字（`7080`），会和 4 位 hash 撞格式 ——
+/// 这种情况按**名字**理解（名字是人更可能输入的，hash 也有 `0x` 前缀写法）。
+fn parse_script_arg(s: &str) -> ScriptRef {
+    let t = s.trim();
+    let t = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).unwrap_or(t);
+    let is_hex = !t.is_empty() && t.len() <= 8 && t.chars().all(|c| c.is_ascii_hexdigit());
+    if is_hex {
+        // 全部是数字且恰好 4 位 → 更可能是脚本编号（`7080`）而不是 hash
+        let all_digits = t.chars().all(|c| c.is_ascii_digit());
+        if all_digits && t.len() == 4 {
+            return ScriptRef::Name(t.to_owned());
+        }
+        if let Ok(h) = u32::from_str_radix(t, 16) {
+            return ScriptRef::Hash(h);
+        }
+    }
+    ScriptRef::Name(t.to_owned())
+}
+
+/// `--script` 参数的两种解释。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ScriptRef {
+    /// 脚本名（`7080` 或 `7080.scn`），用 `nametable::filehash` 换算。
+    Name(String),
+    /// 容器 hash（`0x41098DED` 或 `41098DED`）。
+    Hash(u32),
+}
+
+/// 按 hash 从容器里读脚本。
+///
+/// 包一层而不是直接调 `adv_driver`：这样将来插 mod 覆盖层时这里不用改
+/// （`docs/23-可维护性与扩展性.md` §5）。
 fn load_script_by_hash(hash: u32) -> Result<scn_parser::Script, String> {
     let assets = assets_source::Assets::open_default()?;
     let bytes = assets.read_hash(hash)?;
@@ -101,18 +185,54 @@ fn load_speaker_names() -> Option<SpeakerNames> {
     }
 }
 
-/// 从容器里挑一份"能跑"的脚本：优先用 `--script`，否则挑第一个有对话的。
+/// 从容器里挑一份"能跑"的脚本：优先用 `--script`，否则挑一个真有内容的。
+///
+/// # `--script` 现在收两种写法
+///
+/// ```text
+/// --script 7080.scn      ← 脚本名（推荐，人记得住）
+/// --script 7080          ← 纯 4 位数字当脚本名
+/// --script 0x41098DED    ← 容器 hash（名字表缺失时的后备）
+/// --script 41098DED      ← 同上，可省 0x
+/// ```
 fn pick_script(want: Option<&str>) -> Result<(u32, scn_parser::Script), String> {
-    if let Some(h) = want {
-        let hash = u32::from_str_radix(h.trim_start_matches("0x").trim_start_matches("0X"), 16)
-            .map_err(|_| format!("无效的 hash：{h}"))?;
-        let s = load_script_by_hash(hash)?;
-        return Ok((hash, s));
+    if let Some(arg) = want {
+        return match parse_script_arg(arg) {
+            ScriptRef::Hash(hash) => {
+                let s = load_script_by_hash(hash)?;
+                Ok((hash, s))
+            }
+            ScriptRef::Name(name) => {
+                let s = load_script_by_name(&name)?;
+                // 名字最终也是走 hash 读的，把 hash 算回来给调用方（日志/缓存键要用）。
+                // `hash_name` 必须是**拥有所有权的字符串**：`filehash` 借它，
+                // 内联 `&format!(..)` 会在同一个表达式里就过期。
+                let hash_name = if name.to_ascii_lowercase().ends_with(".scn") {
+                    name.clone()
+                } else {
+                    format!("{name}.scn")
+                };
+                let hash = nametable::filehash(&hash_name);
+                Ok((hash, s))
+            }
+        };
     }
-    // 没有指定就从一份已知能跑的脚本开始（`crates/rt-vm/examples/trace.rs` 的默认值）
-    const FALLBACK: u32 = 0x3218_027A;
-    let s = load_script_by_hash(FALLBACK)?;
-    Ok((FALLBACK, s))
+    // 没有指定就挑一个**真有对白**的开场脚本。
+    //
+    // 曾经用的 `0x3218_027A` 是坏默认值：那个脚本首屏就是 `End`，
+    // 一进去什么都不显示，很容易被误认为「渲染坏了」。
+    // `7080.scn`（`0x4109_8DED`）是剧场版序章的第一段，2 句对白后出 5 项选项，
+    // 是覆盖「台词 + 头像 + 名条 + 选项框」四层的最短脚本。
+    const FALLBACK_NAME: &str = "7080.scn";
+    const FALLBACK: u32 = 0x4109_8DED;
+    match load_script_by_name(FALLBACK_NAME) {
+        Ok(s) => Ok((FALLBACK, s)),
+        // 名字表不在（第三方资源被清掉了）→ 退回 hash
+        Err(_) => {
+            let s = load_script_by_hash(FALLBACK)?;
+            Ok((FALLBACK, s))
+        }
+    }
 }
 
 /// `--adv` 模式：真 UI + 真脚本 + 真台词。
@@ -134,6 +254,15 @@ pub(crate) fn windowed_adv(script: Option<&str>, mode: GameMode) -> ExitCode {
         }
     };
     let mut driver = adv_driver::AdvDriver::new(parsed);
+    // 音频默认就开：进剧情就该有 BGM / 音效 / 语音，这才是正常的游戏体验，
+    // 不该要求用户额外加开关。
+    //
+    // 打不开（没有音频设备 / 容器读不到）**不算致命**：静音也要能看剧情。
+    // 但要**说出来**，否则「怎么没声音」会变成查不出的问题。
+    match driver.enable_audio() {
+        Ok(()) => println!("  音频：已开启（BGM / 音效 / 语音）"),
+        Err(e) => println!("  音频：未开启（{e}）→ 静音运行，剧情照常"),
+    }
     if let Err(e) = driver.start_first() {
         eprintln!("启动脚本失败：{e}");
         return ExitCode::FAILURE;
@@ -149,11 +278,19 @@ pub(crate) fn windowed_adv(script: Option<&str>, mode: GameMode) -> ExitCode {
         }
     }
     let st = driver.state();
+    // 标签写「小头像」而不是「立绘」：驱动里的 `face_id` 是 `\Face` 的 arg1，
+    // 语义是 **MINIFACE 号**（`docs/33` §3.3），不是框外的大立绘号
+    // （大立绘是 arg2/arg3/arg4，由另一个任务做）。
+    // 小头像是「无」时打印 `不显示` 而不是 `None`：0 与 None 都合法，
+    // 且 0 代表「这一屏故意不显示」，说得直白些免得被当成失败。
     println!(
-        "  说话人 {:?}，{} 行台词，立绘 {:?}",
+        "  说话人 {:?}，{} 行台词，小头像 {}",
         st.speaker,
         st.lines.len(),
-        st.face_id
+        match st.face_id {
+            Some(0) | None => "不显示（空框）".to_string(),
+            Some(id) => format!("MINIFACE {id:03}"),
+        }
     );
     for (i, line) in st.lines.iter().enumerate() {
         println!("  [{i}] {line}");
@@ -231,6 +368,40 @@ pub(crate) fn windowed_adv(script: Option<&str>, mode: GameMode) -> ExitCode {
         (None, None) => println!("Bg.tbl: 资源未打开（将不显示背景）"),
     }
 
+    // 3c) 头像资源（`Face.tbl` + 同一个 `Assets`）
+    //
+    // 与背景同一套降级策略：读不到就 `None`，画面退回「空框」（旧行为），
+    // 不连累台词。`Face.tbl` 也只解析一次 —— 换说话人是**运行期**行为，
+    // 那时 `on_ready` 早就返回了，必须把表挂在场景里。
+    let face_table = assets.as_ref().and_then(face::load_table);
+    match (&face_table, &assets) {
+        (Some(t), _) => println!(
+            "Face.tbl: MINIFACE {} 条 / FACE {} 条，前缀 {}",
+            t.miniface_len(),
+            t.face_len(),
+            t.prefix()
+        ),
+        (None, Some(_)) => println!("Face.tbl: 未加载（将不显示头像）"),
+        (None, None) => println!("Face.tbl: 资源未打开（将不显示头像）"),
+    }
+
+    // 3d) 场景名条（`Bg.tbl` 的 `PLACE` / `PLACE_NO_CHANGE` 两段）
+    //
+    // 和 `bg` 共用**同一张** `Bg.tbl`，但两个段的前缀不同（PLACE 在 032、
+    // BG 在 030，见 `resource_index.rs:944-952` 的断言），所以解析成两个表。
+    // 复用同一个 `Assets`：再开一次会重读 200 个容器索引，没有意义。
+    let place_table = assets.as_ref().and_then(place::load_table);
+    match (&place_table, &assets) {
+        (Some(t), _) => println!(
+            "Bg.tbl: PLACE 段 {} 个数字键 / PLACE_NO_CHANGE {} 个，前缀 {}",
+            t.len(),
+            t.no_change_len(),
+            t.prefix()
+        ),
+        (None, Some(_)) => println!("Bg.tbl: PLACE 段未加载（将不显示场景名条）"),
+        (None, None) => println!("Bg.tbl: PLACE 段资源未打开（将不显示场景名条）"),
+    }
+
     println!("开窗 {SCREEN_WIDTH}x{SCREEN_HEIGHT}…（Esc 退出）");
     println!("  回车 / 左键  推进（打字中则先跳过本页）");
     println!("  A           切换自动播页");
@@ -245,11 +416,30 @@ pub(crate) fn windowed_adv(script: Option<&str>, mode: GameMode) -> ExitCode {
     let input_shared = Rc::clone(&shared);
     let frame_shared = Rc::clone(&shared);
 
-    let mut pending = Some((report, font, driver, speakers, assets, bg_table));
+    let mut pending = Some((
+        report,
+        font,
+        driver,
+        speakers,
+        assets,
+        bg_table,
+        face_table,
+        place_table,
+    ));
 
     let app = App::new("GA — ADV 实景", (SCREEN_WIDTH, SCREEN_HEIGHT))
         .on_ready(Box::new(move |renderer: &mut Renderer| {
-            let Some((report, font, driver, speakers, assets, bg_table)) = pending.take() else {
+            let Some((
+                report,
+                font,
+                driver,
+                speakers,
+                assets,
+                bg_table,
+                face_table,
+                place_table,
+            )) = pending.take()
+            else {
                 // 第二次 resumed：没有要上传的东西，返回空列表（App 保留上一份）
                 return Vec::new();
             };
@@ -285,6 +475,17 @@ pub(crate) fn windowed_adv(script: Option<&str>, mode: GameMode) -> ExitCode {
                 bg_table,
                 bg_tex: None,
                 bg_shown: None,
+                face_table,
+                faces: face::MinifaceCache::new(),
+                face_tex: None,
+                face_layer: face::FaceLayer::new(),
+                place_table,
+                place_tex: None,
+                place_shown: None,
+                place_pos: None,
+                choice: None,
+                choice_dirty: false,
+                choice_tex: std::collections::HashMap::new(),
             };
             scene.begin_page();
             let sprites = scene.sprites(renderer);
@@ -414,6 +615,73 @@ struct AdvScene {
     /// 用 `Option<SceneChange>` 而不是只存 `bg_id`，因为坐标变化也算换图
     /// （`docs/33` §2.3：`CGMan::Move(obj, arg3, arg4, 1)`）。
     bg_shown: Option<adv_driver::SceneChange>,
+    /// `Face.tbl` 解析结果。`None` = 表读不到，头像层整体降级（旧行为：空框）。
+    face_table: Option<face::FaceTable>,
+    /// 小头像的解码缓存（号 → 画布）。同一个人连续说话时不再重复解压解码。
+    ///
+    /// 为什么不每次现查：打字机每帧都会走一遍 `sprites()`，而
+    /// 「该显示哪张脸」是由**离散的** `\Face` 事件决定的。缓存把
+    /// 「每帧问一次」变成「换脸时加载一次」。
+    faces: face::MinifaceCache,
+    /// 手上持有的那张 GPU 贴图（**只换不收**，见 `push_miniface` 的注释）。
+    ///
+    /// 语义是「有没有可复用的贴图」，**不是**「现在该不该画」。
+    face_tex: Option<rt_gfx::TextureId>,
+    /// 显示状态机：请求谁 / 实际画谁。
+    ///
+    /// 之所以单独一个类型而不是两个 `Option` 字段摆在这里：那段逻辑
+    /// 在真实脚本里几乎不可能手动复现（要靠回车精确走到某个
+    /// `\Face(000)` 上），所以必须能被单元测试直接驱动 ——
+    /// 见 [`face::FaceLayer`] 的文档与 `face.rs` 里的 `face_layer_*` 测试。
+    face_layer: face::FaceLayer,
+    /// `Bg.tbl` 的 `PLACE` / `PLACE_NO_CHANGE` 两段。`None` = 表读不到，
+    /// 场景名条整体降级（旧行为：空框）。
+    ///
+    /// 与 [`Self::bg_table`] 是**同一个 `Bg.tbl` 文件的不同段**，但两段的
+    /// `PATH` 前缀不同（PLACE 在 `gadat032.pak`、BG 在 `gadat030.pak`，
+    /// `resource_index.rs:944-952` 有断言），所以必须分别解析、分别存。
+    place_table: Option<place::PlaceTable>,
+    /// 名条的 GPU 贴图句柄（**只换不收**，理由同 [`Self::face_tex`]）。
+    /// 语义是「有没有可复用的贴图」，不是「现在该不该画」。
+    place_tex: Option<rt_gfx::TextureId>,
+    /// 当前名条对应的 **BG 号**（不是整个 `SceneChange`）。
+    ///
+    /// 原版名条只跟 `arg_bgid` 走（`docs/33` L182-195 那段 `wsprintfA(key,
+    /// "%03d", arg_bgid)`），与 `arg3/arg4` 坐标无关，所以这里存 `u32`
+    /// 而不是 `SceneChange` —— 只按 x/y 移动背景时名条不该重取。
+    place_shown: Option<u32>,
+    /// 名条在屏幕上的位置（图像头里的 `posX`/`posY`，**绝对坐标**）。
+    ///
+    /// 和 [`Self::place_tex`] 分开存：贴图管「画什么」，这里管「画在哪」。
+    /// 图像头自带坐标，所以不套 `PLACE_WIN` 框的 `(12,5)` —— 那是底框的位置，
+    /// 名条是在底框内按像素摆的。
+    place_pos: Option<(f32, f32)>,
+    /// 当前的选项框状态。`None` = 没有选项框（常态）。
+    ///
+    /// 有值时 [``Self::handle``] 会把方向键/回车先交给它，**不再推进台词** ——
+    /// 否则玩家一按回车就把整段对话跳过去了。
+    choice: Option<ChoiceState>,
+    /// 选项框的贴图/文字层需要重算（换光标、开关框都置位）。
+    choice_dirty: bool,
+    /// 选项框的贴图缓存（**资源名 → GPU 贴图**）。
+    ///
+    /// 只有三张：`paswin1`/`paswin2` 二选一、`pasbar`、`pasel`。
+    /// 选项框会反复开关，每开一次就 `upload` 会把 GPU 纹理耗光
+    /// （`rt-gfx` 没有回收 API），所以按名字缓存、一生只 upload 一次。
+    choice_tex: std::collections::HashMap<&'static str, rt_gfx::TextureId>,
+}
+
+/// 选项框的运行期状态：版式 + 选项原文 + 光标。
+///
+/// 版式（`ChoiceLayout`）在框打开时算一次就固定；光标随按键变，
+/// 所以两者分开放 —— 版式是**不变量**，光标是**变量**。
+struct ChoiceState {
+    /// 选项数与版式（窗口、行距、每行锚点）。打开时算一次。
+    layout: choice::ChoiceLayout,
+    /// 选项原文（送进 VM 之前要按索引回填 `flg0000+k`，所以要留着）。
+    options: Vec<String>,
+    /// 当前高亮行。`None` = 还没落定（原版初态 `this[14] == -1`）。
+    cursor: Option<usize>,
 }
 
 impl AdvScene {
@@ -443,6 +711,13 @@ impl AdvScene {
 
     /// 处理一个输入事件。
     fn handle(&mut self, event: InputEvent) {
+        // 选项框打开时，方向键/回车归它，**不要**穿透去推进台词 ——
+        // 否则玩家一按回车就把整段对话跳过去了，选项还没选。
+        if self.choice.is_some() {
+            if self.handle_choice_key(event) {
+                return;
+            }
+        }
         match event {
             // 推进：打字中先跳过本页，否则问驱动要下一屏。
             InputEvent::Confirm => {
@@ -464,10 +739,108 @@ impl AdvScene {
         }
     }
 
+    /// 选项框打开时的按键处理。返回 `true` = 这个事件已经被吃掉了。
+    ///
+    /// # 为什么方向键要循环
+    ///
+    /// 原版 `sub_4202C0` 收选项时光标是 `this[14]`，上下移动**没有越界钳制**
+    /// 的直接证据；按下界处理（到顶再按上就回最后一个）是常见做法，但
+    /// **未逆向确认** —— 见方法末尾的标记。
+    fn handle_choice_key(&mut self, event: InputEvent) -> bool {
+        let Some(state) = self.choice.as_mut() else {
+            return false;
+        };
+        let count = state.layout.count();
+        match event {
+            InputEvent::Up => {
+                if count > 0 {
+                    let cur = state.cursor.unwrap_or(0);
+                    state.cursor = Some(if cur == 0 { count - 1 } else { cur - 1 });
+                    self.choice_dirty = true;
+                    println!("  [选项框] 光标 → 第 {} 项", state.cursor.unwrap_or(0) + 1);
+                }
+                true
+            }
+            InputEvent::Down => {
+                if count > 0 {
+                    let cur = state.cursor.unwrap_or(0);
+                    state.cursor = Some((cur + 1) % count);
+                    self.choice_dirty = true;
+                    println!("  [选项框] 光标 → 第 {} 项", state.cursor.unwrap_or(0) + 1);
+                }
+                true
+            }
+            InputEvent::Confirm => {
+                // 光标还没落定时先落到第一项（原版初态 `-1`，见
+                // `choice.rs` 未确认项 6：框一出现是否就高亮第一行没有直证）。
+                // 这里取「第一次回车 = 落到第一项」而不是「直接选中」，
+                // 避免玩家按住回车把选项盲选掉。
+                match state.cursor {
+                    None => {
+                        state.cursor = Some(0);
+                        self.choice_dirty = true;
+                    }
+                    Some(k) => {
+                        // 真选了：交给 VM 回填 `flg0000+k`（`docs/08` §6.4）。
+                        let options = std::mem::take(&mut state.options);
+                        self.choice = None;
+                        self.choice_dirty = true;
+                        match self.driver.choose(k) {
+                            Ok(()) => println!(
+                                "  选择第 {} 项：{}",
+                                k + 1,
+                                options.get(k).map_or("?", String::as_str)
+                            ),
+                            // 回填失败不该静默：否则「点了没反应」会变成查不出的 bug。
+                            Err(e) => eprintln!("选项回填失败（第 {} 项）：{e}", k + 1),
+                        }
+                        // 选完要立刻推进到下一屏，否则画面停在选项框上。
+                        self.advance();
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// 问驱动要下一屏台词。
     fn advance(&mut self) {
         match self.driver.advance() {
             Ok(adv) => {
+                // 选项框：进入选择模式，**不**当作普通台词页处理。
+                if let adv_driver::Advance::Choices(options) = &adv {
+                    let layout = choice::ChoiceLayout::new(options.len());
+                    if layout.is_empty() {
+                        // 0 项选项：原版会走 `default` 分支用未初始化值摆条
+                        // （`docs/32` §13.4 的 UB）。移植取「不画、直接跳过」。
+                        println!("  [选项框] 收到 0 项，跳过");
+                        // 不调 `choose`：0 项时它必然报「没有待选支」，
+                        // 那个 Err 在这里是**预期内**的，调用只会制造噪音。
+                        self.advance();
+                        return;
+                    }
+                    if layout.overflow() > 0 {
+                        // 原版数到 5 就 break，第 6 项起**静默丢弃**。
+                        // 我们照做，但要说出来 —— 否则「脚本写了 7 项只显示 5 项」
+                        // 会变成无从追查的谜。
+                        println!(
+                            "  [选项框] 脚本给了 {} 项，原版只显示前 {}，丢弃 {}",
+                            layout.requested(),
+                            layout.count(),
+                            layout.overflow()
+                        );
+                    }
+                    println!("  [选项框] {} 项，窗口 {}", layout.count(), layout.window().resource());
+                    self.choice = Some(ChoiceState {
+                        layout,
+                        options: options.clone(),
+                        cursor: None,
+                    });
+                    self.choice_dirty = true;
+                    self.pending_page = true;
+                    return;
+                }
                 self.pending_page = true;
                 // 立刻生效，避免「按了之后这一帧还画着旧页」
                 self.begin_page();
@@ -479,7 +852,7 @@ impl AdvScene {
         }
     }
 
-    /// 当前该画的所有精灵：背景 + UI 窗口 + 一张文字层。
+    /// 当前该画的所有精灵：背景 + UI 窗口 + 小头像 + 一张文字层。
     fn sprites(&mut self, renderer: &mut Renderer) -> Vec<SpriteDraw> {
         // 层序（`docs/33` §6.6）：背景在最底，UI 在上，文字层最上。
         // 这里按 push 顺序表达：先 push 的在下（`rt-gfx` 逐条画，后画的覆盖先画的）。
@@ -489,6 +862,16 @@ impl AdvScene {
         let ui = self.layout.sprites();
         self.ui_end = ui.len();
         sprites.extend(ui);
+
+        // 小头像压在 `FACE_WIN` 之上（priority 4368 > 4352，见模块文档）
+        self.push_miniface(&mut sprites, renderer);
+
+        // 场景名条压在 `PLACE_WIN` 底框之上（同样是 priority 4368 > 4368 的同值
+        // 兜底顺序：后 push 的在上）。放在 UI 之后、文字层之前。
+        self.push_place(&mut sprites, renderer);
+
+        // 选项框：UI 之上、文字层之下（文字最后画，压在所有贴图上）。
+        self.push_choice(&mut sprites, renderer);
 
         let Some(font) = self.font.as_ref() else {
             return sprites;
@@ -516,8 +899,11 @@ impl AdvScene {
         // 落下去只剩 ~199，而半透明的边缘字直接消失。
         // UI 的 `T32` 贴图是直通的，所以它们一直正常，只有字体层会中招。
         let state = self.driver.state().clone();
-        let canvas =
+        let mut canvas =
             adv_text::render_adv_layer_typed(font, &state, &self.typing, self.speakers.as_ref());
+        // 选项文字和台词画在**同一张**画布上（共用字形缓存、共用一次上传）。
+        // 先画台词再画选项：选项框出现时台词通常已经结束，真重叠时选项在上。
+        self.draw_choice_text(&mut canvas, font);
         let surf = fmt_image::Surface {
             width: canvas.width,
             height: canvas.height,
@@ -614,7 +1000,11 @@ impl AdvScene {
                         } else {
                             format!("位置 ({},{})", sc.x, sc.y)
                         },
-                        if reused { "复用贴图" } else { "新建贴图" }
+                        if reused {
+                            "复用贴图"
+                        } else {
+                            "新建贴图"
+                        }
                     );
                     self.bg_tex = Some(tex);
                 }
@@ -637,6 +1027,297 @@ impl AdvScene {
                 None => (0.0, 0.0),
             };
             sprites.push(SpriteDraw::new(tex, x, y));
+        }
+    }
+
+    /// 把说话人的小头像 push 进列表（画在 `FACE_WIN` 里，UI 窗口之后）。
+    ///
+    /// # 什么时候重新加载
+    ///
+    /// `driver.state().face_id` 变了才换图。判据用**折过 0 的** `Option<u32>`
+    /// （[`face::is_visible_id`]），不是原始 `Option`：`\Face(000)` 与
+    /// 「这一屏没写 `\Face`」在语义上都是「不显示」，折成同一个值后
+    /// 就不会因为 `Some(0) != None` 而反复触发重载分支。
+    ///
+    /// # 为什么复用贴图而不是每次 `upload`
+    ///
+    /// 与背景同一个理由（见 `push_background`）：`rt-gfx` 没有回收 API，
+    /// 每次 `upload` 都新建 Texture/Sampler/BindGroup 且旧的永不释放。
+    /// 小头像恒 102×120（实测 282/282），`update_texture` 的「尺寸必须一致」
+    /// 条件天然满足，所以能原地覆盖同一张。
+    ///
+    /// # ⚠ 「该显示谁」与「手上有没有贴图」是两件事
+    ///
+    /// 这里踩过一个坑，值得写下来：第一版只在「`want` 变成 `None`」时
+    /// 直接 `return`，没有把「正在显示」也清掉。结果是 `\Face(000)` 到达后
+    /// 请求记成了 `None`，但手上那张贴图还在，末尾的「有贴图就画」
+    /// 照样把它画出来 —— 症状是**明明 `\Face(000)` 了，框里还挂着刚才那个人**。
+    ///
+    /// 修法不是「在 `return` 前顺手清一下贴图」：`rt-gfx` 没有回收 API，
+    /// 清掉句柄就意味着「隐藏→再显示」要重新 `upload`（泄漏），
+    /// 而「换脸」本来可以 `update_texture` 原地覆盖。
+    ///
+    /// 所以判断逻辑收进 [`face::FaceLayer`]（纯数据、可单测）：
+    /// 它回答「请求谁」与「实际画谁」，本函数只负责按答案
+    /// 「画 / 不画 / 去加载」，贴图句柄 `face_tex` 跨隐藏保留供复用。
+    fn push_miniface(&mut self, sprites: &mut Vec<SpriteDraw>, renderer: &mut Renderer) {
+        // 驱动这一帧给的号（可能是 `None`、也可能是 `Some(0)`）；
+        // `0` 的折叠在 `FaceLayer::observe` 里做，这里不重复判断 ——
+        // 「0 是合法的不显示」这条语义只该有一个实现。
+        match self.face_layer.observe(self.driver.state().face_id) {
+            // 请求没变：沿用上一帧的结论
+            face::FaceAction::Idle => {}
+            // 请求变成「不显示」：`observe` 已经把 `showing` 清掉了，
+            // 末尾因此不会 push，框回到空框。
+            // **不打日志**：0 是合法编码，每条台词刷一行会把真正的告警淹掉。
+            face::FaceAction::Hide => {}
+            // 有新脸要加载
+            face::FaceAction::Load(face_id) => self.render_miniface(face_id, renderer),
+        }
+
+        // 「画不画」只看状态机的 `drawable()`，**不看 `face_tex` 非不非空**
+        let Some(_) = self.face_layer.drawable() else {
+            return;
+        };
+        let Some(tex) = self.face_tex else { return };
+        let size = renderer
+            .texture_size(tex)
+            .unwrap_or((face::MINIFACE_WIDTH, face::MINIFACE_HEIGHT));
+        if let Some((x, y)) = face::draw_position(size) {
+            sprites.push(SpriteDraw::new(tex, x, y));
+        }
+    }
+
+    /// 场景名条：换 `\SceneChg` 的 BG 号时重取名条，否则沿用上一张。
+    ///
+    /// # 三种查表结果的区别（不能合并）
+    ///
+    /// - `Keep`（命中 `PLACE_NO_CHANGE`）→ **原版是 `CopyGObj` 复制旧对象**，
+    ///   也就是「这次不换名条」。所以这里什么都不做：`place_tex` 和
+    ///   `place_pos` 保持原值，画面继续显示上一条。
+    /// - `NoKey` / `NoAsset` → 原版这时 `OpenGObj` 就失败，名条不换（可能
+    ///   还是旧的那条，也可能没有）。我们取「清空不画」——这是**取舍**，
+    ///   见 `place.rs` 模块文档的未确认项；好处是状态明确、不会挂着一条
+    ///   与当前场景无关的旧名条。
+    /// - `NoTable` / 解码失败 → 链路问题，要让人看见（`eprintln`），但不打断游戏。
+    ///
+    /// # 为什么按 `bg_id` 判变化而不是整个 `SceneChange`
+    ///
+    /// 原版名条的键是 `wsprintfA(key, "%03d", arg_bgid)`（`docs/33` L184），
+    /// 只跟 BG 号走。背景本身同一张图换坐标也是合法 `\SceneChg`，但那时
+    /// 名条不该重取 —— 两者判据本来就不同。
+    fn push_place(&mut self, sprites: &mut Vec<SpriteDraw>, renderer: &mut Renderer) {
+        let bg_id = self.driver.state().scene_chg.map(|sc| sc.bg_id);
+        if bg_id != self.place_shown {
+            self.place_shown = bg_id;
+            let Some(bg_id) = bg_id else { return };
+            let (Some(table), Some(assets)) = (self.place_table.as_ref(), self.assets.as_ref())
+            else {
+                return;
+            };
+            match place::load_place(assets, table, bg_id) {
+                Ok(img) => {
+                    // 名条是「白字形 + alpha 蒙版」的**直通 alpha**（见
+                    // `place.rs` 模块文档），直接交给 `SrcAlpha/OneMinusSrcAlpha`
+                    // 混合即可。**不能** `unpremultiply` —— 那是字体层的补偿。
+                    let reused = match self.place_tex {
+                        Some(id) => renderer.update_texture(id, &img.surface),
+                        None => false,
+                    };
+                    let tex = if reused {
+                        self.place_tex.expect("刚判断过 Some")
+                    } else {
+                        renderer.upload(&img.surface)
+                    };
+                    self.place_tex = Some(tex);
+                    // 用图像头里的**绝对坐标**，不套 `PLACE_WIN` 的 `(12,5)`。
+                    self.place_pos = Some((img.pos_x as f32, img.pos_y as f32));
+                    println!(
+                        "  名条 BG {bg_id:03} → {}（{}×{}，位置 ({},{})，{}）",
+                        img.full_path,
+                        img.surface.width,
+                        img.surface.height,
+                        img.pos_x,
+                        img.pos_y,
+                        if reused { "复用贴图" } else { "新建贴图" }
+                    );
+                }
+                // `Keep`：原版 `CopyGObj` 沿用旧名条 ⇒ 保持现状，什么都不做。
+                Err(e) if e.is_keep() => {}
+                // 表里有键但容器里没图 / 表里没这个键：数据现状，安静降级。
+                Err(e) if e.is_expected_absence() => {
+                    self.place_tex = None;
+                    self.place_pos = None;
+                    println!("  名条 BG {bg_id:03} 无对应资源：{e} → 不画名条");
+                }
+                // 链路问题：要让人看见。
+                Err(e) => {
+                    self.place_tex = None;
+                    self.place_pos = None;
+                    eprintln!("  名条 BG {bg_id:03} 取不到：{e} → 不画名条");
+                }
+            }
+        }
+
+        if let (Some(tex), Some((x, y))) = (self.place_tex, self.place_pos) {
+            sprites.push(SpriteDraw::new(tex, x, y));
+        }
+    }
+
+    /// 选项框：把 `choice::ChoiceDrawPlan` 的贴图 push 进 `sprites`，
+    /// 把文字画进**同一张** `640×480` 文字画布（和台词共用一个图层）。
+    ///
+    /// # 为什么贴图和文字走两条路
+    ///
+    /// 贴图（窗底、每行 `SEL_BAR1`、选中行 `SEL_BAR2`）是**现成的 `.t32`**，
+    /// 各自 `upload` 一张就行。
+    /// 文字要按 `\c(4)` 换色（选中行黄色），而 `render::draw_lines` 只吃单色，
+    /// 所以选项文字必须逐字画进文字画布 —— 和台词用同一套字形缓存。
+    ///
+    /// # 三张贴图的缓存
+    ///
+    /// 选项框在一段对话里可能开关多次，但**只用三张不同的图**
+    /// （`paswin1`/`paswin2`、`pasbar`、`pasel`）。每次打开都 `upload`
+    /// 会把 GPU 纹理耗光（`sprites()` 里那段注释记的就是这个坑），
+    /// 所以按文件名缓存在 `choice_tex` 里，只 upload 一次。
+    fn push_choice(&mut self, sprites: &mut Vec<SpriteDraw>, renderer: &mut Renderer) {
+        let Some(state) = self.choice.as_ref() else { return };
+
+        // 贴图：先确保三张都在缓存里，再按 draw_plan 的顺序 push。
+        //
+        // `draw_plan` 的 `sprites` 已按 priority 升序排好，直接照序 push 即可。
+        let plan = state.layout.draw_plan(&state.options, state.cursor);
+
+        // 需要哪些资源（去重，避免同一帧重复 upload）
+        let needed: Vec<&'static str> = {
+            let mut v: Vec<&'static str> = plan.sprites.iter().map(|s| s.resource).collect();
+            v.sort_unstable();
+            v.dedup();
+            v
+        };
+        for res in needed {
+            if self.choice_tex.contains_key(res) {
+                continue;
+            }
+            let Some(assets) = self.assets.as_ref() else {
+                return;
+            };
+            // 走和 `bg.rs` 同一条路：`read_path` 取原始字节 → `fmt_image`
+            // 解码。选项框这三张图都在 `gadat032.pak`（`Adv.tbl` 的 PATH 前缀）。
+            //
+            // 用默认 `DecodeOptions`：这三张是 32bpp `T32`（alpha 是独立第 4
+            // 字节），不像背景那样是 `TBM 16bpp`，不需要 `Rgb555` 那套补偿。
+            let bytes = match assets.read_path(res) {
+                Ok(b) => b,
+                Err(e) => {
+                    println!("  选项框贴图 {res} 取不到：{e} → 跳过");
+                    continue;
+                }
+            };
+            match fmt_image::Surface::decode(&bytes) {
+                Ok(surf) => {
+                    let tex = renderer.upload(&surf);
+                    self.choice_tex.insert(res, tex);
+                    println!("  选项框贴图 {res} → {}×{}", surf.width, surf.height);
+                }
+                // 「图在表里、容器里没有」是数据现状：降级不画，不 panic。
+                Err(e) => {
+                    println!("  选项框贴图 {res} 解码失败：{e} → 跳过");
+                }
+            }
+        }
+        for s in &plan.sprites {
+            if let Some(&tex) = self.choice_tex.get(s.resource) {
+                sprites.push(SpriteDraw::new(tex, s.x as f32, s.y as f32));
+            }
+        }
+    }
+
+    /// 把选项文字画进文字画布。**必须在文字层渲染时调用**（和台词共画布）。
+    ///
+    /// 单独一个方法而不是塞进 [`adv_text::render_adv_layer_typed`]：
+    /// 那个函数签名收 `&AdvState`，而选项框是**场景层**的状态（`AdvScene`
+    /// 自己持有），把它传进 `adv_text` 会把两个模块的职责搅在一起。
+    fn draw_choice_text(&self, canvas: &mut fmt_font::render::Canvas, font: &fmt_font::SystemFont) {
+        let Some(state) = self.choice.as_ref() else { return };
+        let plan = state.layout.draw_plan(&state.options, state.cursor);
+
+        // 和台词一样用 2 倍超采样字形，保证选项与正文的笔画粗细一致。
+        const SUPERSAMPLE: u32 = 2;
+        for label in &plan.labels {
+            let mut x = label.x;
+            for (text, color) in &label.runs {
+                let rgb = color.rgb();
+                for ch in text.chars() {
+                    if let Some(bmp) = font.rasterize_supersampled(ch, SUPERSAMPLE) {
+                        canvas.draw_glyph(&bmp, x, label.y, rgb, 1.0);
+                    }
+                    x += font.advance(ch).round() as i32;
+                }
+            }
+        }
+    }
+
+    /// 加载并上传一张小头像；成功时告诉状态机「现在画的是它」。
+    ///    /// 所有失败路径都**不**调 [`face::FaceLayer::loaded`]，
+    /// 因此 `showing` 保持 `None`、框是空的（旧脸不残留），
+    /// 也**不碰** `face_tex`（保住那张贴图供下次复用）。
+    fn render_miniface(&mut self, face_id: u32, renderer: &mut Renderer) {
+        let (Some(table), Some(assets)) = (self.face_table.as_ref(), self.assets.as_ref()) else {
+            return;
+        };
+
+        // 借用 `faces` 的可变借用只活在这个 block 里，免得和后面的 `self`
+        // 字段访问打架。`Result` 里的 `MinifaceImage` 用 `Clone` 取出来。
+        let loaded = self.faces.get_or_load(assets, table, face_id).clone();
+        match loaded {
+            Ok(img) => {
+                // 位置按**真实解码尺寸**在 FACE_WIN 内居中算（102×120 → (+3,+2)），
+                // 不用 T32 头里的 pos：那个字段只用来做交叉验证（见 face.rs），
+                // 万一有坏头，按它画会跑到框外面去。
+                let Some((x, y)) = face::draw_position((img.surface.width, img.surface.height))
+                else {
+                    // FACE_WIN 不在 EXPECTED_RECTS 里 ⇒ 没有可信的框位置。
+                    // 不画，也不要按 (0,0) 画到左上角去。
+                    eprintln!("  头像 {face_id:03}：找不到 FACE_WIN 矩形 → 不画头像");
+                    return;
+                };
+                // 小头像是直通 alpha（不是预乘，见 face.rs 模块文档），
+                // **不做** `unpremultiply` —— 那是字体层的问题。
+                let reused = match self.face_tex {
+                    Some(id) => renderer.update_texture(id, &img.surface),
+                    None => false,
+                };
+                let tex = if reused {
+                    self.face_tex.expect("刚判断过 Some")
+                } else {
+                    renderer.upload(&img.surface)
+                };
+                println!(
+                    "  头像 MINIFACE {:03} → {}（{}×{}，位置 ({x},{y})，{}）",
+                    face_id,
+                    img.full_path,
+                    img.surface.width,
+                    img.surface.height,
+                    if reused {
+                        "复用贴图"
+                    } else {
+                        "新建贴图"
+                    }
+                );
+                self.face_tex = Some(tex);
+                // 只有走到这里才算「框里真的有一张与请求匹配的图」
+                self.face_layer.loaded(face_id);
+            }
+            // 「表里有、容器里没有」是数据现状：安静降级，这一屏照旧出字。
+            // `showing` 保持 `None`（`observe` 已清），框回到空框。
+            Err(e) if e.is_expected_absence() => {
+                println!("  头像 MINIFACE {face_id:03} 缺资源：{e} → 不画头像");
+            }
+            // 链路问题（表坏了 / 解码失败）：要让人看见，但不打断游戏
+            Err(e) => {
+                eprintln!("  头像 MINIFACE {face_id:03} 取不到：{e} → 不画头像");
+            }
         }
     }
 }
