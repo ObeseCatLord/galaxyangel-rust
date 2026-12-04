@@ -26,6 +26,8 @@ use fmt_font::gbk;
 use fmt_font::layout;
 use rt_vm::{Action, Vm};
 
+use crate::modes::adv::rat_layer::{Command as RatCommand, ParseError as RatParseError};
+
 /// 一屏对白最多几行（原版 `BODY_LINE_COUNT = 3`）。
 pub const MAX_LINES: usize = layout::BODY_LINE_COUNT;
 
@@ -153,7 +155,57 @@ fn parse_scene_chg(args: &[String]) -> Option<SceneChange> {
 /// 所以这里单独交一组值，调用方自己决定写哪个字段。
 ///
 /// 实测 1306 次 `\SceneChg` 里只有 **23 次**带非零立绘槽，
-/// 所以这个函数绝大多数时候返回 `[None; 3]`，与「不改变立绘」一致。
+/// 所以这个函数绝大多数时候返回 `[None; 3]`。
+///
+/// # ⚠ 返回全 `None` 的含义是「**清空三槽**」，不是「不动立绘」
+///
+/// 这一点**必须看机器码**，伪 C 的 `/*slots=*/NULL` 注释是错的
+/// （`docs/33` §2.4 与 L339 自相矛盾，后者才是对的）。
+///
+/// `sub_424070`（`\SceneChg` 的 handler）在 `0x424361`：
+///
+/// ```asm
+/// 00424359  mov  eax, [ebx + 0xf088]      ; 上一张背景，判空
+/// 0042435F  cmp  eax, edi                 ; edi = 0
+/// 00424361  je   0x424367
+/// 00424363  mov  [esp + 0x14], eax        ; 旧背景 → 待关闭
+/// 00424367  lea  ecx, [ebx + 0x224]       ; ★ ecx = adv + 548 = arg5 起始
+/// 0042436D  push edi                      ; a3 = fade = 0
+/// 0042436E  push ecx                      ; ★★ a2 = adv+548，**不是 NULL**
+/// 0042436F  mov  ecx, ebx                 ; this
+/// 00424371  mov  [ebx + 0xf088], esi
+/// 00424377  call 0x4266F0                 ; Adv_SceneChg_DrawFace
+/// ```
+///
+/// 关键是 `0x42436E` 那条 `push ecx`：`a2` 传的是 `adv + 0x224`（= `+548`，
+/// 即 arg5/6/7 三个值本身），**不是 0**。所以 `sub_4266F0` 一定会读那三个值。
+///
+/// 再看 `sub_4266F0` 的循环体，**关旧对象在读数之前、且无条件**：
+///
+/// ```asm
+/// 00426761  mov  eax, [ebp + 0xf09c]      ; bufslot 0/1
+/// 00426767  xor  eax, 1
+/// 0042676A  lea  edx, [ebx + eax*2]       ; ebx = slot (0..2)
+/// 0042676D  add  eax, edx
+/// 0042676F  mov  eax, [ebp + eax*4 + 0xf0f4]  ; ★ 本组本槽的旧对象 (+61684)
+/// 00426776  test eax, eax
+/// 00426778  je   0x42679d
+/// 0042677A  mov  ecx, [ebp + 0x24]
+/// 0042677D  push eax
+/// 0042677E  call [0x4d30d0]               ; ★ CloseGObj —— 无条件关闭
+/// ...
+/// 00426792  mov  [ebp + eax*4 + 0xf0f4], 0 ; ★ 槽位指针置 0
+/// 0042679D  mov  esi, [esp + 0x36c]        ; esi = a2
+/// 004267A4  mov  eax, [esi + ebx*4]        ; v7 = a2[slot]  ← 现在才读
+/// 004267A7  test eax, eax
+/// 004267A9  je   0x426ad6                  ; v7 == 0 → 不做任何事
+/// ```
+///
+/// 所以 `v7 == 0` 时：**旧对象已经被关掉、指针已置 0，且不再重画** ——
+/// 三槽全 0 的结果就是**画面上的立绘消失**。
+/// 如果当成「沿用」，换背景时人物会错误地留在画面上。
+///
+/// 实测 1283/1306 次 `\SceneChg` 是全 0，所以这条语义几乎影响**每一次换背景**。
 ///
 /// 槽号 **0-based**：arg5 → 槽 0、arg6 → 槽 1、arg7 → 槽 2。
 /// 缺失/解析不出 → `None`（= 空槽），不 panic。
@@ -209,6 +261,26 @@ pub struct AdvState {
     /// 调用方负责把它换算成像素 —— 驱动层**不碰文件、不碰 GPU**，
     /// 连 BG 号 → 文件名的查表都不在这里做（那是 `Bg.tbl` 的事）。
     pub scene_chg: Option<SceneChange>,
+    /// 待执行的 `\RatShow` / `\RatClear` / `\RatWait` 指令队列。
+    ///
+    /// # 为什么排队而不是直接在驱动里执行
+    ///
+    /// `\RatShow` 要真的加载 `.rat`、上传贴图 —— 那需要 `Assets` 与
+    /// `&mut Renderer`，而 [`AdvDriver::advance`] 两样都没有，
+    /// 也不该有（驱动层「不碰文件、不碰 GPU」这条边界是模块文档写死的，
+    /// 与 `scene_chg` 只存号不换成像素是同一个理由）。
+    ///
+    /// 所以驱动只把 `Action::Other` 里的三条 `\Rat*` **解析成强类型**塞进这里，
+    /// 由 `modes/adv` 在拿到 GPU 的路径上 [`drain_rat_commands`] 取走执行。
+    ///
+    /// [`drain_rat_commands`]: Self::drain_rat_commands
+    ///
+    /// # 为什么走 `Action::Other` 而不是新变体
+    ///
+    /// 与 `\SceneChg` 的既有接线方式完全相同（见 `advance` 里那段注释）。
+    /// `rt-vm` 之后若给这三条加了专用 `Action` 变体，只需在消费侧多一个分支，
+    /// 本队列以及 `rat_layer` 的逻辑一行不用改。
+    pub rat_commands: Vec<RatCommand>,
 }
 
 impl AdvState {
@@ -355,6 +427,20 @@ impl AdvDriver {
     #[allow(dead_code, reason = "调试入口，暂未接 UI")]
     pub fn var(&self, name: &str) -> i64 {
         self.vm.var(name)
+    }
+
+    /// 取走已排队的 `.rat` 指令（按脚本执行顺序）。
+    ///
+    /// 调用方（`modes/adv`）拿到 `Assets` 与 `Renderer` 之后调它，
+    /// 逐条 [`rat_layer::RatLayer::apply`]，然后 `tick` 推进。
+    ///
+    /// # 为什么是 `drain` 而不是 `&[RatCommand]`
+    ///
+    /// 指令是**一次性事件**：同一帧里重复执行一遍 `\RatShow` 会重新加载
+    /// 同一张 `.rat`（贴图重传，见 `rat_layer` 里的泄漏注释）。
+    /// 取走语义让「执行过了」这件事由类型保证，而不是靠调用方自觉。
+    pub fn drain_rat_commands(&mut self) -> Vec<RatCommand> {
+        std::mem::take(&mut self.state.rat_commands)
     }
 
     /// 设置变量（调试用）。
@@ -505,16 +591,33 @@ impl AdvDriver {
                             // arg5/6/7 → 立绘三槽。与背景分开写：见
                             // `parse_scene_chg_slots` 的说明（背景与立绘各换各的）。
                             //
-                            // ⚠ **三槽全 0 时不动立绘**。`docs/33` §2.4 那段
-                            // `Adv_SceneChg_DrawFace(this+36, /*slots=*/NULL, /*fade=*/0)`
-                            // 里 `slots == NULL` 的语义是「**沿用现有槽位、只重画**」，
-                            // 不是「把三槽清空」。实测 1283/1306 次就是全 0，
-                            // 若当成「清空」就等于**每次换背景都把人物抹掉** ——
-                            // 那是比不显示立绘更严重的错。
-                            let want = parse_scene_chg_slots(args);
-                            if want.iter().any(Option::is_some) {
-                                self.state.portrait_slots = want;
-                            }
+                            // ⚠ **三槽全 0 = 清空三槽**（画面上的人物消失）。
+                            // 依据是机器码，不是伪 C：
+                            //   · `0x42436E` `push ecx`（ecx = adv+548 = arg5 起点）
+                            //     ⇒ `sub_4266F0` 拿到的 a2 **不是 NULL**，一定会读这三值；
+                            //   · `0x42677E` `call [CloseGObj]` 在 `0x4267A4` 读 `a2[slot]`
+                            //     **之前**且**无条件**执行，`0x426792` 把槽位指针置 0；
+                            //   · `0x4267A9` `je 0x426ad6` ⇒ 值为 0 时「不重画」。
+                            // 结果：旧图已关、新图不画 ⇒ 立绘消失。
+                            //
+                            // 实测 1283/1306 次是全 0，所以这条几乎影响**每一次换背景**。
+                            // （`docs/33` §2.4 的 `/*slots=*/NULL` 注释是伪 C 渲染丢失了
+                            //  那条 `push`，已由 `tools/disasm.py` 逐条反汇编推翻。）
+                            self.state.portrait_slots = parse_scene_chg_slots(args);
+                        }
+                        // ---- `\RatShow` / `\RatClear` / `\RatWait` ----
+                        //
+                        // 与上面 `\SceneChg` 同一套做法：从 `Action::Other`
+                        // 解析成强类型、排队，由表现层执行（驱动层不碰 GPU）。
+                        //
+                        // `NotOurs`（不是这三条）是**正常**结果，静默放行 ——
+                        // 这里每条 `Other` 都会过一遍，把 NotOurs 当错误上报
+                        // 会瞬间刷屏。
+                        match RatCommand::from_other(name, args) {
+                            Ok(cmd) => self.state.rat_commands.push(cmd),
+                            Err(RatParseError::NotOurs) => {}
+                            // 参数个数/类型不对：数据层问题，必须让人看见
+                            Err(e) => eprintln!("  \\{name} 参数解析失败：{e}"),
                         }
                     }
                     self.side_effects += 1;
@@ -627,8 +730,74 @@ mod tests {
         assert_eq!((sc.x, sc.y), (0, 0), "实测 1306/1306 的 arg3/arg4 全 0");
     }
 
-    /// `\SceneChg` 走的是 `Action::Other`，**不是** `Action::SceneChange`
-    /// （后者是跨文件跳转）。这里顺带钉住「没有误伤 side_effects 的语义」。
+    /// **三槽从有值变成全 `0` 时必须清空**（不是沿用）。
+    ///
+    /// # 这条测的是 1283/1306 次换背景的行为边界
+    ///
+    /// 机器码（`tools/disasm.py` 逐条反汇编，见 `parse_scene_chg_slots` 文档）：
+    /// `sub_4266F0` 在读 `a2[slot]` **之前**就无条件 `CloseGObj` 掉本组旧对象
+    /// 并把槽位指针置 0（`0x42677E` / `0x426792`），随后 `0x4267A9` 在值为 0 时
+    /// 跳过重画。所以「全 0」= 旧图关掉、新图不画 = **画面上的人物消失**。
+    ///
+    /// 若当成「沿用」，换背景时人物会错误地留在画面上 —— 而实测
+    /// 1283/1306 次 `\SceneChg` 恰好是全 0，等于**每一次换背景都出错**。
+    #[test]
+    fn scene_chg_with_zero_slots_clears_the_portraits() {
+        let src = concat!(
+            "IDS0001:{\n",
+            // ① 先摆两个人：槽0=141、槽2=107（真实样本 `\Face(101,141,0,107)`）
+            "\\Face(101,141,0,107)\n",
+            "@1(\n  第一句\n@@)\n",
+            // ② 换背景且三槽全 0（实测最常见的形态）
+            "\\SceneChg(3,530,0,0,0,0,0)\n",
+            "@1(\n  第二句\n@@)\n",
+            "}/"
+        );
+        let script = scn_parser::parse(src).expect("应能解析");
+        let mut d = AdvDriver::new(script);
+        d.start_first().expect("应能启动");
+
+        // 第一屏：`\Face` 的两槽应该都记下来
+        d.advance().expect("应能推进");
+        assert_eq!(
+            d.state().portrait_slots,
+            [Some(141), None, Some(107)],
+            "\\Face(101,141,0,107)：arg2→槽0、arg4→槽2，中间空"
+        );
+        assert_eq!(d.state().face_id, Some(101), "arg1 仍进 MINIFACE");
+
+        // 第二屏：`\SceneChg(...,0,0,0)` → 三槽必须**被清空**
+        d.advance().expect("应能推进");
+        assert_eq!(
+            d.state().portrait_slots,
+            [None, None, None],
+            "★ 三槽全 0 = 清空（机器码 0x42679D..0x4267A9），不是沿用"
+        );
+    }
+
+    /// `\SceneChg` 带非零立绘槽时三槽要接上（全库 23/1306 次）。
+    ///
+    /// 真实形态（`docs/33` §3.2）：`['141','141','223','0']` 这类。
+    #[test]
+    fn scene_chg_with_nonzero_slots_sets_them() {
+        let src = "IDS0001:{\n\\SceneChg(3,530,0,0,141,223,336)\n@1(\n  台词\n@@)\n}/";
+        let script = scn_parser::parse(src).expect("应能解析");
+        let mut d = AdvDriver::new(script);
+        d.start_first().expect("应能启动");
+        d.advance().expect("应能推进");
+        assert_eq!(
+            d.state().portrait_slots,
+            [Some(141), Some(223), Some(336)],
+            "arg5/6/7 → 槽 0/1/2（0-based）"
+        );
+        assert_eq!(
+            d.state().scene_chg.expect("背景也要记").bg_id,
+            530,
+            "立绘槽与背景互不干扰"
+        );
+    }
+
+    /// `\SceneChg` 走的是 `Action::Other`，**不是** `Action::SceneChange`    /// （后者是跨文件跳转）。这里顺带钉住「没有误伤 side_effects 的语义」。
     #[test]
     fn scene_chg_still_counts_as_side_effect() {
         let src = "IDS0001:{\n\\SceneChg(3,5,0,0,0,0,0)\n@1(\n  台词\n@@)\n}/";

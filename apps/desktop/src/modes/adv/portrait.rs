@@ -1129,6 +1129,59 @@ mod tests {
         assert_eq!(layer.alpha(1), 255);
     }
 
+    /// **三槽从有值变成全空时，三个槽都要消失**（`\SceneChg(...,0,0,0)` 的语义）。
+    ///
+    /// # 为什么这条特别重要
+    ///
+    /// 机器码（`tools/disasm.py`，详见 `adv_driver::parse_scene_chg_slots` 文档）
+    /// 证明 `sub_4266F0` 是**先无条件关旧对象、再读槽值**，
+    /// 所以全 0 的结果是「清空」而不是「沿用」。
+    /// 实测 1283/1306 次 `\SceneChg` 就是全 0 —— 也就是**几乎每一次换背景**。
+    ///
+    /// 若实现成「沿用」，症状是：换场景后上一个人还杵在画面上，
+    /// 而且因为 `requested` 没变，下一句 `\Face` 若不改这一槽也不会纠正它。
+    #[test]
+    fn layer_clears_all_slots_when_request_becomes_zero() {
+        let mut layer = PortraitLayer::new();
+
+        // 先摆三个人
+        assert_eq!(
+            layer.observe([Some(141), Some(223), Some(107)]),
+            [
+                SlotAction::Load(141),
+                SlotAction::Load(223),
+                SlotAction::Load(107)
+            ]
+        );
+        layer.loaded(0, 141);
+        layer.loaded(1, 223);
+        layer.loaded(2, 107);
+        assert_eq!(layer.drawables(), vec![(1, 223), (0, 141), (2, 107)]);
+
+        // \SceneChg(...,0,0,0) → 三槽全清
+        assert_eq!(
+            layer.observe([None; SLOT_COUNT]),
+            [SlotAction::Hide; SLOT_COUNT],
+            "★ 三槽全 0 必须是 Hide（清空），三个槽都要报"
+        );
+        assert!(
+            layer.drawables().is_empty(),
+            "★ 清空后不该再有任何槽可画，实际 {:?}",
+            layer.drawables()
+        );
+        for slot in 0..SLOT_COUNT {
+            assert_eq!(layer.drawable(slot), None, "槽{slot} 必须空");
+        }
+
+        // 再来人时能重新加载（清空不是「锁死」）
+        assert_eq!(
+            layer.observe([None, Some(271), None]),
+            [SlotAction::Idle, SlotAction::Load(271), SlotAction::Idle]
+        );
+        layer.loaded(1, 271);
+        assert_eq!(layer.drawables(), vec![(1, 271)]);
+    }
+
     /// 缓存：同一个号只加载一次，超过上限会被清空（有界）。
     ///
     /// 「不重复加载」用**失败结果**观测最简单：悬空号 119 每次重查

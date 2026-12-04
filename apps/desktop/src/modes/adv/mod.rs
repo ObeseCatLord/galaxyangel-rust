@@ -45,6 +45,10 @@ mod choice;
 mod face;
 mod place;
 mod portrait;
+// `\RatShow` / `\RatClear` / `\RatWait` 的 16 槽叠加层。指令类型要跨模块
+// 给 `adv_driver` 用（那边把 `Action::Other` 解析成强类型排队），所以是
+// `pub(crate)` 而不是 `pub(super)`。
+pub(crate) mod rat_layer;
 
 use std::cell::RefCell;
 use std::process::ExitCode;
@@ -463,6 +467,29 @@ pub(crate) fn windowed_adv(script: Option<&str>, mode: GameMode) -> ExitCode {
             // `GameMode::ambient_windows` 里按模式列出。
             println!("  常驻窗口: {}", mode.ambient_windows().join(" / "));
 
+            // `ADV_RAT` 表在这里读一次：`\RatShow` 每个槽都要查它，每帧现读会把
+            // 386 条 IIDX 反复解析。表不在 = `.rat` 叠加层整体降级。
+            //
+            // 必须在 `assets` 被 move 进 `AdvScene` **之前**建：
+            // `RatLayer::with_assets` 只要一个 `&Assets`，而 `assets` 在
+            // 结构体初始化式里是 move 进去的 —— 放后面会借到已 move 的值。
+            let rat_layer = {
+                let layer = match assets.as_ref() {
+                    Some(a) => rat_layer::RatLayer::with_assets(a),
+                    None => rat_layer::RatLayer::new(),
+                };
+                println!(
+                    "  .rat 叠加层：ADV_RAT 表 {} 条（{}）",
+                    layer.table_len(),
+                    if layer.has_table() {
+                        "可用"
+                    } else {
+                        "不可用，\\RatShow 全部跳过"
+                    }
+                );
+                layer
+            };
+
             let mut scene = AdvScene {
                 layout,
                 font,
@@ -491,6 +518,7 @@ pub(crate) fn windowed_adv(script: Option<&str>, mode: GameMode) -> ExitCode {
                 choice: None,
                 choice_dirty: false,
                 choice_tex: std::collections::HashMap::new(),
+                rat_layer,
             };
             scene.begin_page();
             let sprites = scene.sprites(renderer);
@@ -712,6 +740,13 @@ struct AdvScene {
     /// 位置是**画面上这一槽的状态**，本来就该跟贴图放在一起，而不是跟解码缓存走。
     /// 所以加载成功时把位置记在这里，绘制时只读它 —— 也让绘制路径不必碰 `&Assets`。
     portrait_pos: [Option<(f32, f32)>; portrait::SLOT_COUNT],
+    /// `.rat` 叠加层：`\RatShow` / `\RatClear` / `\RatWait` 的 16 槽表。
+    ///
+    /// 槽的状态机、tick 推进、按档分组的绘制列表全在 [`rat_layer`] 里，
+    /// 这里只持有它并在正确的时机调三个方法（apply、tick、sprites_by_tier）。
+    /// 这么切是因为那套逻辑必须能被单元测试直接驱动 —— 同 [`Self::face_layer`] /
+    /// [`Self::portrait_layer`] 的理由。
+    rat_layer: rat_layer::RatLayer,
 }
 
 /// 选项框的运行期状态：版式 + 选项原文 + 光标。
@@ -756,6 +791,28 @@ impl AdvScene {
         // 而 `sprites()` 可能因为输入事件被额外调用一次（`on_input` 也调它）。
         // 在 `sprites()` 里推进会让「按一次键」也吃掉一段淡入时间。
         self.portrait_layer.tick(dt * 1000.0);
+
+        // `.rat` 叠加层推进（`sub_42A250` 的等价物）。
+        //
+        // # 为什么也放 `tick` 而不是 `sprites()`
+        //
+        // 同理：`.rat` 的 tick 由**毫秒累积器**推出来（`docs/37` §7.3），
+        // 在 `sprites()` 里推进会因为「输入事件也调一次」而加速。
+        //
+        // # 为什么要处理返回值
+        //
+        // `tick` 返回 `true` 表示某个槽的 `ceiling <= counter` 到点了 ——
+        // 原版这时调 `sub_423FD0(this)` **解除脚本挂起**。我们这里无法
+        // 「解除挂起」（VM 的推进由玩家回车驱动，不在这一层），所以只打印。
+        // 这是一个**已知差异**：原版 `\RatShow(槽,1,...)` 之后脚本会停住、
+        // 等 `.rat` 动画到点才继续；我们是「照常等玩家回车」。
+        // 要真正对齐得让 VM 支持「被表现层叫醒」，那需要改 `rt-vm`
+        // （不在本任务写作用域），所以如实标出来而不是假装做了。
+        let ms = (dt * 1000.0).max(0.0) as u32;
+        if self.rat_layer.tick(ms) {
+            // 只在真有槽到点时打一行，避免每帧刷屏
+            println!("  .rat 动画到点（原版此处会解除脚本挂起，见 rat_layer 模块文档）");
+        }
     }
 
     /// 处理一个输入事件。
@@ -910,7 +967,25 @@ impl AdvScene {
         // 即 **背景 → 立绘 → UI 窗口 → 文字层**。
         // `rt-gfx` 逐条画、后画的覆盖先画的，所以 push 顺序就是层序从下到上。
         let mut sprites = Vec::new();
+
+        // 0) 先把驱动排队的 `\RatShow` / `\RatClear` / `\RatWait` 执行掉。
+        //
+        // # 为什么放在 `sprites()` 而不是 `advance()`
+        //
+        // 执行它们要**加载 `.rat` 并上传贴图**，也就是要 `&Assets` + `&mut Renderer`。
+        // `advance()` 只有 `&mut self`（它还要被无 GPU 的单元测试直接调用），
+        // 而 `sprites()` 两个都有 —— 与 `push_background` 的加载时机同理。
+        //
+        // 代价是「指令晚一帧生效」（脚本推进在 `advance()`，执行在这里）。
+        // 一帧 ≈ 16 ms，肉眼无差；换来的是驱动层保持「不碰文件、不碰 GPU」的边界。
+        self.apply_pending_rat_commands(renderer);
+
         self.push_background(&mut sprites, renderer);
+
+        // `.rat` 叠加层第 1 档：priority < 1280 = **立绘之下**
+        // （实测只有 `1046` 一档 10 条，`phscr0Xb.rat`）。
+        // 见 `rat_layer` 模块文档的层序一节。
+        self.push_rat_tier(rat_layer::Tier::BelowPortrait, &mut sprites);
 
         // 立绘：压在背景之上、UI 之下。
         //
@@ -922,6 +997,9 @@ impl AdvScene {
         // （负责人正是拿这一点对比出差异的）。
         self.push_portraits(&mut sprites, renderer);
 
+        // `.rat` 第 2 档：1280..=4352 = 立绘之上、UI 之前。
+        self.push_rat_tier(rat_layer::Tier::AbovePortrait, &mut sprites);
+
         let ui = self.layout.sprites();
         self.ui_end = ui.len();
         sprites.extend(ui);
@@ -932,6 +1010,18 @@ impl AdvScene {
         // 场景名条压在 `PLACE_WIN` 底框之上（同样是 priority 4368 > 4368 的同值
         // 兜底顺序：后 push 的在上）。放在 UI 之后、文字层之前。
         self.push_place(&mut sprites, renderer);
+
+        // `.rat` 第 3 档：4353..=4368 = UI / 名条之后。
+        // `.rat` 第 4 档：4369..61439 = 名条之上、选项与文字之前（**97% 的样本在这里**）。
+        //
+        // ⚠ **已知近似**：原版 `.rat` 对象和立绘/UI/名条混在**同一棵红黑树**里
+        // 按 priority 全局排序（`docs/37` §4.4），我们是按档插进 sprite 列表。
+        // 同一档内的相对顺序**不保证与原版一致** —— 例如 `0x3683BA0D` 同时显示的
+        // 4 层（priority 5201/5377/5409/5382）全落在这一档，它们之间的层间先后
+        // 我们复现不了。要真正等价，得让渲染器接受「每条 sprite 自带
+        // priority 并全局排序」，那是 `rt-gfx` 的改动。
+        self.push_rat_tier(rat_layer::Tier::AboveUi, &mut sprites);
+        self.push_rat_tier(rat_layer::Tier::BelowText, &mut sprites);
 
         // 选项框：UI 之上、文字层之下（文字最后画，压在所有贴图上）。
         self.push_choice(&mut sprites, renderer);
@@ -981,7 +1071,42 @@ impl AdvScene {
             }
         };
         sprites.push(SpriteDraw::new(tex, 0.0, 0.0));
+
+        // `.rat` 第 5 档：>= 61440 = **文字之上**（实测 385 条里没有这一档，
+        // 保留是为了 priority 空间的完整性 —— 真出现时不必改代码）。
+        self.push_rat_tier(rat_layer::Tier::AboveText, &mut sprites);
+
         sprites
+    }
+
+    /// 把某一档的 `.rat` 精灵追加到列表尾（= 画在这一层之上）。
+    ///
+    /// `rat_layer::sprites_by_tier` 每次都返回固定 5 组，这里按键找一组 ——
+    /// 5 个元素的线性查找比建 `BTreeMap` 便宜，也不会引入排序依赖。
+    fn push_rat_tier(&self, tier: rat_layer::Tier, sprites: &mut Vec<SpriteDraw>) {
+        let groups = self.rat_layer.sprites_by_tier();
+        if let Some((_, list)) = groups.into_iter().find(|(t, _)| *t == tier) {
+            sprites.extend(list);
+        }
+    }
+
+    /// 执行驱动排队的 `.rat` 指令。
+    ///
+    /// `\RatShow` 会加载 `.rat` 并上传贴图（要 GPU），`\RatClear`/`\RatWait`
+    /// 只改槽状态。三条都走 [`rat_layer::RatLayer::apply`]，
+    /// 本函数只负责把「排队」和「有 GPU 的那一刻」对上。
+    fn apply_pending_rat_commands(&mut self, renderer: &mut Renderer) {
+        let cmds = self.driver.drain_rat_commands();
+        if cmds.is_empty() {
+            return;
+        }
+        for cmd in cmds {
+            // `assets` 与 `rat_layer` 同属 `self`，直接借会有两次可变借用冲突，
+            // 所以先把 `assets` 的引用取成局部变量 —— 两者是**不同字段**，
+            // Rust 的按字段借用允许这样拆。
+            let (layer, assets) = (&mut self.rat_layer, self.assets.as_ref());
+            layer.apply(cmd, assets, renderer);
+        }
     }
 
     /// 把背景精灵 push 到列表最前面（`sprites` 是空的，所以就是最低层）。
