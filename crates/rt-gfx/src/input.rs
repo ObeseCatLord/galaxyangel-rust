@@ -489,10 +489,52 @@ pub fn key_to_input(
 /// 鼠标键 → 语义事件。`cursor` 是窗口物理像素坐标，`vp` 是当前视口。
 ///
 /// * 左键 → [`InputEvent::Click`]；**落在黑边上不产生事件**（`None`）
-/// * 右键 → [`InputEvent::Cancel`]（不需要位置，黑边上也照发）
+/// * 右键 → **`None`（原版什么都不做）**，见下方「右键为什么是空操作」
 /// * 其余键（中键/侧键）→ `None`
 ///
 /// 抬起一律返回 `None`：与键盘同理，本作只在按下时触发。
+///
+/// # 🔴 右键为什么是空操作（2026-12 更正）
+///
+/// 这里**曾经**写的是 `MouseButton::Right => Some(InputEvent::Cancel)` ——
+/// 即把右键当成 Esc（取消/返回）。**那是编的，没有任何证据。**
+///
+/// `docs/63-鼠标右键语义.md` 把完整链条逆向到不可达，机器码如下
+/// （本节结论由三条独立理由支撑，任一条成立即可推翻旧实现）：
+///
+/// ## 理由一：投递路径上 `wParam` 的取值域与消费端要求不相交
+///
+/// ```asm
+/// ; 消费端 0x423D10（ADV 状态机），0x42B9E0 唯一调用点把 wParam 当「键码」传入
+/// 00423D4D  mov  eax, [esp+0xc]      ; eax = wParam
+/// 00423D51  mov  ecx, 0x21
+/// 00423D56  cmp  eax, ecx
+/// 00423D58  jne  0x423df1            ; ≠ 0x21 ⇒ 什么都不做
+/// ```
+///
+/// 另一条有效分支（`0x423D6D`）是 `sub eax, 0x21 / je / dec eax / jne`，
+/// 即接受 `0x21` 与 `0x22`。
+///
+/// 而 `WM_RBUTTONDOWN` 的 `wParam` 只承载 `MK_*` 修饰位：
+/// `MK_LBUTTON=0x01`、`MK_RBUTTON=0x02`、`MK_SHIFT=0x04`、`MK_CONTROL=0x08`、
+/// `MK_MBUTTON=0x10`。**全置位也只有 `0x1F < 0x21`** —— 永远够不到。
+///
+/// ⇒ 从数学上不可达，不是「很少发生」，是**不可能发生**。
+///
+/// ## 理由二：ADV 全代码区没有一处写光标模式字段
+///
+/// `docs/63` 扫了 42 个写 `+0x578` 的点，**没有一位落在 `0x42xxxx`**（ADV 区间）。
+///
+/// ## 理由三：命中标记的两个写入者都属于 3D 场景对象
+///
+/// ADV 里那套 3D 对象系统没有，所以标记恒为 0。
+/// （这一条同时解释了用户观察到的「原版悬停也是普通态」—— 见 `cursor.rs`。）
+///
+/// ## 责任记录
+///
+/// `git log -S` 显示这个映射来自单次提交，**没有引用任何证据**。
+/// `docs/58` / `docs/59` 当时只记为「未验证」，没有拦住实现。
+/// 这正是 `docs/01` §3.0「先有证据再动手」要防的情况。
 pub fn button_to_input(
     button: MouseButton,
     state: ElementState,
@@ -510,7 +552,9 @@ pub fn button_to_input(
             let (x, y) = vp.to_game(px, py)?;
             Some(InputEvent::Click { x, y })
         }
-        MouseButton::Right => Some(InputEvent::Cancel),
+        // 原版右键**什么都不做**。返回 None 而不是 Cancel。
+        // 详见上方「右键为什么是空操作」。
+        MouseButton::Right => None,
         _ => None,
     }
 }
@@ -1159,10 +1203,26 @@ mod tests {
             ),
             None
         );
-        // 右键 = Cancel，不需要位置
+        // 右键 = **什么都不做**（原版如此，见 `button_to_input` 文档）。
+        //
+        // 2026-12 更正：这里原本断言 `Some(InputEvent::Cancel)`，
+        // 那个映射没有任何证据，`docs/63` 已用机器码证明它不可达。
+        // 这条断言现在钉住「右键不产生任何事件」。
         assert_eq!(
             button_to_input(MouseButton::Right, ElementState::Pressed, None, vp),
-            Some(InputEvent::Cancel)
+            None,
+            "原版右键不做事：wParam 的 MK_* 位上界 0x1F < 消费端要求的 0x21"
+        );
+        // 即使给了坐标，右键也不该产生事件（不是「依赖黑边判定」）
+        assert_eq!(
+            button_to_input(
+                MouseButton::Right,
+                ElementState::Pressed,
+                Some((400.0, 240.0)),
+                vp
+            ),
+            None,
+            "右键的行为与指针位置无关"
         );
         // 中键不关心
         assert_eq!(
