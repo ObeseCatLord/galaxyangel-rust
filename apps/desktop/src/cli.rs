@@ -10,6 +10,7 @@
 //! | `--adv`（±`--script` / `--mode`） | [`Action::Adv`] | [`crate::modes::adv::windowed_adv`] |
 //! | `--interactive`（±`--hide`） | [`Action::Interactive`] | [`crate::modes::interactive::windowed_interactive`] |
 //! | `--title` / `--scene NAME`（±`--tick N`） | [`Action::Title`] | [`crate::modes::title::windowed_title`] |
+//! | `--play-audio NAME` | [`Action::PlayAudio`] | [`crate::modes::play::play_audio`] |
 //! | `--ui` | [`Action::Ui`] | [`crate::modes::ui::windowed_ui`] |
 //! | （无参数） | [`Action::Default`] | [`crate::modes::plain::windowed`] |
 //!
@@ -59,12 +60,19 @@ pub(crate) enum Action {
     Ui,
     /// `--sweep`：不开窗，批量跑所有含台词的脚本，统计剧情模式完成度。
     Sweep,
+    /// `--play-audio NAME`：不开窗，把容器里的 wav **真正播出来**（走 waveOut）。
+    PlayAudio,
     /// 无参数：开窗只画 `pawwin.t32`。
     Default,
 }
 
 /// 解析后的命令行。字段语义见各字段注释。
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// # 为什么不是 `Eq`
+///
+/// `audio_secs` 是 `f64`，`f64` 没有 `Eq`（`NaN != NaN`）。测试里只做
+/// `assert_eq!`（用的是 `PartialEq`），所以去掉 `Eq` 不影响任何断言。
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Cli {
     /// 要执行的动作（互斥，见 [`Action`]）。
     pub(crate) action: Action,
@@ -104,6 +112,20 @@ pub(crate) struct Cli {
     pub(crate) sweep_limit: Option<usize>,
     /// `--sweep --verbose`：每个脚本打印一行结果。
     pub(crate) verbose: bool,
+    /// `--play-audio NAME`：要播的 wav 资源名（例如 `title.wav`）。
+    ///
+    /// 单独一个字段而不是塞进 `Action::PlayAudio(String)`：`Action` 是
+    /// `PartialEq` 的测试对象，字符串参数放这里能让 `assert_eq!(cli.action, ...)`
+    /// 继续成立。
+    pub(crate) audio: Option<String>,
+    /// `--audio-gain N`：原版 `SetVolume` 的增益语义（数值越大越响，0 = 满）。
+    pub(crate) audio_gain: Option<i32>,
+    /// `--audio-fade-ms N`：`sin()` 淡入时长（毫秒，0 = 不淡入）。
+    pub(crate) audio_fade_ms: Option<u32>,
+    /// `--audio-loop`：循环播放（原版 BGM 语义，`PlayWave` flags bit0）。
+    pub(crate) audio_loop: bool,
+    /// `--audio-secs F`：只播前 F 秒后退出（验收用；与 `--audio-loop` 搭配）。
+    pub(crate) audio_secs: Option<f64>,
 }
 
 impl Cli {
@@ -198,10 +220,55 @@ impl Cli {
         };
         let verbose = args.iter().any(|a| a == "--verbose");
 
+        // `--play-audio NAME`：要播的资源名。
+        //
+        // 解析失败时报错而不是静默忽略（同 --tick/--route 的理由：
+        // 一个打错的名字会走「找不到资源 → 播失败」的正常错误路径，
+        // 看起来像「这个文件本来就不存在」而不是「参数写错了」）。
+        let audio = match args.iter().position(|a| a == "--play-audio") {
+            Some(idx) => match args.get(idx + 1) {
+                Some(name) => Some(name.clone()),
+                None => {
+                    return Err("--play-audio 需要一个资源名，例如 --play-audio title.wav".to_owned());
+                }
+            },
+            None => None,
+        };
+        let audio_gain = parse_i32_arg(args, "--audio-gain")?;
+        let audio_fade_ms = match parse_i32_arg(args, "--audio-fade-ms")? {
+            Some(v) if v < 0 => {
+                return Err(format!("--audio-fade-ms 不能是负数，拿到的是 {v}"));
+            }
+            Some(v) => Some(v as u32),
+            None => None,
+        };
+        let audio_loop = args.iter().any(|a| a == "--audio-loop");
+        let audio_secs = match args.iter().position(|a| a == "--audio-secs") {
+            Some(idx) => match args.get(idx + 1) {
+                Some(s) => match s.parse::<f64>() {
+                    Ok(v) if v > 0.0 => Some(v),
+                    Ok(v) => {
+                        return Err(format!("--audio-secs 必须大于 0，拿到的是 {v}"));
+                    }
+                    Err(_) => {
+                        return Err(format!(
+                            "--audio-secs 需要一个正的小数秒数，拿到的是 {s:?}"
+                        ));
+                    }
+                },
+                None => return Err("--audio-secs 需要一个正的小数秒数".to_owned()),
+            },
+            None => None,
+        };
+
         let action = if args.iter().any(|a| a == "--help" || a == "-h") {
             Action::Help
         } else if args.iter().any(|a| a == "--headless") {
             Action::Headless
+        } else if args.iter().any(|a| a == "--play-audio") {
+            // `--play-audio` 必须在 `--ui` 等之前：它是一个独立入口，
+            // 且**不开窗**（音频不需要 GPU，无桌面会话也能验收）。
+            Action::PlayAudio
         } else if let Some(idx) = args.iter().position(|a| a == "--dump-window") {
             // `--dump-window KEY`：把单个窗口导出成 PNG（调试用，不开窗）
             match args.get(idx + 1) {
@@ -244,8 +311,30 @@ impl Cli {
             route,
             sweep_limit,
             verbose,
+            audio,
+            audio_gain,
+            audio_fade_ms,
+            audio_loop,
+            audio_secs,
         })
     }
+}
+
+/// 解析 `--flag N` 形式的整数参数（`None` = 这个开关没出现）。
+///
+/// 抽出来是因为 `--audio-gain` / `--audio-fade-ms` 的解析与报错格式完全一样；
+/// 各写一遍就会漂移（这个仓库已经被 `--tick`/`--route`/`--limit` 的三份
+/// 重复代码教育过一次）。
+fn parse_i32_arg(args: &[String], flag: &str) -> Result<Option<i32>, String> {
+    let Some(idx) = args.iter().position(|a| a == flag) else {
+        return Ok(None);
+    };
+    let Some(raw) = args.get(idx + 1) else {
+        return Err(format!("{flag} 需要一个整数"));
+    };
+    raw.parse::<i32>()
+        .map(Some)
+        .map_err(|_| format!("{flag} 需要一个整数，拿到的是 {raw:?}"))
 }
 
 /// 帮助文本。与 [`Cli`] 同文件，开关一改这里就看得见（`docs/AUDIT-可维护性.md` M14）。
@@ -288,6 +377,17 @@ pub(crate) fn print_help() {
     println!("  --route N      不开窗，只打印标题菜单按第 N 个按钮（1..5）会去哪：");
     println!("                 场景类型 + 表段键 + 目标 .rat。与 --title 里按回车走同一张路由表。");
     println!("                 1=新游戏 2=读档 3=设置 4=鉴赏 5=退出确认（不是退出程序）");
+    println!("  --play-audio NAME");
+    println!("                 不开窗，把容器里的 wav **真正播出来**（waveOut，单声道 16-bit）。");
+    println!("                 例：--play-audio title.wav（标题 BGM，100.1 秒 / 44100 Hz）");
+    println!("                 解码走 IMA ADPCM 流式路径，不整块解进内存。");
+    println!("  --audio-gain N 配合 --play-audio：原版增益语义（数值越大越响，0 = 满音量，");
+    println!("                 内部取负成 DirectSound 的 -N 厘贝并 clamp 到 [-4700, 0]）。");
+    println!("                 例：--audio-gain 700 = 原版 BGM 默认的 -7.0 dB");
+    println!("  --audio-fade-ms N");
+    println!("                 配合 --play-audio：sin() 淡入 N 毫秒（原版标题 BGM 是 3000）");
+    println!("  --audio-loop   配合 --play-audio：循环播放（原版 BGM 的 PlayWave flags bit0）");
+    println!("  --audio-secs F 配合 --play-audio：只播 F 秒后退出（验收用，例：--audio-secs 10）");
     println!("  -h, --help     显示本帮助");
     println!();
     println!("窗口模式下按 Esc 退出（--interactive 除外，见上）。");

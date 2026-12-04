@@ -30,3 +30,27 @@ fmt-font.workspace = true
 # `--title` / `--scene` 用到；其余模式不动这条路。
 fmt-rat.workspace = true
 rt-rat-scene.workspace = true
+# 音频格式层：RIFF 解析 + IMA ADPCM 流式解码。
+# **只在这里被引用**（`src/audio/`），且只用 `BlockReader` 流式接口，
+# 不用 `decode_all_mono`（那个整块解，违背流式铁律）。
+fmt-audio.workspace = true
+
+# 音频播放后端：直接调系统 `waveOut`（winmm.dll），**不引入任何新依赖**。
+#
+# 为什么不是 cpal/rodio/symphonia：`vendor/` 里没有它们，而本项目离线构建
+# （`--offline`），装不上。`windows-sys` 已经在 vendor 里（winit 的传递依赖），
+# 这里只是把它变成直接依赖，并**只开三个 feature**：
+#
+# * `Win32_Media_Audio`         —— waveOutOpen/Write/PrepareHeader 等
+# * `Win32_Media`               —— MMSYSERR_NOERROR（在上一级的 Media 模块）
+# * `Win32_System_Threading`    —— CreateEventW / WaitForSingleObject（完成通知）
+# * `Win32_System_ProcessStatus`—— K32GetProcessMemoryInfo（内存上界实测）
+# * `Win32_Foundation`          —— HANDLE / BOOL（上面几个的类型依赖）
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.52.0", features = [
+    "Win32_Foundation",
+    "Win32_Media",
+    "Win32_Media_Audio",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+] }

@@ -33,10 +33,11 @@
 //! `.scn` 的对话块里说话人是**编号**（`@1(` 那行的参数），
 //! 之前没解出名表时只能显示 `#1`；现在能显示「塔克特」了。
 
-// 人名表已实现并有真数据测试，但主流程还没接（ADV 模式仍显示 `#n`）。
-// 负责人 2026-12-03 说「说话人那个可以先不着急实现，到时候研究脚本就自动研究好了」。
-// 保留理由同 resource_index：形态是对的，接入是确定要做的。
-#![allow(dead_code, reason = "人名表已实现并有真数据测试，待 ADV 接入")]
+// 2026-12-04：已接入 `--adv` 模式（`modes/adv.rs` 的 `load_speaker_names`
+// → `AdvScene::speakers` → `adv_text::render_adv_layer_typed`）。
+// `parse` / `get_or_placeholder` / `len` 现在都有真实调用点；
+// 只剩 `is_empty` 是给 clippy 的 `len_without_is_empty` 配对的，保留。
+#![allow(dead_code, reason = "is_empty 与 len 配对；其余成员已被 --adv 模式调用")]
 
 use std::collections::HashMap;
 

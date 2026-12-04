@@ -322,6 +322,7 @@ name = "desktop"
 version = "0.1.0"
 dependencies = [
  "asset-source",
+ "fmt-audio",
  "fmt-font",
  "fmt-hub",
  "fmt-image",
@@ -332,6 +333,7 @@ dependencies = [
  "rt-rat-scene",
  "rt-vm",
  "scn-parser",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

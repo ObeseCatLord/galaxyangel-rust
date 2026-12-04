@@ -32,6 +32,7 @@ use crate::adv_driver;
 use crate::adv_text::{self, GameMode};
 use crate::assets_source;
 use crate::modes::load_windows;
+use crate::speakers::SpeakerNames;
 // `typewriter` 模块挂在 `adv_text` 下（见 `adv_text.rs` 的 `#[path]` 说明），
 // 所以路径是 `adv_text::typewriter`，不是顶层 `crate::typewriter`。
 use crate::adv_text::typewriter::{TypeSpeed, Typewriter};
@@ -45,6 +46,46 @@ fn load_script_by_hash(hash: u32) -> Result<scn_parser::Script, String> {
     let assets = assets_source::Assets::open_default()?;
     let bytes = assets.read_hash(hash)?;
     scn_parser::parse_bytes(&bytes).map_err(|e| format!("解析失败：{e}"))
+}
+
+/// 读 `adv_sys.tbl` 的 `SPEAKER` 段，构造说话人 → 人名表。
+///
+/// # 为什么走 `Assets::read_path` 而不是先查 `ga_base.tbl`
+///
+/// `ga_base.tbl` 的 `BASE.ADV_SYS` 记着 `dat\gadat000.pak+adv_sys.tbl`，
+/// 查它一圈最终也只换来一个「容器号 + 条目名」。而 [`fmt_hub::HubArchive`]
+/// 解析路径 key 的方式就是**对文件名求 hash 再在各容器里找**
+/// （`archive.rs` 的 `resolve`），容器号本来就不用调用方关心。
+/// 多一跳既不会更准，只多一个「表读不到就整条路断」的失败点。
+///
+/// # 失败不致命
+///
+/// 名表是**可选数据源**：读不到时文字层退回 `#n` 占位（旧行为），
+/// 画面照样能开。所以这里返回 `Option` 而不是 `Result` ——
+/// 让「缺一张表就黑屏」这种降级发生在这里是不可能的。
+fn load_speaker_names() -> Option<SpeakerNames> {
+    let assets = match assets_source::Assets::open_default() {
+        Ok(a) => a,
+        Err(e) => {
+            // 容器都打不开时，`pick_script` 早就失败了；这里只是兜底不 panic
+            eprintln!("打开资源失败（说话人将显示 #n）：{e}");
+            return None;
+        }
+    };
+    let bytes = match assets.read_path("adv_sys.tbl") {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("读不到 adv_sys.tbl（说话人将显示 #n）：{e}");
+            return None;
+        }
+    };
+    match SpeakerNames::parse(&bytes) {
+        Ok(sp) => Some(sp),
+        Err(e) => {
+            eprintln!("adv_sys.tbl 解析失败（说话人将显示 #n）：{e}");
+            None
+        }
+    }
 }
 
 /// 从容器里挑一份"能跑"的脚本：优先用 `--script`，否则挑第一个有对话的。
@@ -105,6 +146,23 @@ pub(crate) fn windowed_adv(script: Option<&str>, mode: GameMode) -> ExitCode {
         println!("  [{i}] {line}");
     }
 
+    // 2b) 说话人名表
+    //
+    // 为什么在这里读：文字层每帧都要按编号查名，名表是**只读数据**，
+    // 开一次就够。放到 `on_ready` 里读会让「首屏日志」和「画面」用两份数据，
+    // 出问题时不知道该信哪个。
+    let speakers = load_speaker_names();
+    match (&speakers, st.speaker) {
+        (Some(sp), Some(n)) => println!(
+            "说话人名表: {} 条，speaker {n} -> {}",
+            sp.len(),
+            sp.get_or_placeholder(n)
+        ),
+        (Some(sp), None) => println!("说话人名表: {} 条（本屏无说话人）", sp.len()),
+        (None, Some(n)) => println!("说话人名表: 未加载，speaker {n} -> #{n}"),
+        (None, None) => println!("说话人名表: 未加载（本屏无说话人）"),
+    }
+
     // 3) UI 窗口（CPU 侧解码）
     let report = match load_windows(DrawOrder::Layered) {
         Ok(r) => r,
@@ -151,11 +209,11 @@ pub(crate) fn windowed_adv(script: Option<&str>, mode: GameMode) -> ExitCode {
     let input_shared = Rc::clone(&shared);
     let frame_shared = Rc::clone(&shared);
 
-    let mut pending = Some((report, font, driver));
+    let mut pending = Some((report, font, driver, speakers));
 
     let app = App::new("GA — ADV 实景", (SCREEN_WIDTH, SCREEN_HEIGHT))
         .on_ready(Box::new(move |renderer: &mut Renderer| {
-            let Some((report, font, driver)) = pending.take() else {
+            let Some((report, font, driver, speakers)) = pending.take() else {
                 // 第二次 resumed：没有要上传的东西，返回空列表（App 保留上一份）
                 return Vec::new();
             };
@@ -182,6 +240,7 @@ pub(crate) fn windowed_adv(script: Option<&str>, mode: GameMode) -> ExitCode {
                 layout,
                 font,
                 driver,
+                speakers,
                 typing: Typewriter::new(TypeSpeed::Normal),
                 text_tex: None,
                 ui_end: 0,
@@ -282,6 +341,12 @@ struct AdvScene {
     layout: ui_layout::UiLayout,
     font: Option<fmt_font::SystemFont>,
     driver: adv_driver::AdvDriver,
+    /// 说话人编号 → 人名。`None` = 名表没读到，文字层退回 `#n` 占位。
+    ///
+    /// 为什么挂在场景里而不是当参数传：`sprites()` 每帧都要用它，
+    /// 而它从 `on_ready` 到最后一帧都不变 —— 传参数只会让三个闭包
+    /// 各自持一份拷贝的引用，没有好处。
+    speakers: Option<SpeakerNames>,
     typing: Typewriter,
     /// 文字层的贴图句柄。第一帧 `upload` 建一张，之后**每帧原地覆盖**。
     ///
@@ -389,7 +454,12 @@ impl AdvScene {
         // 落下去只剩 ~199，而半透明的边缘字直接消失。
         // UI 的 `T32` 贴图是直通的，所以它们一直正常，只有字体层会中招。
         let state = self.driver.state().clone();
-        let canvas = adv_text::render_adv_layer_typed(font, &state, &self.typing, None);
+        let canvas = adv_text::render_adv_layer_typed(
+            font,
+            &state,
+            &self.typing,
+            self.speakers.as_ref(),
+        );
         let surf = fmt_image::Surface {
             width: canvas.width,
             height: canvas.height,

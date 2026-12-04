@@ -1,0 +1,483 @@
+//! 音频接线层：**把已经验证好的解码器接到系统声卡上**。
+//!
+//! # 为什么要有这一层（而不是在 `modes/` 里直接调 `waveOut`）
+//!
+//! 在这之前 `apps/desktop` **一行都没引用 `fmt_audio`** —— 解码器（与 ffmpeg
+//! 逐样本比对通过，max diff = 1）躺在那里没人用，游戏全程静音。
+//!
+//! 本模块只做几件事，每件都能独立测试：
+//!
+//! ```text
+//! library.rs  资源键 → 哪一层容器能提供它               （只读索引，不开流）
+//! source.rs   容器流 → wav 头 + 可重开的 data 流        （不碰系统 API）
+//! gain.rs     增益 / sin 淡变 / i16 → PCM 字节          （纯函数）
+//! player.rs   解码 → 定长缓冲池 → 交给 sink 的驱动循环  （不碰系统 API）
+//! meter.rs    submit 时刻的内存采样                     （证明不囤数据）
+//! waveout.rs  sink 的 Windows 实现                      （唯一 unsafe 的地方）
+//! ```
+//!
+//! # 两条铁律在这里怎么落地
+//!
+//! | 铁律 | 落地方式 |
+//! |---|---|
+//! | **真流式**：不许整块解进内存 | `BlockReader::next_chunk` 一块一块取，填进**固定大小**缓冲池后立刻丢弃 |
+//! | **内存恒定** | 缓冲池是 `Box<[[u8; 4096]; 4]>`（`waveout.rs`），大小写在类型里 |
+//!
+//! `decode_all_mono` **一次都没被调用**（那是整块解码，只该用于测试对账）。
+//!
+//! # 平台
+//!
+//! Windows 走 `waveOut`。其它平台编译通过，[`play`] 返回「本平台暂不支持」。
+//! 这是**故意**的：Android 要 `AudioTrack`、iOS 要 `AVAudioEngine`，
+//! 那是另外的任务；在这里塞一个假实现会让「静音」看起来像「没接线」。
+
+pub mod gain;
+pub mod library;
+pub mod meter;
+pub mod player;
+pub mod source;
+
+#[cfg(target_os = "windows")]
+pub mod waveout;
+
+use std::time::Instant;
+
+use asset_source::AssetKey;
+
+use crate::audio::library::Library;
+use crate::audio::player::{PlayOptions, PlayStats, WavChunkSource};
+use crate::audio::source::WavSource;
+
+/// 播放一个 wav 的一次请求。
+#[derive(Debug, Clone)]
+pub struct PlayRequest {
+    /// 资源键（名字或 hash）。
+    pub key: AssetKey,
+    /// 增益（原版 `SetVolume` 的 `a3`，0 = 满音量）。
+    pub gain: i32,
+    /// 淡入时长（毫秒）。`0` = 不淡入。
+    pub fade_in_ms: u32,
+    /// 是否循环。
+    pub looping: bool,
+    /// 只播前多少秒（`None` = 播完/一直循环）。验收脚本用它拿报告。
+    pub max_secs: Option<f64>,
+}
+
+impl PlayRequest {
+    /// 按名字播一个 wav：满音量、不循环、不淡入。
+    pub fn by_name(name: &str) -> Self {
+        Self {
+            key: AssetKey::path(name),
+            gain: 0,
+            fade_in_ms: 0,
+            looping: false,
+            max_secs: None,
+        }
+    }
+
+    /// 用原版 BGM 的默认参数（增益 700、3000ms sin 淡入、循环）。
+    ///
+    /// 依据：`sub_41AB70`（标题 BGM）——`SetVolume(..., cfg+20 = 700, 0, 0)`
+    /// 然后 `PlayWave(h, flags, 0xBB8)`（3 秒淡入）。见 `docs/38` §4.7。
+    pub fn title_bgm(name: &str) -> Self {
+        Self {
+            key: AssetKey::path(name),
+            gain: gain::DEFAULT_BGM_GAIN,
+            fade_in_ms: gain::DEFAULT_FADE_IN_MS,
+            looping: true,
+            max_secs: None,
+        }
+    }
+
+    /// 加一个「只播 N 秒」的限制（验收用）。
+    pub fn with_max_secs(mut self, secs: Option<f64>) -> Self {
+        self.max_secs = secs;
+        self
+    }
+
+    /// 覆盖增益。
+    pub fn with_gain(mut self, gain: i32) -> Self {
+        self.gain = gain;
+        self
+    }
+
+    /// 覆盖淡入时长。
+    pub fn with_fade_in_ms(mut self, ms: u32) -> Self {
+        self.fade_in_ms = ms;
+        self
+    }
+
+    /// 覆盖是否循环。
+    pub fn with_looping(mut self, looping: bool) -> Self {
+        self.looping = looping;
+        self
+    }
+}
+
+/// `waveOut` 返回码的人在报告里的样子（不依赖 `windows-sys` 类型）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CallReportView {
+    /// `waveOutOpen` 返回码（0 = `MMSYSERR_NOERROR`）。
+    pub open: u32,
+    /// `waveOutPrepareHeader` 成功次数。
+    pub prepare_ok: u64,
+    /// `waveOutWrite` 成功次数。
+    pub write_ok: u64,
+    /// `waveOutWrite` 失败次数（正常应恒为 0）。
+    pub write_fail: u64,
+    /// `waveOutUnprepareHeader` 成功次数。
+    pub unprepare_ok: u64,
+    /// `waveOutReset` 返回码（`Drop` 里那一次）。
+    pub reset: u32,
+    /// `waveOutClose` 返回码（`Drop` 里那一次）。
+    pub close: u32,
+}
+
+/// 一次播放的结果（验收要的全部数字）。
+#[derive(Debug, Clone, Copy)]
+pub struct PlayReport {
+    /// 采样率（Hz）。
+    pub sample_rate: u32,
+    /// `fact` 声明的每声道总帧数。
+    pub fact_frames: Option<u32>,
+    /// 容器里声明的块数。
+    pub block_count: usize,
+    /// 实际提交给设备的缓冲数。
+    pub buffers: u64,
+    /// 实际提交的字节数。
+    pub bytes: u64,
+    /// 实际提交的帧数。
+    pub frames: u64,
+    /// 播了几遍。
+    pub passes: u32,
+    /// 播放耗时（墙钟秒数）。
+    pub wall_secs: f64,
+    /// 缓冲池字节数（内存上界，**常数**）。
+    pub pool_bytes: usize,
+    /// 内存采样（峰值 / 漂移）。
+    pub mem: meter::MemSample,
+    /// `waveOut` 各调用的返回码（非 Windows 为 `None`）。
+    pub call_report: Option<CallReportView>,
+}
+
+impl PlayReport {
+    /// 实际播放时长（秒），按帧数与采样率算（可与 `wall_secs` 对照）。
+    pub fn audio_secs(&self) -> f64 {
+        if self.sample_rate == 0 {
+            0.0
+        } else {
+            self.frames as f64 / f64::from(self.sample_rate)
+        }
+    }
+
+    /// 解码帧数是否与 `fact` 一致（只对「没被 `max_secs` 截断且没循环」有意义）。
+    pub fn matches_fact(&self) -> Option<bool> {
+        self.fact_frames.map(|f| self.frames == u64::from(f))
+    }
+}
+
+/// 后台 BGM 句柄：`--title` 用它「开窗时开始播、关窗时停」。
+///
+/// # 为什么播放要跑在单独一个线程上
+///
+/// `--title` 的主线程被 winit 事件循环占满（`ControlFlow::Poll` 每帧都在跑），
+/// 而没有音频驱动时让主线程阻塞等设备（`WaitForSingleObject`）会把画面卡住。
+/// 把播放放后台线程之后：
+///
+/// * 画面帧率与音频互不影响；
+/// * 关窗时置停止标志，播放线程在一个缓冲（≤46 ms）内退出。
+///
+/// 线程只持有 `Library` 的**只读**借用不行（`'static` 要求），所以这里
+/// 让 `Library` 自己 `move` 进线程 —— 它只有 12 个容器索引（每个 ≤152 KiB），
+/// 独占一份完全划算。
+pub struct BackgroundBgm {
+    /// 停止标志（`true` = 请退出）。
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// 线程句柄（`stop()` 时 join）。
+    handle: Option<std::thread::JoinHandle<Result<PlayReport, String>>>,
+}
+
+impl BackgroundBgm {
+    /// 起一个后台线程播 BGM。
+    ///
+    /// `locate` 在**线程内**执行（`Library` 也 move 进去），所以调用方
+    /// 不会因为打开容器/解 wav 头而卡住开窗。
+    pub fn start(lib: Library, req: PlayRequest) -> Self {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_for_thread = std::sync::Arc::clone(&stop);
+
+        let handle = std::thread::spawn(move || -> Result<PlayReport, String> {
+            // 在后台线程里做「找资源 → 读头 → 播」。任何失败都变成字符串，
+            // 主线程在 `stop()` 时报告（不能 eprintln 到主线程的 stdout 顺序里）。
+            let (src, key) = lib
+                .locate(&req.key)
+                .ok_or_else(|| format!("容器里找不到 {}", req.key))?;
+            let wav = WavSource::open(src, key).map_err(|e| e.to_string())?;
+            let sample_rate = wav.sample_rate();
+            let fact_frames = wav.fact_frames();
+            let block_count = wav.block_count();
+
+            let opts = PlayOptions {
+                gain: req.gain,
+                fade_in: if req.fade_in_ms == 0 {
+                    None
+                } else {
+                    Some(gain::Fade::fade_in(req.fade_in_ms))
+                },
+                max_frames: once_play_marker(req.max_secs, sample_rate),
+                looping: req.looping,
+            };
+
+            let mut source = WavChunkSource::new(wav, req.looping)
+                .map_err(|e| e.to_string())?
+                .with_stop_flag(std::sync::Arc::clone(&stop_for_thread));
+
+            #[cfg(target_os = "windows")]
+            {
+                let started = Instant::now();
+                let wave = waveout::WaveOut::open(sample_rate).map_err(|e| e.to_string())?;
+                let pool_bytes = wave.pool_bytes();
+                let mut sink = meter::MeteredSink::new(wave);
+                let stats = player::run(&mut sink, &mut source, &opts).map_err(|e| e.to_string())?;
+                let mem = sink.sample();
+                let mut wave = sink.into_inner();
+                wave.close();
+                let c = wave.report();
+                Ok(PlayReport {
+                    sample_rate,
+                    fact_frames,
+                    block_count,
+                    buffers: stats.buffers,
+                    bytes: stats.bytes,
+                    frames: stats.frames,
+                    passes: stats.passes,
+                    wall_secs: started.elapsed().as_secs_f64(),
+                    pool_bytes,
+                    mem,
+                    call_report: Some(CallReportView {
+                        open: c.open,
+                        prepare_ok: c.prepare_ok,
+                        write_ok: c.write_ok,
+                        write_fail: c.write_fail,
+                        unprepare_ok: c.unprepare_ok,
+                        reset: c.reset,
+                        close: c.close,
+                    }),
+                })
+            }
+
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = (opts, source);
+                Err("音频播放目前只支持 Windows（waveOut）".to_owned())
+            }
+        });
+
+        Self {
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    /// 请求停止（非阻塞）。播放线程会在下一个缓冲边界退出。
+    pub fn request_stop(&self) {
+        self.stop
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// 停止并等线程收尾，返回播了多少（失败时是错误串）。
+    ///
+    /// 关窗时调用。最多等 `一个缓冲 + 设备排空` 的时间（~200 ms），
+    /// 不会因为「歌还没放完」而挂住进程。
+    pub fn stop(mut self) -> Result<PlayReport, String> {
+        self.request_stop();
+        match self.handle.take() {
+            Some(h) => h
+                .join()
+                .unwrap_or_else(|_| Err("播放线程 panic 了".to_owned())),
+            None => Err("播放线程已经取走过".to_owned()),
+        }
+    }
+}
+
+/// 「只播 N 秒」→ 帧数。抽出来是因为前台/后台两条路都要用同一套换算
+/// （两处各写一遍就会在采样率不同的 wav 上漂移）。
+fn once_play_marker(max_secs: Option<f64>, sample_rate: u32) -> Option<u64> {
+    max_secs.map(|s| {
+        if sample_rate == 0 {
+            0
+        } else {
+            (s.max(0.0) * f64::from(sample_rate)).round() as u64
+        }
+    })
+}
+
+/// 播放一个 wav。**这是整个音频层对外的主入口。**
+///
+/// 从容器流式打开 → 读头 → 循环解码 → 喂设备。全程不缓存、不落盘、不整块解。
+///
+/// # 回传给调用方的数字
+///
+/// [`PlayReport`] 里的每一项都是**实测**值，不是推算：
+/// `buffers` 是真实 `waveOutWrite` 次数，`bytes` 是真实字节数，
+/// `mem` 是每次 `submit` 时刻采样的内存。
+pub fn play(lib: &Library, req: &PlayRequest) -> Result<PlayReport, Box<dyn std::error::Error>> {
+    // ① 找到能提供这个资源的那一层（只查索引，不开流）。
+    let (src, key) = lib.locate(&req.key).ok_or_else(|| {
+        format!(
+            "容器里找不到 {}；标题 BGM 在 gadat010.pak，可用 GA_DAT_DIR 指定数据目录",
+            req.key
+        )
+    })?;
+
+    // ② 流式读头（只读前缀 64 字节左右，不读 4 MB）。
+    let wav = WavSource::open(src, key)?;
+    let sample_rate = wav.sample_rate();
+    let fact_frames = wav.fact_frames();
+    let block_count = wav.block_count();
+
+    let opts = PlayOptions {
+        gain: req.gain,
+        fade_in: if req.fade_in_ms == 0 {
+            None
+        } else {
+            Some(gain::Fade::fade_in(req.fade_in_ms))
+        },
+        max_frames: once_play_marker(req.max_secs, sample_rate),
+        looping: req.looping,
+    };
+
+    // ③ 打开第一遍的块流。之后每一块由 `BlockReader` 现解现给。
+    let mut source = WavChunkSource::new(wav, req.looping)?;
+
+    #[cfg(target_os = "windows")]
+    {
+        let started = Instant::now();
+
+        let wave = waveout::WaveOut::open(sample_rate)?;
+        let pool_bytes = wave.pool_bytes();
+        let mut sink = meter::MeteredSink::new(wave);
+
+        let stats: PlayStats = player::run(&mut sink, &mut source, &opts)?;
+        let mem = sink.sample();
+
+        // 显式 `close`（而不是靠 `Drop`）：只有显式调用才能拿到
+        // `waveOutReset` / `waveOutClose` 的返回码 —— 验收要贴这两个数。
+        let mut wave = sink.into_inner();
+        wave.close();
+        let c = wave.report();
+        let call_report = CallReportView {
+            open: c.open,
+            prepare_ok: c.prepare_ok,
+            write_ok: c.write_ok,
+            write_fail: c.write_fail,
+            unprepare_ok: c.unprepare_ok,
+            reset: c.reset,
+            close: c.close,
+        };
+
+        let wall_secs = started.elapsed().as_secs_f64();
+        Ok(PlayReport {
+            sample_rate,
+            fact_frames,
+            block_count,
+            buffers: stats.buffers,
+            bytes: stats.bytes,
+            frames: stats.frames,
+            passes: stats.passes,
+            wall_secs,
+            pool_bytes,
+            mem,
+            call_report: Some(call_report),
+        })
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (opts, source);
+        Err("音频播放目前只支持 Windows（waveOut）。\
+             Android 要 AudioTrack、iOS 要 AVAudioEngine，是另外的任务。"
+            .into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `title_bgm` 必须与 `docs/38` §4.7 的标题 BGM 参数一致。
+    #[test]
+    fn title_bgm_matches_documented_parameters() {
+        let r = PlayRequest::title_bgm("title.wav");
+        assert_eq!(r.gain, 700, "配置块 +20 = BGM 音量 700");
+        assert_eq!(r.fade_in_ms, 3000, "0xBB8 = 3 秒淡入");
+        assert!(r.looping, "标题 BGM 是循环的");
+    }
+
+    /// `by_name` 是「原样播一遍」，不能偷偷开增益或循环。
+    #[test]
+    fn by_name_is_plain_playback() {
+        let r = PlayRequest::by_name("title.wav");
+        assert_eq!(r.gain, 0);
+        assert_eq!(r.fade_in_ms, 0);
+        assert!(!r.looping);
+        assert!(r.max_secs.is_none());
+    }
+
+    /// 报告里的 `matches_fact` 在没有 `fact` 时必须返回 `None` 而不是 `false`
+    /// （后者会被读成「对不上」）。
+    #[test]
+    fn matches_fact_is_none_without_fact() {
+        let r = PlayReport {
+            sample_rate: 44100,
+            fact_frames: None,
+            block_count: 1,
+            buffers: 1,
+            bytes: 100,
+            frames: 50,
+            passes: 1,
+            wall_secs: 0.0,
+            pool_bytes: 16384,
+            mem: meter::MemSample::default(),
+            call_report: None,
+        };
+        assert_eq!(r.matches_fact(), None);
+        assert!((r.audio_secs() - 50.0 / 44100.0).abs() < 1e-9);
+    }
+
+    /// 有 `fact` 时，帧数一致就是 `true`、不一致就是 `false`。
+    #[test]
+    fn matches_fact_compares_exactly() {        let base = PlayReport {
+            sample_rate: 44100,
+            fact_frames: Some(4_414_394),
+            block_count: 2163,
+            buffers: 0,
+            bytes: 0,
+            frames: 4_414_394,
+            passes: 1,
+            wall_secs: 0.0,
+            pool_bytes: 16384,
+            mem: meter::MemSample::default(),
+            call_report: None,
+        };
+        assert_eq!(base.matches_fact(), Some(true));
+        let off = PlayReport {
+            frames: 4_414_393,
+            ..base
+        };
+        assert_eq!(off.matches_fact(), Some(false));
+    }
+
+    /// 「只播 N 秒」→ 帧数的换算，前台与后台两条路共用同一个函数，
+    /// 这里钉住它的边界（`None`、采样率 0、负秒数）。
+    #[test]
+    fn play_marker_converts_secs_to_frames() {
+        assert_eq!(once_play_marker(None, 44100), None);
+        assert_eq!(once_play_marker(Some(3.0), 44100), Some(132_300));
+        assert_eq!(once_play_marker(Some(0.1), 44100), Some(4_410));
+        // 采样率 0 时不能除零、也不能算出巨大的帧数
+        assert_eq!(once_play_marker(Some(3.0), 0), Some(0));
+        // 负秒数钳到 0（而不是变成「播到天荒地老」）
+        assert_eq!(once_play_marker(Some(-5.0), 44100), Some(0));
+    }
+}

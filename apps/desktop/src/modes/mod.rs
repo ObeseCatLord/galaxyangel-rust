@@ -9,6 +9,7 @@
 //! Adv                   --adv               adv::windowed_adv
 //! Interactive           --interactive       interactive::windowed_interactive
 //! Title                 --title / --scene   title::windowed_title
+//! PlayAudio             --play-audio NAME   play::play_audio
 //! Ui                    --ui                ui::windowed_ui
 //! Default               (无参数)            plain::windowed
 //! ```
@@ -42,6 +43,7 @@ pub(crate) mod adv;
 pub(crate) mod dump;
 pub(crate) mod headless;
 pub(crate) mod interactive;
+pub(crate) mod play;
 pub(crate) mod plain;
 pub(crate) mod router;
 pub(crate) mod sweep;

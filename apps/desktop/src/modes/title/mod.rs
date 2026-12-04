@@ -101,6 +101,10 @@ use self::state::SceneState;
 /// 后者指向 `ptscr00.rat` —— 见 `apps/desktop/src/assets_source.rs` 的测试）。
 const DEFAULT_SCENE: &str = "ptscr00.rat";
 
+/// 标题画面 BGM 的资源名（`dat\gadat010.pak+title.wav`，实测 44100 Hz /
+/// 2ch IMA ADPCM / 100.100 秒）。
+const TITLE_BGM: &str = "title.wav";
+
 // ---------------------------------------------------------------------------
 // 入口
 // ---------------------------------------------------------------------------
@@ -142,6 +146,21 @@ pub(crate) fn windowed_title(
     let ready_shared = Rc::clone(&shared);
     let input_shared = Rc::clone(&shared);
     let frame_shared = Rc::clone(&shared);
+
+    // 背景音乐：**只有标题菜单（默认场景）才开**。
+    //
+    // 为什么不给每个 `--scene` 都配 BGM：`title.wav` 是标题画面的曲子
+    // （`docs/38` §5.3 的 `sub_41AB70`），暂停菜单 / 设置菜单在原版里
+    // 各有自己的曲子，而我们还没接线那些表。乱播一首「听起来像 BGM」的
+    // 比不播更糟 —— 这里只做已经有证据的那一个。
+    //
+    // 失败只打印、不阻断开窗：没有声卡的环境（CI、远程桌面）里
+    // 标题画面本身仍然要能画出来。
+    let bgm = if scene == DEFAULT_SCENE {
+        start_title_bgm()
+    } else {
+        None
+    };
 
     let app = App::new(format!("GA — {scene}"), (SCREEN_WIDTH, SCREEN_HEIGHT))
         .on_ready(Box::new(move |renderer: &mut Renderer| {
@@ -192,7 +211,16 @@ pub(crate) fn windowed_title(
             }
         }));
 
-    match app.run() {
+    let result = app.run();
+
+    // 关窗就停 BGM。`stop()` 会等后台线程在下一个缓冲边界退出（≤46 ms）
+    // 并打印它播了多少 —— 不打印的话「有没有真的响」只能靠听，
+    // 而验收的人未必在听得见的环境里。
+    if let Some(bgm) = bgm {
+        report_bgm(bgm.stop());
+    }
+
+    match result {
         Ok(()) => {
             println!("窗口已关闭。");
             ExitCode::SUCCESS
@@ -203,6 +231,70 @@ pub(crate) fn windowed_title(
             eprintln!("  cargo run --offline -p desktop -- --headless");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// 起标题 BGM（原版参数：增益 700、3000 ms sin 淡入、循环）。
+///
+/// 返回 `None` = 起不来（没有音频设备、容器里没 `title.wav`）。
+/// **失败不阻断开窗**：标题画面本身与声音无关，一个没有声卡的机器
+/// 仍然要能看画面（CI 与远程桌面就是这样）。
+fn start_title_bgm() -> Option<crate::audio::BackgroundBgm> {
+    // 容器打不开时直接返回 —— 画面那条路会自己再报一次更详细的错，
+    // 这里重复报会把真正的失败原因淹掉。
+    let lib = match crate::audio::library::Library::open_default() {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("标题 BGM 跳过（容器打不开：{e}）");
+            return None;
+        }
+    };
+    println!(
+        "标题 BGM: {TITLE_BGM}（增益 {}、淡入 {} ms、循环）",
+        crate::audio::gain::DEFAULT_BGM_GAIN,
+        crate::audio::gain::DEFAULT_FADE_IN_MS
+    );
+    Some(crate::audio::BackgroundBgm::start(
+        lib,
+        crate::audio::PlayRequest::title_bgm(TITLE_BGM),
+    ))
+}
+
+/// 打印 BGM 的收尾统计（验证「真的出声了」的终端证据）。
+///
+/// # 为什么不打印「峰值额外内存」
+///
+/// `--title` 是**窗口**模式，进程里同时有 GPU 渲染（贴图上传、交换链）。
+/// `K32GetProcessMemoryInfo` 是进程粒度的，实测在这里会报出 300+ MiB 的
+/// 峰值 —— 那全是渲染的，与音频无关。把它打出来会让人以为
+/// 「播一首 4.4 MB 的歌要 300 MB」。
+///
+/// 音频的流式证据由 `--play-audio`（不开窗、不碰 GPU）给出，
+/// 那里的 `peak_extra_bytes` 才是干净的测量。这里只报
+/// **与音频强相关**的实测数字：设备返回码、写入量、时长、遍数、缓冲池大小。
+fn report_bgm(result: Result<crate::audio::PlayReport, String>) {
+    match result {
+        Ok(r) => {
+            let open_ok = r.call_report.map(|c| c.open == 0).unwrap_or(false);
+            println!(
+                "标题 BGM 收尾：waveOut {} | 写入 {} 个缓冲 / {} 字节 / {:.1} 秒 / {} 遍",
+                if open_ok {
+                    "MMSYSERR_NOERROR"
+                } else {
+                    "失败"
+                },
+                r.buffers,
+                r.bytes,
+                r.audio_secs(),
+                r.passes
+            );
+            println!(
+                "  缓冲池 {} 字节（常数，与播放时长无关）；\
+                 流式内存测量见 --play-audio（本模式有 GPU 渲染，进程内存不可比）",
+                r.pool_bytes
+            );
+        }
+        Err(e) => eprintln!("标题 BGM 结束时报错：{e}"),
     }
 }
 

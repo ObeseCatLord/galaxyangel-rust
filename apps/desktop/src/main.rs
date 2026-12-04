@@ -17,6 +17,7 @@
 //! | `--interactive`（±`--hide`） | [`modes::interactive::windowed_interactive`] |
 //! | `--title` / `--scene`（±`--tick` / `--play`） | [`modes::title::windowed_title`] |
 //! | `--route N` | [`modes::title::print_route`]（不开窗，只查路由表） |
+//! | `--play-audio NAME`（±`--audio-*`） | [`modes::play::play_audio`]（不开窗，真出声） |
 //! | `--ui`（±`--hide` / `--by-priority`） | [`modes::ui::windowed_ui`] |
 //! | （无参数） | [`modes::plain::windowed`] |
 //!
@@ -36,6 +37,9 @@ mod adv_driver;
 mod adv_text;
 mod assets;
 mod assets_source;
+// 音频接线层（`docs/38` 的逆向结论 → 真出声）。
+// 在这之前 desktop 一行都没引用 `fmt_audio`，游戏全程静音。
+mod audio;
 mod cli;
 mod modes;
 mod resource_index;
@@ -71,6 +75,21 @@ fn main() -> ExitCode {
         }
         Action::Ui => modes::ui::windowed_ui(&cli.hide, cli.order),
         Action::Sweep => modes::sweep::sweep(cli.sweep_limit, cli.verbose),
+        Action::PlayAudio => {
+            // `unreachable` 断言在 parse 里已经保证过（`PlayAudio` 只会在
+            // `--play-audio` 出现时被选中），这里给一个安全的兜底而不是 `unwrap()`。
+            let Some(name) = cli.audio.as_deref() else {
+                eprintln!("--play-audio 需要一个资源名，例如 --play-audio title.wav");
+                return ExitCode::FAILURE;
+            };
+            modes::play::play_audio(
+                name,
+                cli.audio_gain,
+                cli.audio_fade_ms,
+                cli.audio_loop,
+                cli.audio_secs,
+            )
+        }
         Action::Default => modes::plain::windowed(),
     }
 }
