@@ -437,6 +437,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "fmt-save"
+version = "0.1.0"
+dependencies = [
+ "fmt-hub",
+]
+
+[[package]]
 name = "fmt-tbl"
 version = "0.1.0"
 dependencies = [

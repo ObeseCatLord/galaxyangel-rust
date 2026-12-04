@@ -1,0 +1,17 @@
+[package]
+name = "fmt-save"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "存档格式（save\\ga%02d.sav）：Z0 容器 + GAS1 设置 / GAP0 进度（零外部依赖）"
+
+[dependencies]
+# 只复用两样东西：raw deflate 的**解压**与 CRC32。两者都在 fmt-hub 里，且都用
+# 全库 22930 条真实条目验证过（含 CRC 与长度）。存档没必要、也不该再写第三份
+# inflate —— `docs/52` §八 8.1 的原话就是「第 1 层：磁盘 Z0 容器（复用 docs/02 的实现）」。
+#
+# 注意这不是「外部依赖」：fmt-hub 本身零第三方依赖，只用到标准库。
+# 写方向（raw deflate **编码**）项目里没有现成实现，在本 crate 的 `z0.rs` 里自己做，
+# 走 stored 块（见 `z0::deflate_stored` 的说明）。
+fmt-hub.workspace = true
