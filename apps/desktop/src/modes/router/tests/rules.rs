@@ -4,9 +4,9 @@ use super::*;
 
 // ---- 路由规则 ----
 
-/// 7 条已确定的路由，段/键必须与反编译里读的一致。
+/// 9 条已确定的路由，段/键必须与反编译里读的一致。
 #[test]
-fn rule_for_the_seven_confirmed_scenes() {
+fn rule_for_the_nine_confirmed_scenes() {
     let title = rule_for(SceneRequest::plain(SceneKind::Title)).unwrap();
     assert_eq!((title.section, title.key), ("TITLE", "TITLE"));
     assert_eq!(title.template, TemplateArg::None);
@@ -29,6 +29,58 @@ fn rule_for_the_seven_confirmed_scenes() {
     let eye = rule_for(SceneRequest::plain(SceneKind::Eyecatch)).unwrap();
     assert_eq!(eye.template, TemplateArg::Chapter);
     assert_eq!(eye.key, "EYECATCH");
+
+    // 读档（`docs/85` §2）：走 BASE:SAVELOAD 指到的 SaveLoad.tbl，
+    // **不是** SLG 段那个 LOAD_32（那是战棋读档，值也不同）。
+    let load = rule_for(SceneRequest::plain(SceneKind::Load)).unwrap();
+    let table = load.table.expect("load 必须套 SaveLoad.tbl");
+    assert_eq!(
+        (table.base_section, table.base_key),
+        ("BASE", "SAVELOAD"),
+        "子表必须从 BASE:SAVELOAD 取"
+    );
+    assert_eq!((load.section, load.key), ("TEX32", "LOAD"));
+
+    // 鉴赏（`docs/85` §7）：两级间址。
+    //
+    // ```text
+    // TEX32:ALBUM → Album.tbl
+    // ALBUM:ENTRY = "999"        → id 999 → "SELECT"
+    // SELECT:BASE = pxscr02.rat
+    // ```
+    let appendix = rule_for(SceneRequest::plain(SceneKind::Appendix)).unwrap();
+    let table = appendix.table.expect("appendix 必须套 Album.tbl");
+    assert_eq!(
+        (table.base_section, table.base_key),
+        ("TEX32", "ALBUM"),
+        "子表必须从 TEX32:ALBUM 取"
+    );
+    assert_eq!(
+        (appendix.section, appendix.key),
+        ("ALBUM", "ENTRY"),
+        "第一跳读 ALBUM:ENTRY（**不是** BASE:ENTRY —— 那是启动 director 用的）"
+    );
+    assert_eq!(
+        appendix.second_level,
+        Some(SecondLevel { key: "BASE" }),
+        "第二跳在目标段里读 BASE"
+    );
+    // 其余 8 条都不能是两级 —— 防止有人复制粘贴时漏删
+    for req in [
+        SceneRequest::plain(SceneKind::Title),
+        SceneRequest::plain(SceneKind::Menu),
+        SceneRequest::plain(SceneKind::Config),
+        SceneRequest::plain(SceneKind::GameOver),
+        SceneRequest::plain(SceneKind::ChapterTitle),
+        SceneRequest::plain(SceneKind::Eyecatch),
+        SceneRequest::plain(SceneKind::Load),
+    ] {
+        assert_eq!(
+            rule_for(req).unwrap().second_level,
+            None,
+            "只有 appendix 是两级间址"
+        );
+    }
 }
 
 /// dialog 的 6 个变体各自指向 `dialog.tbl` 里自己的键，互不串台。
@@ -109,9 +161,17 @@ fn dialog_without_variant_has_no_rule() {
     assert!(rule_for(SceneRequest::plain(SceneKind::Dialog)).is_none());
 }
 
-/// 12 条未确定的路由必须返回 `None`，将来查清了再逐条放开。
+/// 10 条未确定的路由必须返回 `None`，将来查清了再逐条放开。
+///
+/// # 数量的变化
+///
+/// 本来 12 条 → `Load` 查清（`docs/85` §5，`BASE:SAVELOAD → TEX32:LOAD`）→ 11 条
+/// → `Appendix` 查清（`docs/85` §7，两级间址）→ **10 条**。
+///
+/// **这个数字再变小时，要同时改三处**：本测试、`rule_coverage_is_exactly_*`、
+/// 以及 `rule.rs` 顶部那张表 —— 否则三者会互相矛盾。
 #[test]
-fn the_twelve_unresolved_scenes_have_no_rule_yet() {
+fn the_ten_unresolved_scenes_have_no_rule_yet() {
     for kind in [
         SceneKind::Adv,
         SceneKind::Slg,
@@ -120,9 +180,7 @@ fn the_twelve_unresolved_scenes_have_no_rule_yet() {
         SceneKind::Movie,
         SceneKind::Param,
         SceneKind::New,
-        SceneKind::Load,
         SceneKind::Save,
-        SceneKind::Appendix,
         SceneKind::Ending,
         SceneKind::Test,
     ] {
@@ -134,9 +192,9 @@ fn the_twelve_unresolved_scenes_have_no_rule_yet() {
     }
 }
 
-/// 「有规则」的集合必须正好是那 7 个，不多不少。
+/// 「有规则」的集合必须正好是那 9 个，不多不少。
 #[test]
-fn rule_coverage_is_exactly_seven_scene_kinds() {
+fn rule_coverage_is_exactly_nine_scene_kinds() {
     let with_rules: Vec<SceneKind> = SCENE_KIND_TABLE
         .iter()
         .map(|(_, _, k)| *k)
@@ -156,10 +214,12 @@ fn rule_coverage_is_exactly_seven_scene_kinds() {
             SceneKind::Eyecatch,
             SceneKind::ChapterTitle,
             SceneKind::Title,
+            SceneKind::Load,
             SceneKind::Config,
+            SceneKind::Appendix,
             SceneKind::Menu,
             SceneKind::GameOver,
         ],
-        "已确定的 7 条路由（按表顺序）"
+        "已确定的 9 条路由（按表顺序）"
     );
 }

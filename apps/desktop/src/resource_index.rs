@@ -88,6 +88,29 @@ fn latin1_to_string(bytes: &[u8]) -> String {
 pub struct ResourceIndex {
     /// 段名 → 键名 → 原始值（例如 `"BASE"` → `"SCENARIO"` → `"dat\gadat001.pak+"`）
     entries: HashMap<String, HashMap<String, String>>,
+    /// 段名 → 编号 → 原始值（**ordinal 条目**，即那些只有编号、没有名字的记录）
+    ///
+    /// # 为什么要单独存一份
+    ///
+    /// IIDX 里有两类记录：
+    /// * **具名**：`name_off != 0`，有字符串名字 —— 进 [`Self::entries`]
+    /// * **ordinal**：`name_off == 0`，只有递增编号 —— 以前在解析时被**直接跳过**
+    ///
+    /// 跳过它们曾经是对的（那时没用到），但 `Album.tbl` 的鉴赏页正是靠它工作的
+    /// （`docs/85` §7）：
+    ///
+    /// ```text
+    /// ALBUM:ENTRY = "999"          ← 具名键，值是编号
+    /// ALBUM 段 id=999 → "SELECT"   ← ★ ordinal 条目，值是【段名】
+    /// SELECT:BASE = "pxscr02.rat"  ← 最终资源
+    /// ```
+    ///
+    /// 把 ordinal 丢掉，这条链在第二环就断了。
+    ///
+    /// # 为什么不用 `HashMap<u32, String>` 的 Vec
+    ///
+    /// 编号是稀疏的（`ALBUM` 段是 180..185、194、999），用 map 查比按位置偏移省心。
+    ordinals: HashMap<String, HashMap<u32, String>>,
     /// 只用了 TEX32，记下来方便诊断
     tex_bits: u32,
 }
@@ -108,25 +131,82 @@ impl ResourceIndex {
         let tbl = fmt_tbl::Iidx::parse(data).map_err(|e| format!("解析 ga_base.tbl 失败：{e}"))?;
 
         let mut entries: HashMap<String, HashMap<String, String>> = HashMap::new();
+        let mut ordinals: HashMap<String, HashMap<u32, String>> = HashMap::new();
         for sec in tbl.sections() {
             // TEX16 = 16 位低色深版本，整段丢弃（见上）
             if sec.eq_ignore_ascii_case("TEX16") {
                 continue;
             }
             let mut m = HashMap::new();
+            let mut ord = HashMap::new();
             for e in tbl.entries_in(sec) {
-                // name 是 Option：ordinal 条目（只有下标没有名字）没有名字，跳过
-                let Some(name) = e.name else { continue };
                 // value 是 &[u8]，原版全是 ASCII/Latin-1 字符串
-                m.insert(name.to_string(), latin1_to_string(e.value));
+                let value = latin1_to_string(e.value);
+                match e.name {
+                    // 具名条目：进 name → value
+                    Some(name) => {
+                        m.insert(name.to_string(), value);
+                    }
+                    // ordinal 条目（只有编号）：进 id → value。
+                    //
+                    // 以前这里 `continue` 丢掉。`Album.tbl` 的鉴赏页要用它们
+                    // （`ALBUM` 段 `id=999 → "SELECT"`，见 `docs/85` §7）。
+                    None => {
+                        ord.insert(e.id, value);
+                    }
+                }
             }
             entries.insert(sec.to_string(), m);
+            if !ord.is_empty() {
+                ordinals.insert(sec.to_string(), ord);
+            }
         }
 
         Ok(Self {
             entries,
+            ordinals,
             tex_bits: 32,
         })
+    }
+
+    /// 按**编号**取一个 ordinal 条目的值（原始字符串）。
+    ///
+    /// # 它解决什么问题
+    ///
+    /// `Album.tbl` 的鉴赏页是**两级间址**（`docs/85` §7.1）：
+    ///
+    /// ```text
+    /// 1. ALBUM:ENTRY     → "999"       ← 具名键的值是【编号】
+    /// 2. get_by_id(..., 999) → "SELECT" ← ★ 本函数，值是【段名】
+    /// 3. SELECT:BASE     → "pxscr02.rat"
+    /// ```
+    ///
+    /// 第 2 步以前做不到 —— ordinal 条目解析时就被跳过了。
+    ///
+    /// 段名大小写不敏感（与原版 `_strnicmp` 一致），编号必须精确匹配。
+    pub fn get_by_id(&self, section: &str, id: u32) -> Option<&str> {
+        let sec = self.ordinals.get(section).or_else(|| {
+            self.ordinals
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(section))
+                .map(|(_, v)| v)
+        })?;
+        sec.get(&id).map(|s| s.as_str())
+    }
+
+    /// 某一段里全部 ordinal 编号（升序）。诊断与测试用。
+    pub fn ids(&self, section: &str) -> Vec<u32> {
+        let Some(sec) = self.ordinals.get(section).or_else(|| {
+            self.ordinals
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(section))
+                .map(|(_, v)| v)
+        }) else {
+            return Vec::new();
+        };
+        let mut v: Vec<u32> = sec.keys().copied().collect();
+        v.sort_unstable();
+        v
     }
 
     /// 取一个值（原始字符串）。
@@ -1196,6 +1276,7 @@ mod tests {
         // 直接测一个空 entries 的实例更直接。
         let idx = ResourceIndex {
             entries: Default::default(),
+            ordinals: Default::default(),
             tex_bits: 32,
         };
         assert_eq!(idx.entry_raw(), None);

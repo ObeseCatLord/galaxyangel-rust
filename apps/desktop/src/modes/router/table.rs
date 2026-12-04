@@ -9,7 +9,7 @@ use crate::resource_index::{AssetPath, ResourceIndex};
 use super::error::RouteError;
 use super::kind::SceneKind;
 use super::request::{title_button_target, SceneRequest};
-use super::rule::{rule_for, TableRef, TemplateArg};
+use super::rule::{rule_for, RouteRule, TableRef, TemplateArg};
 
 /// 读一张 `.tbl` 并解析成 [`ResourceIndex`]。
 ///
@@ -109,6 +109,73 @@ pub(crate) fn resolve_with_base(
     };
 
     // 第 3 层：段/键 → 路径
+    //
+    // # 两级间址（`second_level`）
+    //
+    // 有一类表的值不是资源路径，而是**指向同一张表里另一个段的编号**。
+    // `Album.tbl` 就是这样（`docs/85` §7.1）：
+    //
+    // ```text
+    // ALBUM:ENTRY        → "999"        ← 具名键的值是【编号】
+    // ALBUM 段 id=999    → "SELECT"     ← ordinal 条目的值是【段名】
+    // SELECT:BASE        → pxscr02.rat  ← 这一跳才是资源
+    // ```
+    //
+    // 所以第二跳要做两件事：按编号取 ordinal 值（得到段名）、
+    // 再拿那个段名当段去读 `second_level.key`。
+    if let Some(second) = rule.second_level {
+        // 第一跳：具名键 → 编号字符串
+        let raw = index
+            .get(rule.section, rule.key)
+            .ok_or_else(|| RouteError::MissingKey {
+                table: table_name.clone(),
+                section: rule.section,
+                key: rule.key,
+            })?;
+
+        let id: u32 = raw.trim().parse().map_err(|_| RouteError::TemplateMismatch {
+            table: table_name.clone(),
+            section: rule.section,
+            key: rule.key,
+        })?;
+
+        // 第二跳 a：编号 → ordinal 条目的值（= 段名）
+        let target_section =
+            index
+                .get_by_id(rule.section, id)
+                .ok_or_else(|| RouteError::MissingKey {
+                    table: table_name.clone(),
+                    section: rule.section,
+                    key: rule.key,
+                })?;
+
+        // 第二跳 b：那个段名 → `second_level.key` → 资源。
+        //
+        // # 前缀从**第一跳那一段**继承，不是从目标段
+        //
+        // `get_resolved(target_section, key)` 会去读 `target_section` 自己的
+        // `PATH`/`Folder`/`FN_BASE`。但实测 `Album.tbl` 的 `SELECT` 段
+        // **没有** `PATH` —— 前缀只写在 `ALBUM` 段里：
+        //
+        // ```text
+        // ALBUM:PATH = "Dat\gadat032.pak+"   ← 前缀在这里（第一跳那一段）
+        // SELECT:BASE = "pxscr02.rat"        ← 裸名字，没有容器前缀
+        // ```
+        //
+        // 所以必须用 `rule.section`（`ALBUM`）的前缀去解析 `SELECT` 段的值，
+        // 否则得到的是不带容器的 `pxscr02.rat`，查存在性会找不到
+        // （实测就是这个现象：`--debug router appendix` 报「容器里没有」）。
+        let raw = index
+            .get(target_section, second.key)
+            .ok_or_else(|| RouteError::MissingKey {
+                table: table_name.clone(),
+                section: rule.section,
+                key: rule.key,
+            })?;
+        let prefix = index.section_prefix(rule.section);
+        return Ok(AssetPath::resolve(raw, prefix.as_ref()));
+    }
+
     let mismatch = || RouteError::TemplateMismatch {
         table: table_name.clone(),
         section: rule.section,
@@ -146,6 +213,99 @@ pub(crate) fn resolve(
     let assets = Assets::open_default().map_err(RouteError::Assets)?;
     let base = open_base(&assets)?;
     resolve_with_base(&assets, &base, request, chapter)
+}
+
+/// 一条路由的**完整答案**：规则 + 解析出的路径 + 该路径在容器里是否真的存在。
+///
+/// # 为什么要带上「存在性」，而不是只给路径
+///
+/// `resolve` 只能回答「按表查出来应该是哪个文件」，它**不验证文件真的在**。
+/// 于是「规则写错了」和「规则写对了但资源缺失」在输出上完全一样 ——
+/// 都只是打印一个路径字符串。
+///
+/// `docs/85` 的教训：`rule.rs` 里 `Load` 那条空缺被标成「证据不足」，
+/// 而实际上 `SaveLoad.tbl:TEX32:LOAD` 一直是对的。如果当时有一个命令能
+/// 同时打印「路径」和「文件在不在」，这个缺口会早几天被发现。
+///
+/// 所以本结构体存在的唯一理由就是：**让「规则对不对」可判定**。
+#[derive(Debug)]
+pub(crate) struct RouteProbe {
+    /// 命中的规则（`None` = 该场景的路由尚未确定）。
+    pub rule: Option<RouteRule>,
+    /// 解析结果（可能是 [`RouteError`]）。
+    pub path: Result<AssetPath, RouteError>,
+}
+
+impl RouteProbe {
+    /// 路径在资源层里是否存在，以及（如果存在）解压后大小。
+    ///
+    /// 返回 `None` = 没有路径可查（路由未确定 / 解析失败）。
+    ///
+    /// # 为什么单独开一次 [`Assets`]
+    ///
+    /// 这是调试命令，一次进程只跑一遍，多开一次的代价（本轮已优化到 ~3ms）
+    /// 换来的好处是 [`resolve`] 那条生产路径一行都不用改。
+    #[allow(
+        dead_code,
+        reason = "只有 --debug router 用；生产路径不该为了诊断多开一次 Assets"
+    )]
+    pub fn existence(&self) -> Option<Existence> {
+        let path = self.path.as_ref().ok()?;
+        let assets = Assets::open_default().ok()?;
+        Some(Existence::of(&assets, path))
+    }
+}
+
+/// 一个 [`AssetPath`] 在资源层里的实际状态。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Existence {
+    /// 找到了：容器名 + 解压后字节数。
+    Present {
+        /// 所在容器（`gadat032.pak`）；磁盘直读时为 `None`。
+        pak: Option<String>,
+        /// 解压后大小。
+        size: u64,
+    },
+    /// 表里写了，但容器里没有这个条目。
+    Missing,
+}
+
+impl Existence {
+    /// 查一个路径的状态。
+    fn of(assets: &Assets, path: &AssetPath) -> Self {
+        // `Assets` 按「表里那种原始字符串」查（它自己的 `read_path` 就是这么收的），
+        // 所以这里把 `AssetPath` 拼回同一个形态，而不是按字段自己拼 ——
+        // 免得两处拼接规则不一致，出现「路由查得到、读取却找不到」的假象。
+        let (Some(pak), Some(entry)) = (path.pak(), path.entry()) else {
+            // `PakRoot` / `Plain` 不是「一个具体资源」，
+            // 查存在性没有意义（整卷当然在，「值」也可能是个数字）。
+            return Self::Missing;
+        };
+        let key = asset_source::AssetKey::path(entry);
+        match assets.size(&key) {
+            Some(size) => Self::Present {
+                pak: Some(pak.to_owned()),
+                size,
+            },
+            None => Self::Missing,
+        }
+    }
+}
+
+/// 查一个场景请求的完整路由，**不**验证文件存在性。
+///
+/// 与 [`resolve`] 的区别只在于把 `rule` 也带回来 —— 诊断命令要打印
+/// 「走的是哪条规则」，而 [`resolve`] 的调用方只关心最终路径。
+#[allow(
+    dead_code,
+    reason = "只有 --debug router 用；生产路径走 resolve"
+)]
+pub(crate) fn probe(request: SceneRequest, chapter: Option<i64>) -> RouteProbe {
+    let rule = rule_for(request);
+    RouteProbe {
+        rule,
+        path: resolve(request, chapter),
+    }
 }
 
 /// 读 `BASE:ENTRY`，返回启动场景（自己开一次 [`Assets`]）。

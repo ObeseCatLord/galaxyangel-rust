@@ -16,6 +16,16 @@ use super::label::label_for;
 use super::load::{load_scene, LoadedScene};
 use super::report::JumpReport;
 
+/// 标题菜单「新游戏」的 `buttonID`。
+///
+/// # 为什么是 1 而不是 0
+///
+/// `ptbtn00..04.rat` 里的 `buttonID` 实测是 **1..5**（`docs/85` §6，
+/// 与 `sub_41AD20` 的跳转表项数一致）。`pnscr00` 这类没有按钮的图里
+/// 也有 `button_id >= 1` 的对象，所以「1」是数据里真实存在的编号，
+/// 不是「下标 +1」凑出来的。
+const TITLE_BUTTON_NEW: i32 = 1;
+
 /// `--title` 模式的可变状态。
 pub(super) struct SceneState {
     /// 已加载的场景
@@ -73,11 +83,94 @@ pub(super) struct SceneState {
     /// 闭包已经能拿到它。多架一个 `Rc<Cell<bool>>` 只会让「谁负责清位」
     /// 变成两个 owner 的问题。就先放在状态里，读的人从状态里读。
     exit_requested: bool,
+
+    /// 玩家按了「新游戏」按钮没有。
+    ///
+    /// # 为什么它和 `exit_requested` 是同一形状
+    ///
+    /// 两者都是「玩家说了一句话，宿主读一次就该照办」的请求：读一次就清位
+    /// （见 [`Self::take_new_game_request`]）。
+    ///
+    /// # 为什么它不是一个「换场景」的 `pending`
+    ///
+    /// `pending` 的语义是「下一帧把当前场景换成另一张 `.rat`」——
+    /// 换完还在**标题模式**里。而「新游戏」要做的是**结束标题模式**，
+    /// 让宿主去跑 ADV。两个语义混进一个字段，`pending` 就会既表示
+    /// 「换图」又表示「退出本模式」，读的人无法从类型上分辨。
+    ///
+    /// 所以它是独立字段，而且**必须**在 `pending` 那段逻辑**之前**处理 —
+    /// 见 [`Self::confirm`] 里那句注释。
+    new_game_requested: bool,
+}
+
+/// 按了「确认」之后**该做什么**。
+///
+/// # 为什么把它抽成一个纯函数的返回值
+///
+/// 「按钮 → 动作」的判断原本嵌在 [`SceneState::confirm`] 里，而 `SceneState`
+/// 必须持有 `LoadedScene`（含 GPU 句柄），**造不出来就没法测**。
+///
+/// 抽成纯函数之后，`confirm_action(1, …) == NewGame` 这类断言不需要 GPU、
+/// 不需要资源、不需要窗口 —— 见 `tests.rs` 里那组 `confirm_action_*`。
+///
+/// 这也顺带把四种语义显式化了：以前它们藏在 `if/return` 的顺序里，
+/// 「先判退出、再判新游戏、最后换场」这个**顺序本身**是正确性的一部分
+/// （新游戏必须先于换场被拦下），而顺序在类型上是看不见的。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ConfirmAction {
+    /// 弹「退出确认框」→ 请求退出进程。
+    Exit,
+    /// 新游戏：**结束标题模式**，交给宿主去跑 ADV（不是换一张 `.rat`）。
+    NewGame,
+    /// 目标就是当前场景，不重载（避免闪一下）。
+    SameScene,
+    /// 下一帧换成这张 `.rat`，仍在标题模式里。
+    Jump(String),
+    /// 什么都不做（路由未确定 / 没有目标）—— 但要**明确说出来**，不能静默。
+    Keep,
+}
+
+/// 「按了 buttonID 之后做什么」的**纯判断**，不碰 `self`、不碰 GPU。
+///
+/// # 判断顺序是语义的一部分，不能调换
+///
+/// 1. **退出**优先：`dialog` 变体是 `exit` 时，无论资源解析成没成，都是退出。
+/// 2. **新游戏**第二：按钮 1（`new`）的路由是 `None`（原版不查 `.rat`，
+///    见 `docs/85` §1/§6）。若先走「换场」，它会落到 `Keep`，
+///    看起来像「按了没反应」—— 而它的真语义是切模式。
+/// 3. 之后才是「换场 / 同场景 / 不动」。
+///
+/// 把 2 放在 1 之后是对的：按钮 5 才有 `exit` 变体，按钮 1 没有，
+/// 两者不会互相遮蔽；而**反过来**（先判 1）会让将来的 `new` 对话框
+/// 失去退出语义。
+pub(super) fn confirm_action(
+    button_id: i32,
+    report: &JumpReport,
+    current_scene: &str,
+) -> ConfirmAction {
+    // ---- 1. 退出确认框 ----
+    if report.variant == Some(router::DialogVariant::Exit.key()) {
+        return ConfirmAction::Exit;
+    }
+
+    // ---- 2. 新游戏（type 11）----
+    //
+    // 判据是 `button_id == 1` **而不是**「路由为 None」：后者会把
+    // `appendix`(4) 等还没查清的场景也一起吞进来。见 `docs/85` §6.3。
+    if button_id == TITLE_BUTTON_NEW {
+        return ConfirmAction::NewGame;
+    }
+
+    // ---- 3. 换场 / 不动 ----
+    match &report.entry {
+        Some(entry) if entry.eq_ignore_ascii_case(current_scene) => ConfirmAction::SameScene,
+        Some(entry) => ConfirmAction::Jump(entry.clone()),
+        None => ConfirmAction::Keep,
+    }
 }
 
 impl SceneState {
     /// 用加载好的场景起一个状态。
-    ///
     /// 三种起始模式（优先级从高到低）：
     /// * `tick = Some(n)`：**钉死**在第 n tick，永不推进（`--tick N`）；
     /// * `play = true`：从 0 开始按墙钟推进到 `rest_tick`（`--play`）；
@@ -108,6 +201,7 @@ impl SceneState {
             selected: 0,
             pending: None,
             exit_requested: false,
+            new_game_requested: false,
         }
     }
 
@@ -276,41 +370,25 @@ impl SceneState {
         let report = self.route_for_button(button_id);
         report.print();
 
-        // ---- 退出确认框：「退出」按钮的真语义 ----
-        //
-        // 标题菜单第 5 项「退出」路由到**对话框**（`pdscr00.rat` 的
-        // `DialogVariant::Exit`），不是直接退程序。见
-        // `tests.rs::button_five_jumps_to_the_exit_dialog_not_out_of_the_app`。
-        //
-        // 原版点「是」才退、点「否」回标题。我们的对话框还没有交互
-        // （`DialogVariant` 目前只用于打印），所以这里取**最保守**的做法：
-        //
-        // * 只**请求**退出，不在这里直接 `std::process::exit`
-        // * 真正的退出由 `rt-gfx` 在**这一帧画完之后**执行
-        //
-        // # 为什么不直接退出
-        //
-        // 与 `rt_gfx::ExitHandle` 的文档同一条理由：此刻可能已经
-        // `begin_frame()` 但还没 `end_frame()`，中途退会在不完整的帧上走，
-        // 部分驱动会黑屏或丢设备。所以只置位，让事件循环在干净的时机退。
-        if report.variant == Some(router::DialogVariant::Exit.key()) {
-            println!("             → 这是**退出确认框**；本移植直接当作「是」处理");
-            println!("               （对话框交互未实现，原版会先问「是/否」）");
-            self.exit_requested = true;
-            return;
-        }
-
-        match (&report.entry, &report.error) {
-            (Some(entry), _) => {
-                // 目标就是当前场景：不重载，避免闪一下
-                if entry.eq_ignore_ascii_case(&self.scene.name) {
-                    println!("             （已经是这张场景，不重复加载）");
-                    return;
-                }
-                println!("             → 下一帧换成 {entry}（原版的淡出->换场时序未确定）");
-                self.pending = Some(entry.clone());
+        // 决策本身在纯函数里（可单测），这里只负责「照做」。
+        match confirm_action(button_id, &report, &self.scene.name) {
+            ConfirmAction::Exit => {
+                println!("             → 这是**退出确认框**；本移植直接当作「是」处理");
+                println!("               （对话框交互未实现，原版会先问「是/否」）");
+                self.exit_requested = true;
             }
-            (None, _) => {
+            ConfirmAction::NewGame => {
+                println!("             → 新游戏（关闭标题画面，进入 ADV 第一句 0000.scn）");
+                self.new_game_requested = true;
+            }
+            ConfirmAction::SameScene => {
+                println!("             （已经是这张场景，不重复加载）");
+            }
+            ConfirmAction::Jump(entry) => {
+                println!("             → 下一帧换成 {entry}（原版的淡出->换场时序未确定）");
+                self.pending = Some(entry);
+            }
+            ConfirmAction::Keep => {
                 // 明确地说「没换」，而不是静默
                 println!("             （画面不变）");
             }
@@ -359,6 +437,20 @@ impl SceneState {
     /// （虽然 `ExitHandle` 是幂等的，但语义上「我处理掉了」应该体现出来）。
     pub(super) fn take_exit_request(&mut self) -> bool {
         std::mem::take(&mut self.exit_requested)
+    }
+
+    /// 玩家按了「新游戏」按钮没有。宿主读它决定关窗后要不要接着跑 ADV。
+    ///
+    /// 形状与 [`Self::take_exit_request`] 完全相同（读一次就清位），理由也相同：
+    /// `windowed_title` 每帧都会问，不清的话会反复请求。
+    ///
+    /// # 为什么用「读一次就清位」而不是一个纯读的 getter
+    ///
+    /// 「我处理掉了」这件事必须体现在状态里。纯 getter 的话，
+    /// 「谁负责消费这个请求」就没有答案 —— 这正是 `docs/01` 第 13 条
+    /// 「同一判据写两遍」的事故形状。
+    pub(super) fn take_new_game_request(&mut self) -> bool {
+        std::mem::take(&mut self.new_game_requested)
     }
 
     /// 若排着换场请求，就现在换掉。返回 `true` = 场景已变。

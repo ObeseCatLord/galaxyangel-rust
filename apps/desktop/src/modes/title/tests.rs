@@ -14,6 +14,7 @@ use super::anim::{initial_tick, rest_tick_for};
 use super::label::label_for;
 use super::load::NON_TEXTURE_EXTENSIONS;
 use super::report::JumpReport;
+use super::state::{confirm_action, ConfirmAction};
 
 /// 造一张最小的 RAT 头（只关心 `fade_out` / `frame`），不依赖真实资源。
 ///
@@ -239,6 +240,158 @@ fn assets_available() -> bool {
     fmt_hub::data_dir().is_dir() && Assets::open_default().is_ok()
 }
 
+// ---------------------------------------------------------------------------
+// 「按了之后做什么」的纯判断（`confirm_action`）
+//
+// 这一组是路线 A 的验收标准：**不开窗**、**不要 GPU**、**不要真实资源**，
+// 只测「buttonID + 路由结果 → 动作」这一步。
+//
+// 为什么必须能在没有资源的机器上跑：CI 与远程桌面就没有 `D:\ga\Dat`。
+// 如果这些测试依赖真实资源，它们会在那种环境里**静默跳过**，
+// 而「跳过」和「通过」在报告里长得一样 —— 这是 `docs/01` 第 11 条
+// 「假绿比红更危险」的典型形状。
+// ---------------------------------------------------------------------------
+
+/// 造一个「路由未确定」的报告 —— 按钮 1/4 现在就是这种。
+fn report_without_entry(button_id: i32, variant: Option<&'static str>) -> JumpReport {
+    JumpReport {
+        button_id,
+        kind: "(测试)",
+        kind_id: 0,
+        variant,
+        error: Some("路由未确定".into()),
+        entry: None,
+    }
+}
+
+/// 造一个「解析成功」的报告。
+fn report_with_entry(button_id: i32, entry: &str) -> JumpReport {
+    JumpReport {
+        button_id,
+        kind: "(测试)",
+        kind_id: 0,
+        variant: None,
+        error: None,
+        entry: Some(entry.into()),
+    }
+}
+
+/// ★ 按按钮 1 → `NewGame`。
+///
+/// 这条是整个路线 A 的核心：按钮 1 的路由是 `None`，
+/// 如果 `confirm_action` 只按「有没有 entry」判断，它会落到 `Keep`
+/// —— 也就是「按了没反应」。必须靠 `button_id == 1` 才认得出来。
+#[test]
+fn clicking_new_game_returns_new_game_outcome() {
+    let report = report_without_entry(1, None);
+    assert_eq!(
+        confirm_action(1, &report, "ptscr00.rat"),
+        ConfirmAction::NewGame,
+        "按钮 1 必须识别成新游戏，而不是「画面不变」"
+    );
+}
+
+/// 按按钮 5（退出确认框）→ `Exit`。
+///
+/// 与上面成对：一个钉「新游戏」，一个钉「退出」。
+/// 两者都是「不在标题模式里换图」的动作，但结局完全不同 ——
+/// 混成一个就会变成「点退出却开始玩游戏」或反之。
+#[test]
+fn clicking_exit_returns_exit_outcome() {
+    let report = report_without_entry(5, Some("exit"));
+    assert_eq!(
+        confirm_action(5, &report, "ptscr00.rat"),
+        ConfirmAction::Exit
+    );
+}
+
+/// 按按钮 2（读档）→ **不是** `NewGame`，而是换成存档槽界面。
+///
+/// 这条防的是「把所有 `None` 路由都当成新游戏」这种偷懒实现。
+/// 按钮 2 现在有路由了（`pfscr00.rat`），但如果哪天它又变回 `None`，
+/// 也绝不能悄悄变成「开始新游戏」。
+#[test]
+fn clicking_load_does_not_trigger_new_game() {
+    // 有 entry 的情形（当前真实状态）
+    let with_entry = report_with_entry(2, "pfscr00.rat");
+    assert_eq!(
+        confirm_action(2, &with_entry, "ptscr00.rat"),
+        ConfirmAction::Jump("pfscr00.rat".into())
+    );
+    // 没有 entry 的情形（防御：将来路由又变回未确定）
+    let without = report_without_entry(2, None);
+    assert_eq!(
+        confirm_action(2, &without, "ptscr00.rat"),
+        ConfirmAction::Keep,
+        "按钮 2 无论有没有路由，都不能变成新游戏"
+    );
+}
+
+/// 按按钮 4（鉴赏，路由未确定）→ `Keep`，不是 `NewGame`。
+///
+/// `appendix` 和 `new` 现在都是「路由未确定」，但它们的**将来**完全不同：
+/// `new` 是切模式，`appendix` 是换成 `pxscr02.rat`。用「路由为 None」
+/// 当判据会把两者永久焊死在一起，等 appendix 查清时就改不动了。
+#[test]
+fn clicking_appendix_keeps_the_screen() {
+    let report = report_without_entry(4, None);
+    assert_eq!(
+        confirm_action(4, &report, "ptscr00.rat"),
+        ConfirmAction::Keep
+    );
+}
+
+/// 按按钮 3（设置）→ 换成 `poscr01.rat`；如果已经在里面 → `SameScene`。
+///
+/// 后半条钉的是「不重载当前场景」那个优化：没有它，
+/// 在 `poscr01.rat` 里按回车会重载同一张图，画面闪一下。
+#[test]
+fn clicking_config_jumps_then_recognises_same_scene() {
+    let report = report_with_entry(3, "poscr01.rat");
+    assert_eq!(
+        confirm_action(3, &report, "ptscr00.rat"),
+        ConfirmAction::Jump("poscr01.rat".into())
+    );
+    assert_eq!(
+        confirm_action(3, &report, "poscr01.rat"),
+        ConfirmAction::SameScene,
+        "已经在目标场景里时不该重载"
+    );
+}
+
+/// **判断顺序**：退出必须优先于新游戏，新游戏必须优先于换场。
+///
+/// 这三条单靠分别测各自的分支是测不出来的 —— 顺序对了每条分支都对，
+/// 顺序错了分支也各自对。所以这里直接把冲突情形喂进去。
+#[test]
+fn exit_and_new_game_precedence_is_stable() {
+    // 构造一个「既是退出变体、buttonID 又是 1」的冲突报告。
+    // 现实里不存在（按钮 1 没有 dialog 变体），但顺序如果写反，
+    // 这种输入会走到错的分支 —— 这就是它值得测的原因。
+    let conflict = JumpReport {
+        button_id: 1,
+        kind: "(冲突)",
+        kind_id: 0,
+        variant: Some("exit"),
+        error: None,
+        entry: Some("ptscr00.rat".into()),
+    };
+    assert_eq!(
+        confirm_action(1, &conflict, "ptscr00.rat"),
+        ConfirmAction::Exit,
+        "退出必须优先 —— 否则「点退出」会变成「开始新游戏」"
+    );
+
+    // 新游戏必须优先于「换场」：即便 route 意外给出了 entry，
+    // 按钮 1 也不能变成「换一张图继续待在标题模式」。
+    let new_with_entry = report_with_entry(1, "ptscr00.rat");
+    assert_eq!(
+        confirm_action(1, &new_with_entry, "ptscr00.rat"),
+        ConfirmAction::NewGame,
+        "新游戏是切模式，不能被「换场」抢走"
+    );
+}
+
 /// 标题场景的五个 `buttonID` 必须能翻成 5 条不同的路由意图。
 ///
 /// 注意只有 3 和 5 目前能真的算出资源；1/2/4 的路由**故意**是空的。
@@ -284,23 +437,63 @@ fn button_five_jumps_to_the_exit_dialog_not_out_of_the_app() {
     assert_eq!(path.pak(), Some("gadat032.pak"));
 }
 
-/// 1/2/4 三条路由**尚未确定**，必须报 `NoRule` 而不是给出一个猜测的文件。
+/// 按钮 1（`new`）的路由**永远**是空缺，必须报 `NoRule` 而不是猜一个文件。
 ///
-/// 这条测试的用途是把「已知的空缺」钉住：将来谁补上了路由，
-/// 它会红，那时顺手把这里改成断言真实值 —— 而不是悄悄多出一个假资源。
+/// 这条测试的用途是把「已知的空缺」钉住：将来谁改了路由表，它会红。
+///
+/// # 2026-12-05 更新：2 和 4 都已补上
+///
+/// * 按钮 2（`load`）在 `docs/85` §5 查清后**真的红了**，
+///   按预告改成断言真实值（[`button_two_load_now_has_a_real_route`]）。
+/// * 按钮 4（`appendix`）在 `docs/85` §7 查清后也红了，改成
+///   [`button_four_appendix_now_has_a_real_route`]。
+///
+/// **只剩按钮 1** —— 而且它的空缺是**永久的、正确的**：
+/// `new` 不查 `.rat`，它切到 ADV 模式直接跑 `0000.scn`（`docs/85` §6）。
+/// 所以这条不再是「待补的空缺」，而是「**不该有**路由」的正面断言。
 #[test]
-fn new_load_and_appendix_still_have_no_route() {
+fn new_has_no_rat_route_by_design() {
     if !assets_available() {
         return;
     }
     use crate::modes::router::{self, RouteError};
-    for id in [1i32, 2, 4] {
-        let req = router::title_button_target(id).unwrap();
-        match router::resolve(req, None) {
-            Err(RouteError::NoRule(k)) => assert_eq!(k, req.kind),
-            other => panic!("按钮 {id} 应报 NoRule（路由未确定），实际 {other:?}"),
-        }
+    let req = router::title_button_target(1).unwrap();
+    match router::resolve(req, None) {
+        Err(RouteError::NoRule(k)) => assert_eq!(k, req.kind),
+        other => panic!("按钮 1 应报 NoRule（new 不走 .rat 路由），实际 {other:?}"),
     }
+}
+
+/// 按钮 4（鉴赏）**已不再是空缺**：两级间址到 `pxscr02.rat`。
+///
+/// 这是上一条测试预告的「红了就改成断言真实值」的落实。
+#[test]
+fn button_four_appendix_now_has_a_real_route() {
+    if !assets_available() {
+        return;
+    }
+    use crate::modes::router;
+    let req = router::title_button_target(4).expect("ptbtn03 的 buttonID 是 4");
+    let path = router::resolve(req, None).expect("按钮 4 现在应有路由（docs/85 §7）");
+    assert_eq!(path.entry(), Some("pxscr02.rat"));
+    assert_eq!(path.pak(), Some("gadat032.pak"));
+}
+
+/// 按钮 2（读档）**已不再是空缺**：`BASE:SAVELOAD → SaveLoad.tbl:TEX32:LOAD`。
+///
+/// 这是上一条测试预告的「红了就改成断言真实值」的落实。
+/// 它与 [`new_and_appendix_still_have_no_route`] 成对：
+/// 一个钉「还没查清的必须报错」，一个钉「已查清的必须能出结果」。
+#[test]
+fn button_two_load_now_has_a_real_route() {
+    if !assets_available() {
+        return;
+    }
+    use crate::modes::router;
+    let req = router::title_button_target(2).expect("ptbtn01 的 buttonID 是 2");
+    let path = router::resolve(req, None).expect("按钮 2 现在应有路由（docs/85 §2）");
+    assert_eq!(path.entry(), Some("pfscr00.rat"), "读档界面底图");
+    assert_eq!(path.pak(), Some("gadat032.pak"));
 }
 
 /// `JumpReport` 必须能构造出「成功」与「未确定」两种形态，且 `print` 不 panic。

@@ -109,22 +109,70 @@ const TITLE_BGM: &str = "title.wav";
 // 入口
 // ---------------------------------------------------------------------------
 
+/// 标题画面的**结局**：玩家离开时想去哪。
+///
+/// # 为什么不是 `ExitCode`
+///
+/// `ExitCode` 只能表达「成功 / 失败」，表达不了「成功，但请接着跑 ADV」。
+/// 而「新游戏」正是这种情况 —— 它不是错误，也不是「没事发生」。
+///
+/// # 为什么不用全局静态量 / `Rc<Cell<bool>>`
+///
+/// 那会让「谁置的 / 谁读的 / 什么时候清」分开在三个地方，测试也测不了。
+/// 用返回值的话，单测可以直接断言「点按钮 1 → 得到 `NewGame`」，
+/// 不需要开窗、不需要 GPU。这与 [`SceneState::take_exit_request`] 的取向一致：
+/// **请求是状态的一部分，由宿主读一次消化掉。**
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TitleOutcome {
+    /// 正常关窗 / 按了「退出」确认框 —— 进程该结束了。
+    Quit,
+    /// 玩家点了「新游戏」：关掉标题画面，接着跑 ADV 第一句。
+    ///
+    /// 宿主（`main.rs`）看到它就调 `adv::windowed_adv(None, mode)`，
+    /// 后者会从 `id.tbl[ID_0001]` → `0000.scn` 开始（`docs/85` §6.2）。
+    NewGame,
+    /// 失败（开窗失败 / 场景加载失败 / `--route` 查的是不存在的按钮）。
+    ///
+    /// 单独立一个变体，是因为「失败」既不是「退出」也不是「新游戏」——
+    /// 把它压进 `Quit` 会让 `--debug route 9` 从失败码变成成功码，
+    /// 而那正是「假绿」的一种。
+    Failed,
+}
+
+impl TitleOutcome {
+    /// 转成进程退出码。
+    pub(crate) fn exit_code(self) -> ExitCode {
+        match self {
+            Self::Quit | Self::NewGame => ExitCode::SUCCESS,
+            Self::Failed => ExitCode::FAILURE,
+        }
+    }
+}
+
 /// `--title` / `--scene NAME`：开窗画一张 `.rat` 场景。
 ///
 /// `scene` 为 `None` 时画标题菜单（[`DEFAULT_SCENE`]）；
 /// `tick` 为 `Some` 时冻结在该 tick（`--tick N`）。
+///
+/// 返回值是 [`TitleOutcome`] 而非 `ExitCode`：见该枚举的文档。
+/// 两个调用者（`main.rs` 与 `debug/title.rs`）都必须处理它 ——
+/// 后者只关心退出码，用 [`TitleOutcome::exit_code`] 即可。
 pub(crate) fn windowed_title(
     scene: Option<&str>,
     tick: Option<u32>,
     play: bool,
     route: Option<i32>,
-) -> ExitCode {
+) -> TitleOutcome {
     // `--route N`：**不开窗**，只把「按 N 会去哪」算出来打印。
     //
     // 为什么不走开窗那条路：验收时想快速核对 5 条映射，每次开窗关窗要几秒，
     // 而且没有 GPU 的环境根本跑不了。查路由本身是纯查表，不需要窗口。
     if let Some(button_id) = route {
-        return print_route(button_id);
+        return if print_route(button_id) == ExitCode::SUCCESS {
+            TitleOutcome::Quit
+        } else {
+            TitleOutcome::Failed
+        };
     }
 
     // `SetupFn` / `InputFn` 都要求 `'static`（见 `rt_gfx::App`），所以场景名必须
@@ -146,6 +194,26 @@ pub(crate) fn windowed_title(
     let ready_shared = Rc::clone(&shared);
     let input_shared = Rc::clone(&shared);
     let frame_shared = Rc::clone(&shared);
+
+    // 「这次运行期间玩家点过新游戏没有」。
+    //
+    // 与 `SceneState::new_game_requested` 的区别是**语义**，不是重复：
+    // 状态里那个是「待消费的请求」（`take_*` 读一次就清），
+    // 这个是「事件循环期间是否发生过」的**累积结论**，只置不清。
+    //
+    // 为什么需要它：请求在输入回调里就被消费掉了（那里要决定是否 `request_exit`），
+    // 等 `app.run()` 返回时状态里已经读不到了。见下面 `let new_game = ...` 的注释。
+    //
+    // # 为什么必须是 `Rc<Cell<bool>>` 而不是 `Cell<bool>`
+    //
+    // `Cell<bool>` 的 `Clone` 是**复制值**，不是共享存储 ——
+    // 用 `saw_new_game.clone()` 给闭包一份，闭包置的是它自己那一份，
+    // 外部读到的永远是初始的 `false`。
+    //
+    // 这是**实测踩到的**：`input_saw_new_game.set(true)` 明明执行了，
+    // 外部 `saw_new_game.get()` 却是 `false`。`Rc` 才让两份指向同一个格子。
+    let saw_new_game = Rc::new(std::cell::Cell::new(false));
+    let input_saw_new_game = Rc::clone(&saw_new_game);
 
     // 背景音乐：**只有标题菜单（默认场景）才开**。
     //
@@ -211,6 +279,30 @@ pub(crate) fn windowed_title(
                             println!("  [退出] 已请求关闭窗口（帧末执行，不会截断当前帧）");
                             input_exiter.request_exit();
                         }
+
+                        // 「新游戏」：**同样要关窗**，只是关窗之后宿主会接着跑 ADV。
+                        //
+                        // # 为什么这里必须也调 `request_exit`
+                        //
+                        // 第一版漏了这一句，结果是：`confirm()` 置了标志、
+                        // 打印了「→ 新游戏」，但事件循环还在跑，窗口不关，
+                        // 玩家看到的是「按了回车，画面没反应」，进程要等用户
+                        // 手动关窗才结束 —— 而那时 `main` 才会去跑 ADV。
+                        //
+                        // 这是**实测发现的**（不是推断）：点按钮 1 之后日志停在
+                        // 「→ 新游戏」，没有「窗口已关闭」，进程也没退出。
+                        //
+                        // 所以「发请求」与「关窗」是两件事，必须都做：
+                        // 前者让 `main` 知道关窗后该去哪，后者让关窗真的发生。
+                        if state.take_new_game_request() {
+                            println!("  [新游戏] 已请求关闭标题窗口（帧末执行），随后进入 ADV");
+                            input_exiter.request_exit();
+                            // ★ 记到闭包外：`take_*` 读一次就清位，
+                            // `app.run()` 之后再去状态里读已经读不到了。
+                            // 这是**实测踩到的**：第一版在这里只调了 `request_exit`，
+                            // 而 `app.run()` 之后那句 `take_new_game_request()`
+                            // 永远是 false —— 窗口关了，但 ADV 没起来。
+                            input_saw_new_game.set(true);                        }
                         s
                     }
                     // 理论上走不到（输入只可能在窗口建好之后来）；给空列表即可
@@ -247,16 +339,39 @@ pub(crate) fn windowed_title(
         report_bgm(bgm.stop());
     }
 
+    // 玩家点过「新游戏」没有。
+    //
+    // # 为什么不能在这里读状态
+    //
+    // `take_new_game_request()` 是「读一次就清位」，而**输入回调里已经读过一次**
+    // （它要在那里决定是否 `request_exit`）。等 `app.run()` 返回时再去状态里读，
+    // 读到的一定是 `false`。
+    //
+    // 所以真正的结论由 `saw_new_game`（闭包外的 `Cell<bool>`）带出来 ——
+    // 它**只置不清**，语义是「这次运行期间发生过新游戏请求」。
+    // 这与 `take_*` 的语义不同，两者各管一件事：
+    // * `take_*`：管「事件循环这一帧要不要关窗」
+    // * `saw_*`：管「`windowed_title` 的最终结局是什么」
+    let new_game = saw_new_game.get();
+
     match result {
         Ok(()) => {
             println!("窗口已关闭。");
-            ExitCode::SUCCESS
+            if new_game {
+                // 不在这里直接调 ADV：`windowed_title` 的职责是**报告结局**，
+                // 由宿主（`main.rs`）决定下一步。这样单测能只测「按了按钮 1
+                // → 结局是 NewGame」，不必真的开一个 ADV。
+                println!("  [新游戏] 标题画面已结束，交给宿主进入 ADV");
+                TitleOutcome::NewGame
+            } else {
+                TitleOutcome::Quit
+            }
         }
         Err(e) => {
             eprintln!("窗口模式失败：{e}");
             eprintln!("  无 GPU / 无桌面会话时用 --headless 验证资源链路：");
             eprintln!("  cargo run --offline -p desktop -- --headless");
-            ExitCode::FAILURE
+            TitleOutcome::Failed
         }
     }
 }

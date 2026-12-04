@@ -33,6 +33,15 @@ pub(super) fn parse(args: &[String]) -> Result<DebugCmd, String> {
 }
 
 /// 执行：直接调用迁移前 `main.rs` 里那一条分派。
+///
+/// # 为什么这里只要退出码
+///
+/// `--debug title` 是**调试入口**，用途是「开窗看一眼某张 `.rat`」，
+/// 不是玩家入口。它上面没有任何「新游戏 → ADV」的衔接 ——
+/// 真按了按钮 1 也应该只是关窗，而不是莫名其妙开始播剧情。
+///
+/// 所以这里把 [`TitleOutcome`] 直接折成退出码；`NewGame` 也当成功
+/// （它确实成功关窗了），但**不**接着跑 ADV。
 pub(super) fn run(scene: Option<String>, tick: Option<u32>, play: bool) -> ExitCode {
-    crate::modes::title::windowed_title(scene.as_deref(), tick, play, None)
+    crate::modes::title::windowed_title(scene.as_deref(), tick, play, None).exit_code()
 }

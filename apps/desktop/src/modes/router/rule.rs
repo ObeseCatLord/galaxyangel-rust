@@ -41,6 +41,38 @@ pub(crate) struct RouteRule {
     pub key: &'static str,
     /// 值要不要填模板参数
     pub template: TemplateArg,
+    /// **两级间址**：`None` = 一级（`section:key` 的值就是要的资源）。
+    ///
+    /// # 为什么用「加字段」而不是「加 enum 变体」
+    ///
+    /// `RouteRule` 是结构体不是 enum，加字段只需在 `in_base`/`in_table`
+    /// 两个构造函数里填 `None` —— **现有 8 条规则一行都不用改**。
+    ///
+    /// 加 enum 变体则要改 `rule_for` 的每个 match 分支 + `table.rs` 的
+    /// resolve 逻辑，正是 `docs/01` 第 12 条警告的「改结构要扫所有消费者」。
+    ///
+    /// # 这个模式在引擎里是通用的
+    ///
+    /// `Album.tbl` 的鉴赏页全部是同构的（`docs/85` §7.1）：
+    /// 六个角色页 `MILLEFEUILLE`/`RANPHA`/`MINT`/`FORTE`/`VANILLA`/`OTHER`
+    /// 加上 `SELECT`/`SELECT2`，都是
+    /// `ENTRY 编号 → 段名 → 该段 BASE`。
+    pub second_level: Option<SecondLevel>,
+}
+
+/// 两级间址的第二跳：把第一跳得到的**编号**解析成**段名**，再去那个段里取值。
+///
+/// 以 `Album.tbl` 为例（`docs/85` §7.1）：
+///
+/// ```text
+/// 1. ALBUM:ENTRY        → "999"      ← 具名键，值是编号
+/// 2. get_by_id(ALBUM,999) → "SELECT"  ← ordinal 条目，值是【段名】
+/// 3. SELECT:BASE        → "pxscr02.rat"
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SecondLevel {
+    /// 在第二跳那个段里取哪个键（`Album.tbl` 是 `BASE`）
+    pub key: &'static str,
 }
 
 impl RouteRule {
@@ -51,6 +83,7 @@ impl RouteRule {
             section,
             key,
             template,
+            second_level: None,
         }
     }
 
@@ -70,7 +103,17 @@ impl RouteRule {
             section,
             key,
             template,
+            second_level: None,
         }
+    }
+
+    /// 加一条两级间址：第一跳的值当**编号**，取 `section` 段里 `id == 编号`
+    /// 的 ordinal 条目，得到的字符串当**段名**，再读 `key`。
+    ///
+    /// `Album.tbl` 的鉴赏页就是这种（`docs/85` §7.1）。
+    const fn with_second_level(mut self, key: &'static str) -> Self {
+        self.second_level = Some(SecondLevel { key });
+        self
     }
 }
 
@@ -177,6 +220,62 @@ pub(crate) fn rule_for(request: SceneRequest) -> Option<RouteRule> {
             ))
         }
         SceneKind::GameOver => Some(RouteRule::in_base("TEX32", "GAMEOVER", TemplateArg::None)),
+        // 读档界面：`BASE:SAVELOAD` → `SaveLoad.tbl:TEX32:LOAD` = `pfscr00.rat`。
+        //
+        // # 为什么这条路之前被判成「证据不足」
+        //
+        // 旧注释找的是 `ga_base.tbl` 的 `[SLG]` 段里的 `LOAD_32 = pzscr00.rat`，
+        // 并正确怀疑「它在 SLG 段里、且叫 LOAD_*，看起来是战棋读档」——
+        // **那个怀疑是对的**，`SLG/LOAD_32` 确实不是标题菜单的读档。
+        //
+        // 但漏看了另一条线：`ga_base.tbl` 的 `[BASE]` 段里明明有
+        // `SAVELOAD = dat\gadat000.pak+SaveLoad.tbl`，而那张表里正好有
+        // `LOAD` / `SAVE` 一对键，值分别是 `pfscr00.rat` / `pfscr10.rat`。
+        //
+        // # 证据（`docs/85` §2，实测）
+        //
+        // ```text
+        // ga_base.tbl  [BASE] SAVELOAD = dat\gadat000.pak+SaveLoad.tbl
+        // SaveLoad.tbl [TEX32] LOAD   = dat\gadat032.pak+pfscr00.rat
+        //              [TEX32] SAVE   = dat\gadat032.pak+pfscr10.rat
+        // ```
+        //
+        // 两个 `.rat` 都实测存在于 `gadat032.pak`。
+        // `--debug router load` 的「状态」行会给出解压后字节数作为活证据。
+        SceneKind::Load => Some(RouteRule::in_table(
+            "BASE",
+            "SAVELOAD",
+            "TEX32",
+            "LOAD",
+            TemplateArg::None,
+        )),
+        // 鉴赏（按钮 4）：**两级间址**，见 `docs/85` §7。
+        //
+        // ```text
+        // ga_base.tbl [TEX32] ALBUM = dat\gadat000.pak+Album.tbl
+        // Album.tbl   [ALBUM] ENTRY = "999"          ← 具名键，值是编号
+        //             [ALBUM] id=999 → "SELECT"      ← ★ ordinal 条目，值是段名
+        //             [SELECT] BASE = "pxscr02.rat"  ← 最终资源
+        // ```
+        //
+        // # 为什么 `ENTRY` 可以当常量用
+        //
+        // Lead 查证：`ALBUM:ENTRY` 槽 `0x4D37F4` 有三处引用
+        // （`0x40820C` / `0x4096D2` / `0x40B130`），**全部是 `GetIntFromKey` 读**，
+        // 零写入。整个引擎也没有「写键」API —— 读取类名就叫 `CIdxRead`。
+        //
+        // ⇒ `999` 是**数据**，不是运行时状态，不会被改写。
+        //
+        // # ⚠ 两个不同的 ENTRY 槽，别混
+        //
+        // | 槽 | 段 | 用途 |
+        // |---|---|---|
+        // | `0x4D3654` | **BASE** | 启动 director（`"title"` → 8）|
+        // | `0x4D37F4` | **ALBUM** | 鉴赏页（`999` → `SELECT`）|
+        SceneKind::Appendix => Some(
+            RouteRule::in_table("TEX32", "ALBUM", "ALBUM", "ENTRY", TemplateArg::None)
+                .with_second_level("BASE"),
+        ),
         SceneKind::ChapterTitle => {
             Some(RouteRule::in_base("TEX32", "CHAPTER", TemplateArg::Chapter))
         }

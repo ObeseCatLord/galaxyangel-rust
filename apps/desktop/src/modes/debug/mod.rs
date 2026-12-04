@@ -67,6 +67,7 @@ mod headless;
 mod interactive;
 mod play_audio;
 mod route;
+mod router;
 mod sweep;
 mod title;
 mod windows;
@@ -122,6 +123,17 @@ pub(crate) const SUBCOMMANDS: &[Subcommand] = &[
             "不开窗，只打印标题菜单按第 N 个按钮（1..5）会去哪：场景类型 + 表段键 + 目标 .rat",
             "  与 --debug title 里按回车走同一张路由表（modes::router），所以结果逐字节相同",
             "  1=新游戏 2=读档 3=设置 4=鉴赏 5=退出确认（不是退出程序）",
+        ],
+    },
+    Subcommand {
+        name: "router",
+        aliases: &[],
+        args: "NAME",
+        lines: &[
+            "不开窗，按【场景名】查路由：走哪张表哪一段哪一键 + 目标 .rat + 该文件是否真的存在",
+            "  与 --debug route 的区别：那个按按钮号问，这个按场景名问（能查没有按钮的关卡）",
+            "  状态行会给出解压后字节数 —— 有大小才算「规则指的文件真的在」",
+            "  例：--debug router load / --debug router appendix / --debug router title",
         ],
     },
     Subcommand {
@@ -203,6 +215,10 @@ pub(crate) enum DebugCmd {
     },
     /// `--debug route N`（旧 `--route N`）。
     Route(i32),
+    /// `--debug router NAME`：按**场景名**查路由（`--debug route` 按按钮号）。
+    ///
+    /// 两者的分工见 [`router`] 的模块文档。
+    Router(crate::modes::router::SceneKind),
     /// `--debug windows`（旧 `--ui`）。
     Windows {
         hide: Vec<String>,
@@ -250,6 +266,7 @@ impl DebugCmd {
         match name.as_str() {
             "title" => title::parse(rest),
             "route" => route::parse(rest),
+        "router" => router::parse(rest),
             // `ui` 是 `windows` 的别名：两种写法在任务书里都出现过，
             // 它们指向**同一个**实现（不是两份），所以维护上仍是一处。
             "windows" | "ui" => windows::parse(rest),
@@ -271,6 +288,7 @@ pub(crate) fn run(cmd: DebugCmd) -> ExitCode {
     match cmd {
         DebugCmd::Title { scene, tick, play } => title::run(scene, tick, play),
         DebugCmd::Route(button) => route::run(button),
+        DebugCmd::Router(kind) => router::run(kind),
         DebugCmd::Windows { hide, order } => windows::run(&hide, order),
         DebugCmd::Headless { ui, order } => headless::run(ui, order),
         DebugCmd::Interactive { hide, order } => interactive::run(&hide, order),

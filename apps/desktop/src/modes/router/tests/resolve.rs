@@ -28,23 +28,96 @@ fn button_three_resolves_to_the_settings_scene() {
     assert_eq!(path.pak(), Some("gadat032.pak"), "实际路径: {path}");
 }
 
-/// 按钮 1/2/4 的场景类型已确定，但**资源查找方式未确定** —— 必须报
+/// 按钮 1（`new`）的场景类型已确定，但**资源查找方式未确定** —— 必须报
 /// `NoRule` 而不是给一个错的文件。
+///
+/// # 为什么 2 和 4 不在这里了
+///
+/// 按钮 2（`load`）已于 `docs/85` §5 查清：
+/// `BASE:SAVELOAD → SaveLoad.tbl:TEX32:LOAD = pfscr00.rat`。
+/// 它现在有规则、能解析出真实 `.rat`（见 [`load_route_resolves_to_a_real_rat`]）。
+///
+/// 按钮 4（`appendix`）已于 `docs/85` §7 查清：两级间址
+/// `TEX32:ALBUM → ALBUM:ENTRY=999 → id999="SELECT" → SELECT:BASE=pxscr02.rat`，
+/// 且 Lead 用机器码证据确认 `ALBUM:ENTRY` 三处引用**全是读、零写入**
+/// （所以 `999` 是数据不是运行时状态）。见
+/// [`appendix_route_resolves_through_two_levels`]。
+///
+/// 按钮 1（`new`）**仍然**在这里 —— 而且它**永远不会**有 `.rat` 路由：
+/// `new` 不查资源，它切到 ADV 模式直接跑 `0000.scn`（`docs/85` §6）。
 #[test]
-fn new_load_appendix_report_no_rule_instead_of_guessing() {
+fn new_reports_no_rule_instead_of_guessing() {
     let Some(assets) = assets_or_skip() else {
         return;
     };
     let Ok(base) = open_base(&assets) else {
         return;
     };
-    for id in [1i32, 2, 4] {
-        let req = title_button_target(id).unwrap();
-        match resolve_with_base(&assets, &base, req, None) {
-            Err(RouteError::NoRule(k)) => assert_eq!(k, req.kind),
-            other => panic!("按钮 {id} 应报 NoRule，实际 {other:?}"),
-        }
+    let req = title_button_target(1).unwrap();
+    match resolve_with_base(&assets, &base, req, None) {
+        Err(RouteError::NoRule(k)) => assert_eq!(k, req.kind),
+        other => panic!("按钮 1 应报 NoRule，实际 {other:?}"),
     }
+}
+
+/// 按钮 4 → **两级间址**解析出 `pxscr02.rat`，而且资源真的在容器里。
+///
+/// 这条把 `docs/85` §7 的三环链一次钉死：
+///
+/// ```text
+/// ga_base.tbl [TEX32] ALBUM = dat\gadat000.pak+Album.tbl
+/// Album.tbl   [ALBUM] ENTRY = "999"        ← 具名键，值是编号
+///             [ALBUM] id=999 → "SELECT"    ← ordinal 条目，值是段名
+///             [SELECT] BASE = "pxscr02.rat" ← 裸名字，前缀在 ALBUM 段
+/// ```
+///
+/// # 为什么断言「前缀来自 ALBUM 段」
+///
+/// 实现过一版用 `get_resolved(target_section, …)` 的，结果拿到不带容器的
+/// `pxscr02.rat`，存在性检查报「容器里没有」。原因是 `SELECT` 段
+/// **自己没有 `PATH` 键** —— 前缀只写在 `ALBUM` 段里。
+/// 所以这条测试断言 `pak()` 是 `Some`，而不只是 `entry()` 对。
+#[test]
+fn appendix_route_resolves_through_two_levels() {
+    let Some(assets) = assets_or_skip() else {
+        return;
+    };
+    let Ok(base) = open_base(&assets) else {
+        return;
+    };
+    let req = title_button_target(4).expect("ptbtn03 的 buttonID 是 4");
+    let path = resolve_with_base(&assets, &base, req, None)
+        .expect("按钮 4 现在应有路由（docs/85 §7 的两级间址）");
+    assert_eq!(path.entry(), Some("pxscr02.rat"), "ALBUM:ENTRY=999 → SELECT:BASE");
+    assert_eq!(
+        path.pak(),
+        Some("gadat032.pak"),
+        "容器前缀要从 ALBUM 段继承，不是 SELECT 段（后者没有 PATH）"
+    );
+
+    // 光有名字不算数 —— 必须真的在容器里。
+    let key = asset_source::AssetKey::path("pxscr02.rat");
+    let size = assets.size(&key).expect("pxscr02.rat 必须在容器里");
+    assert!(size > 0, "pxscr02.rat 不能是空文件");
+}
+
+/// 按钮 2 → **不再是** `NoRule`，而是真实的 `pfscr00.rat`。
+///
+/// 这条与 [`new_and_appendix_report_no_rule_instead_of_guessing`] 是一对：
+/// 一个钉「还没查清的必须报错」，一个钉「已查清的必须能出结果」。
+/// 只改一边会让「规则表悄悄变空/变满」不被发现。
+#[test]
+fn button_two_now_resolves_to_the_save_slot_screen() {
+    let Some(assets) = assets_or_skip() else {
+        return;
+    };
+    let Ok(base) = open_base(&assets) else {
+        return;
+    };
+    let req = title_button_target(2).unwrap();
+    let path = resolve_with_base(&assets, &base, req, None).expect("按钮 2 现在应有路由");
+    assert_eq!(path.entry(), Some("pfscr00.rat"));
+    assert_eq!(path.pak(), Some("gadat032.pak"));
 }
 
 /// 按钮 5 → `dialog.tbl:exit` → `pdscr00.rat`（退出确认图，不是退出）。
@@ -120,6 +193,52 @@ fn title_and_menu_routes_resolve_to_real_rats() {
     )
     .unwrap();
     assert_eq!(go.entry(), Some("pnscr00.rat"));
+}
+
+/// 读档界面：`BASE:SAVELOAD` → `SaveLoad.tbl:TEX32:LOAD` = `pfscr00.rat`（`docs/85` §2）。
+///
+/// # 这条测试钉住的是什么
+///
+/// `Load` 曾经被标成「路由未确定 —— 证据不足」，理由是只找到了
+/// `ga_base.tbl:[SLG]:LOAD_32 = pzscr00.rat`，而那个明显是战棋读档。
+///
+/// 真正的线是 `[BASE]:SAVELOAD`，它指向的 `SaveLoad.tbl` 里正好有
+/// `LOAD`/`SAVE` 一对键。这条测试同时钉住**路径正确**与**文件真的在** ——
+/// 后者尤其重要：只断言路径字符串的话，规则写对了但资源缺失也照样绿。
+#[test]
+fn load_route_resolves_to_a_real_rat() {
+    let Some(assets) = assets_or_skip() else {
+        return;
+    };
+    let Ok(base) = open_base(&assets) else {
+        return;
+    };
+    let path = resolve_with_base(&assets, &base, SceneRequest::plain(SceneKind::Load), None)
+        .expect("load 路由必须能解析（不再是未确定）");
+    assert_eq!(path.entry(), Some("pfscr00.rat"), "读档界面底图");
+    assert_eq!(path.pak(), Some("gadat032.pak"));
+
+    // ★ 关键：文件必须真的在。只比字符串的话，规则写错也看不出来。
+    let key = asset_source::AssetKey::path(path.entry().unwrap());
+    let size = assets.size(&key).expect("pfscr00.rat 必须真的存在于容器里");
+    assert!(size > 0, "解压后应为非空，实际 {size} 字节");
+}
+
+/// `Load` 的 `SAVE` 同源兄弟：`SaveLoad.tbl:TEX32:SAVE` = `pfscr10.rat`。
+///
+/// 这条不测路由（`Save` 场景还没规则），只确认表里那对键的另一半也对得上 ——
+/// 如果哪天有人改了 `SAVELOAD` 的指向，这条会跟着红。
+#[test]
+fn saveload_table_has_both_load_and_save_keys() {
+    let Some(assets) = assets_or_skip() else {
+        return;
+    };
+    let bytes = assets
+        .read_path("SaveLoad.tbl")
+        .expect("SaveLoad.tbl 应能读到");
+    let tbl = crate::resource_index::ResourceIndex::parse(&bytes).unwrap();
+    assert_eq!(tbl.get("TEX32", "LOAD"), Some("dat\\gadat032.pak+pfscr00.rat"));
+    assert_eq!(tbl.get("TEX32", "SAVE"), Some("dat\\gadat032.pak+pfscr10.rat"));
 }
 
 /// 章节模板：填 1..=11 必须得到 `pescr01..11.rat`。

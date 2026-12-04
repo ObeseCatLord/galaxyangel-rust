@@ -118,7 +118,95 @@ fn main() -> ExitCode {
         //
         // 之前这里是 `plain::windowed()`，只画一张 `pawwin.t32` —— 一个没有
         // 任何按钮的死画面，看起来像「游戏坏了」。
-        Action::Default => modes::title::windowed_title(None, None, false, None),
+        //
+        // # 两段式：标题 → 新游戏 → ADV
+        //
+        // 点了「新游戏」时，`windowed_title` 返回 `TitleOutcome::NewGame`
+        // 而不是退出码 —— 因为「接着跑 ADV」既不是成功也不是失败，
+        // 它是**换一段继续跑**（`docs/85` §6）。
+        //
+        // 这里不是循环，只有这一条衔接（「退出」直接结束），
+        // 所以一个 `if` 就够了。等以后有第二条（比如 ADV → 标题）再谈循环。
+        Action::Default => {
+            let outcome = modes::title::windowed_title(None, None, false, None);
+            match outcome {
+                modes::title::TitleOutcome::NewGame => relaunch_as_adv(cli.mode),
+                other => other.exit_code(),
+            }
+        }
+    }
+}
+
+/// 玩家在标题画面点了「新游戏」：**重启自身为 `--adv`**，等它跑完，传回它的退出码。
+///
+/// # 这是临时方案（A′），最终要被单 App 状态机（B）取代
+///
+/// `winit 0.30` 的 `EventLoop` 全进程只能建一次（`crates/rt-gfx/src/window.rs:1106`
+/// 的 `EventLoop::new()`）。所以标题窗口关掉之后，**本进程再也开不出 ADV 窗口** ——
+/// 实测报 `EventLoop can't be recreated`（`docs/85` §6.5.2）。
+///
+/// 这里用「重启自身为 `--adv`」绕过。它能让玩家今天玩上，
+/// **但它不可能移植到 Android / iOS**：
+///
+/// * 移动端一个进程一个 GL / Metal context
+/// * iOS 明确禁止 fork 出一个 GUI 子进程
+/// * 没有「父进程等一下再退出」这种结构
+///
+/// ⇒ **正式方案见 `docs/86-模式切换与进程模型.md` 的「单 App 状态机」。**
+///
+/// # 为什么先落这个而不是直接做 B
+///
+/// B 要重构 `modes/` 的两个入口，改动面比这里大一个数量级。
+/// 用户现在的问题是「没有按钮 1 就玩不下去」—— 先让他能玩，
+/// 再用 `docs/86` 的设计把它替换掉。**这是有意的技术债，不是设计。**
+///
+/// # 为什么父进程必须等子进程
+///
+/// * 不等的话父进程先退，Windows 控制台可能被子进程继承后错乱；
+/// * 调试时看不到 ADV 的退出原因（`status` 是唯一能拿到它的地方）；
+/// * 退出码必须**传回去**，否则 `--adv` 崩了而父进程报 0，就是假成功。
+fn relaunch_as_adv(mode: crate::adv_text::GameMode) -> ExitCode {
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("新游戏：取不到自身路径（{e}）—— 无法启动 ADV");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // `--mode` 照抄当前进程的选择：玩家用什么模式进的标题，ADV 就用什么模式。
+    // 不抄的话默认值可能与标题画面不一致（例如标题用了 `--mode battle`，
+    // ADV 却回落到默认的 `story`），画面会突然换风格。
+    //
+    // `as_str()` 与 `GameMode::parse()` 是互逆的一对（`cli.rs` 用的就是它），
+    // 所以这里拼出来的参数能被自己解析回去。
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.arg("--adv");
+    cmd.arg("--mode").arg(mode.as_str());
+
+    println!("  [新游戏] 重启为 ADV：{} {}", exe.display(), mode.as_str());
+
+    // `status()` 会阻塞到子进程退出 —— 这是要的（见上面「为什么必须等」）。
+    // 子进程继承本进程的 stdout/stderr，所以 ADV 的日志直接接在后面，不会丢。
+    match cmd.status() {
+        Ok(status) => match status.code() {
+            Some(0) => ExitCode::SUCCESS,
+            // 子进程非零退出：**原样传回**。这是「ADV 真的跑起来了没有」
+            // 唯一可靠的信号 —— 吞掉它就等于把失败伪装成成功。
+            Some(code) => {
+                eprintln!("新游戏：ADV 退出码 {code}");
+                ExitCode::from(code.clamp(1, 255) as u8)
+            }
+            // 被信号杀掉（Unix）或拿不到码：按失败处理，但说明原因。
+            None => {
+                eprintln!("新游戏：ADV 异常结束（无退出码）");
+                ExitCode::FAILURE
+            }
+        },
+        Err(e) => {
+            eprintln!("新游戏：启动 ADV 失败（{e}）");
+            ExitCode::FAILURE
+        }
     }
 }
 
