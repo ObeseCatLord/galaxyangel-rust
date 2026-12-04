@@ -74,6 +74,17 @@ struct RunSummary {
     se_state_changes: usize,
     exits: usize,
     scene_changes: usize,
+    /// `\SceneChg`（演出指令，**不是**跨文件跳转）次数。
+    scene_chgs: usize,
+    /// `\gFade` 次数。
+    fades: usize,
+    /// `\gCut` 次数。
+    cuts: usize,
+    /// `\gFlash` 次数。
+    flashes: usize,
+    /// `\gShakeStart` / `\gShakeOff` 次数。
+    shake_starts: usize,
+    shake_offs: usize,
     unknown_names: BTreeMap<String, usize>,
     /// 因「当前状态走不出去」而停下的原因说明。
     ///
@@ -183,6 +194,14 @@ fn run_one(bytes: &[u8]) -> Result<RunSummary, String> {
                         *sum.unknown_names.entry(name.clone()).or_default() += 1;
                     }
                     Action::SceneChange { .. } => sum.scene_changes += 1,
+                    // 画面变换指令：每一条都必须真的被识别出来而不是掉进 Other。
+                    // 这几条断言的分工见文件末尾的 `visual_commands_*` 系列测试。
+                    Action::SceneChg { .. } => sum.scene_chgs += 1,
+                    Action::GFade { .. } => sum.fades += 1,
+                    Action::GCut { .. } => sum.cuts += 1,
+                    Action::GFlash { .. } => sum.flashes += 1,
+                    Action::GShakeStart { .. } => sum.shake_starts += 1,
+                    Action::GShakeOff => sum.shake_offs += 1,
                     Action::Exit => sum.exits += 1,
                 }
 
@@ -274,8 +293,15 @@ fn all_real_scn_run_without_panic_or_infinite_loop() {
         total.bgms += sum.bgms;
         total.voices += sum.voices;
         total.ses += sum.ses;
+        total.se_state_changes += sum.se_state_changes;
         total.exits += sum.exits;
         total.scene_changes += sum.scene_changes;
+        total.scene_chgs += sum.scene_chgs;
+        total.fades += sum.fades;
+        total.cuts += sum.cuts;
+        total.flashes += sum.flashes;
+        total.shake_starts += sum.shake_starts;
+        total.shake_offs += sum.shake_offs;
         for (k, v) in sum.unknown_names {
             *total.unknown_names.entry(k).or_default() += v;
         }
@@ -313,6 +339,15 @@ fn all_real_scn_run_without_panic_or_infinite_loop() {
         total.waits,
         total.exits,
         total.scene_changes
+    );
+    println!(
+        "画面变换：SceneChg {} / gFade {} / gCut {} / gFlash {} / gShakeStart {} / gShakeOff {}",
+        total.scene_chgs,
+        total.fades,
+        total.cuts,
+        total.flashes,
+        total.shake_starts,
+        total.shake_offs
     );
     println!(
         "单脚本最多步数：{per_script_max_steps} 步（{:08X}）",
@@ -402,6 +437,24 @@ fn all_real_scn_run_without_panic_or_infinite_loop() {
         total.dialogues > 3_000,
         "对白段数应远超 3000，实际 {}",
         total.dialogues
+    );
+    // 5. 画面变换指令必须在**真实数据**上真的被识别出来。
+    //
+    //    这一组原来全部掉进 `Action::Other`（`crates/rt-vm/src/action.rs` 只有
+    //    12 个变体时），所以「线性跑一趟能不能碰到」本身就是回归测点：
+    //    下限取得比实测低一个数量级，只锁「确实存在」而不锁具体数字
+    //    （具体数字会随场景可达性变化，锁死它会把无关改动变成红灯）。
+    assert!(
+        total.scene_chgs > 0,
+        "线性跑 318 个脚本竟然一次 \\SceneChg 都没碰到"
+    );
+    assert!(total.fades > 0, "线性跑没碰到过 \\gFade");
+    assert!(total.cuts > 0, "线性跑没碰到过 \\gCut");
+    assert!(
+        total.shake_starts > 0 && total.shake_offs > 0,
+        "线性跑没碰到震动（start {} / off {}）",
+        total.shake_starts,
+        total.shake_offs
     );
 }
 

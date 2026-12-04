@@ -370,6 +370,24 @@ impl Command {
 ///
 /// 由 `.rat` **文件头**的 `priority` 决定（见模块文档）。原版是全局红黑树排序，
 /// 我们只能分档近似 —— 同档内顺序**不保证**与原版一致。
+///
+/// # 关于两个**实测 0 条**的空档
+///
+/// 实测全部 385 条 `ADV_RAT` 里，`AboveUi`（4353..=4368）与
+/// `AboveText`（>= 61440）**一条都没有命中**，所以按当前数据它们是死分支。
+///
+/// **它们是有意保留的，不是漏实现**。理由：
+///
+/// 1. 这两个区间是 `priority` 空间的**合法取值** —— 4368 就是名条自己的值、
+///    61440 就是 UI 文字自己的值，`.rat` 完全可能落在那儿（只是现有 109 个脚本
+///    的编排没这么用）。删掉它们，将来真出现时会**静默落到错误的档**
+///    （`from_priority` 没有兜底分支，编译器会逼你重新想一遍 —— 那是好事，
+///    但不如现在就把语义定下来）。
+/// 2. 保留的代价只有枚举多两个变体 + `push_rat_tier` 多两次空调用
+///    （`find` 一个空 `Vec` 并 `extend` 它，实测可忽略）。
+///
+/// 若将来重做层序（例如让 `rt-gfx` 支持逐 sprite priority 全局排序），
+/// 这两个变体会自然消失 —— 那时它们的存在反而是一个「这里曾经是近似」的标记。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Tier {
     /// `< 1280`：**立绘之下**。实测只有 `1046` 一档 10 条（`phscr0Xb.rat`）。
@@ -383,7 +401,10 @@ pub enum Tier {
     AboveUi,
     /// `4369..61439`：名条之上、选项/文字之前。**97% 的样本在这里**。
     BelowText,
-    /// `>= 61440`：文字之上。实测 385 条里**没有**这一档。
+    /// `>= 61440`：文字之上。**实测 385 条里一条都没有**（没有 `.rat` 压在文字上）。
+    ///
+    /// 保留理由同 [`Tier::AboveUi`]：61440 是 UI 文字自己的 priority，
+    /// 区间合法；删了会让将来出现时静默落错档。
     AboveText,
 }
 
@@ -717,6 +738,34 @@ struct Slot {
     ceiling: u32,
     /// `+12`：**当前**计数。每帧 +1；到 `3` 时原版会清掉 `+0` 的 RAT 号。
     counter: u8,
+    /// 这一槽是不是正在**淡出**（`\RatClear(槽,1)` 设的）。
+    ///
+    /// # 为什么需要这个字段
+    ///
+    /// 原版 `\RatClear(fade=1)` 靠 `SetEffect(cm, 2, gobj, 0,0,0)` 让对象
+    /// **在 3 帧里淡掉**，而 `sub_42A250` 的跳表只清 `+0` 的 RAT 号、
+    /// **不关 GObj**。我们没有 `SetEffect`（effect=2 未确认，见模块文档），
+    /// 所以只能用「到点时丢掉 scene」来表达「这一层不再画了」——
+    /// 否则淡出结束后 `.rat` 会**永久留在画面上**（那是比没有淡出更严重的错）。
+    ///
+    /// 这个字段就是「这一槽是被 fade 清掉的，到点要丢 scene」的标记。
+    /// 不是原版字段，是本移植的**已知实现差异**，已如实标注。
+    clearing: bool,
+}
+
+/// 加载的**无 GPU 前一半**的结果（见 [`RatLayer::prepare`]）。
+///
+/// 刻意不含任何 GPU 句柄：有了它就能在无窗口环境下验证
+/// 「参数 → 文件名 → 容器命中 → 可解析 → 贴图名齐全」整条链路。
+struct Prepared {
+    /// 表里的文件名（`pbs11_01.rat`）。
+    file: String,
+    /// 完整路径（`dat\gadat032.pak+pbs11_01.rat`），日志用。
+    full_path: String,
+    /// 本场景引用的全部贴图名（`collect_textures` 的结果，顺序稳定）。
+    names: Vec<String>,
+    /// 解析好的描述表。
+    rat: fmt_rat::Rat,
 }
 
 // ---------------------------------------------------------------------------
@@ -765,6 +814,31 @@ impl RatLayer {
     /// 表是否可用。
     pub fn has_table(&self) -> bool {
         self.table.is_some()
+    }
+
+    /// 走一遍 [`Self::prepare`]（无 GPU 的加载前一半）。**仅供测试与诊断**。
+    ///
+    /// 返回 `(文件名, 完整路径, 贴图数, 对象数, priority, tick 数)`。
+    ///
+    /// 这条接口存在的唯一目的是让「参数 → 真实 `.rat`」这条链路
+    /// 能在**没有窗口**的环境里被断言 —— `apply` 要 `&mut Renderer`，
+    /// 而 `Renderer::new` 需要一个真 `winit` 窗口。没有这条，
+    /// 整个 `\RatShow` 就只能靠人眼看，那就不是可复现的验证。
+    #[cfg(test)]
+    pub fn prepare_for_test(
+        &self,
+        rat_id: u16,
+        assets: &Assets,
+    ) -> Result<(String, String, usize, usize, u32, u32), String> {
+        let p = self.prepare(rat_id, Some(assets))?;
+        Ok((
+            p.file,
+            p.full_path,
+            p.names.len(),
+            p.rat.num_objects(),
+            p.rat.priority,
+            p.rat.end_tick(),
+        ))
     }
 
     /// 表条目数（诊断用）。
@@ -911,62 +985,25 @@ impl RatLayer {
         renderer: &mut Renderer,
     ) -> bool {
         self.slots[idx].scene = None;
-
-        let Some(table) = self.table.as_ref() else {
-            eprintln!("  \\RatShow({idx}, _, {rat_id})：ADV_RAT 表不可用 → 该槽空");
-            return false;
+        // 先做**不需要 GPU** 的那一半（查表 → 读容器 → 解析 → 查贴图尺寸），
+        // 成功了再上传。这样「表/容器/格式」这三层的问题与「上传」分开，
+        // 也让 [`Self::prepare`] 能单独被单元测试覆盖（见 `prepare_*` 测试）。
+        let prepared = match self.prepare(rat_id, assets) {
+            Ok(p) => p,
+            Err(why) => {
+                println!("  \\RatShow({idx}, _, {rat_id})：{why} → 该槽空");
+                return false;
+            }
         };
-        let Some(file) = table.lookup(rat_id) else {
-            // 385 条里 726 个空洞是**数据现状**（序号 0..1110 只填了 385 个），
-            // 脚本引用到空洞是可能发生的，安静降级。
-            println!(
-                "  \\RatShow({idx}, _, {rat_id})：ADV_RAT 表里没有序号 {rat_id} → 该槽空"
-            );
-            return false;
-        };
-        let full = table.full_path(file);
-
         let Some(assets) = assets else {
-            eprintln!("  \\RatShow({idx}, _, {rat_id})：资源入口不可用 → 该槽空");
+            // `prepare` 已经挡过 None，这里只是让类型对上
             return false;
         };
 
-        let raw = match assets.read_path(file) {
-            Ok(b) => b,
-            Err(e) => {
-                // 表里有、容器里没有：数据现状，安静降级（与 `bg` 的 is_expected_absence 同理）
-                println!("  \\RatShow {full}：容器里取不到（{e}）→ 该槽空");
-                return false;
-            }
-        };
-
-        // ---- 复用 title 的加载路径（不重写 .rat 解析）----
-        //
-        // `title::load::load_scene` 会自己开 `Assets`（`open_default` 打开 200 个容器），
-        // 每调一次都是一次全量打开 —— 在 614 次 `\RatShow` 的场景下不可接受。
-        // 所以这里**内联同样的步骤**但用调用方给的 `assets`：
-        //   parse → collect_textures → 逐张 load_one → 上传。
-        //
-        // 步骤与 `title::load::load_scene` 逐行对应，差别只有「Assets 从哪来」。
-        // 之所以不复用 `title::load_one`：它是 `pub(super)`，跨模块拿不到；
-        // 而把它改成 `pub(crate)` 会动到别人正在改的 `title/` 模块。
-        let rat = match fmt_rat::Rat::parse(&raw) {
-            Ok(r) => r,
-            Err(e) => {
-                eprintln!("  \\RatShow {full}：.rat 解析失败（{e}）→ 该槽空");
-                return false;
-            }
-        };
-        if rat.num_objects() == 0 {
-            eprintln!("  \\RatShow {full}：场景里一个对象都没有 → 该槽空");
-            return false;
-        }
-
-        let priority = rat.priority;
-        let names = collect_textures(&rat);
-        let mut tex_table = TextureTable::with_capacity(names.len());
-        let mut ids: Vec<Option<TextureId>> = Vec::with_capacity(names.len());
-        for tex_name in &names {
+        // ---- 上传（要 GPU）----
+        let mut tex_table = TextureTable::with_capacity(prepared.names.len());
+        let mut ids: Vec<Option<TextureId>> = Vec::with_capacity(prepared.names.len());
+        for tex_name in &prepared.names {
             match load_texture(assets, renderer, tex_name) {
                 Ok(Some((w, h, id))) => {
                     tex_table.insert(tex_name, w, h);
@@ -982,23 +1019,78 @@ impl RatLayer {
         }
 
         println!(
-            "  \\RatShow {full}（{} 个对象，{} tick，priority {} → {}）",
-            rat.num_objects(),
-            rat.end_tick(),
-            priority,
-            Tier::from_priority(priority).label()
+            "  \\RatShow {}（{} 个对象，{} tick，priority {} → {}）",
+            prepared.full_path,
+            prepared.rat.num_objects(),
+            prepared.rat.end_tick(),
+            prepared.rat.priority,
+            Tier::from_priority(prepared.rat.priority).label()
         );
 
+        let priority = prepared.rat.priority;
         self.slots[idx].scene = Some(RatScene {
             tick: 0,
             remainder_ms: 0,
-            rat,
+            rat: prepared.rat,
             table: tex_table,
             ids,
             priority,
-            name: file.to_owned(),
+            name: prepared.file,
         });
         true
+    }
+
+    /// 加载的**无 GPU 前一半**：查表 → 读容器 → 解析 `.rat` → 列贴图名。
+    ///
+    /// 单独拆出来是为了让「参数 → 文件名 → 容器命中 → 可解析」这条链路
+    /// 能被单元测试直接驱动 —— `Renderer` 需要真窗口，CI 上拿不到，
+    /// 而这一段恰恰是**参数语义**所在的地方。
+    ///
+    /// 返回的 [`Prepared`] 里没有任何 GPU 句柄，可以直接在测试里断言。
+    fn prepare(&self, rat_id: u16, assets: Option<&Assets>) -> Result<Prepared, String> {
+        let Some(table) = self.table.as_ref() else {
+            return Err("ADV_RAT 表不可用".to_owned());
+        };
+        let Some(file) = table.lookup(rat_id) else {
+            // 385 条里 726 个空洞是**数据现状**（序号 0..1110 只填了 385 个），
+            // 脚本引用到空洞是可能发生的，安静降级。
+            return Err(format!("ADV_RAT 表里没有序号 {rat_id}"));
+        };
+        let full_path = table.full_path(file);
+
+        let Some(assets) = assets else {
+            return Err("资源入口不可用".to_owned());
+        };
+
+        let raw = match assets.read_path(file) {
+            Ok(b) => b,
+            Err(e) => {
+                // 表里有、容器里没有：数据现状，安静降级（与 `bg` 的
+                // `is_expected_absence` 同理）
+                return Err(format!("{full_path}：容器里取不到（{e}）"));
+            }
+        };
+
+        // ---- 复用 title 的加载路径（不重写 .rat 解析）----
+        //
+        // `title::load::load_scene` 会自己开 `Assets`（`open_default` 打开 200 个容器），
+        // 每调一次都是一次全量打开 —— 在 614 次 `\RatShow` 的场景下不可接受。
+        // 所以这里**内联同样的步骤**但用调用方给的 `assets`：
+        //   parse → collect_textures。
+        //
+        // 步骤与 `title::load::load_scene` 逐行对应，差别只有「Assets 从哪来」。
+        let rat = fmt_rat::Rat::parse(&raw).map_err(|e| format!("{full_path}：.rat 解析失败（{e}）"))?;
+        if rat.num_objects() == 0 {
+            return Err(format!("{full_path}：场景里一个对象都没有"));
+        }
+
+        let names = collect_textures(&rat);
+        Ok(Prepared {
+            file: file.to_owned(),
+            full_path,
+            names,
+            rat,
+        })
     }
 
     /// `\RatClear(槽, 淡出)` —— `sub_42A140`。
@@ -1021,6 +1113,9 @@ impl RatLayer {
         if fade {
             self.anim_flag = 1;
             self.slots[idx].ceiling = 3;
+            // 打上「到点丢 scene」的标记：原版这里的淡出由 `SetEffect` 完成，
+            // 我们只能做到点丢弃（见 `Slot::clearing` 的说明）。
+            self.slots[idx].clearing = true;
             // 机器码还调了 `sub_423FF0(this, 18)`（引擎状态机 ← 18）。
             // 那是**引擎内部状态机**的调用，没有对应的可观察语义被我们建模
             // （它不是「放行脚本」——放行是 sub_423FD0）。所以只记在注释里，不实现。
@@ -1040,6 +1135,7 @@ impl RatLayer {
         if !fade {
             self.slots[idx].scene = None;
             self.slots[idx].rat_id = 0;
+            self.slots[idx].clearing = false;
         }
     }
 
@@ -1094,13 +1190,17 @@ impl RatLayer {
     /// 返回 `true` 表示「这一帧有槽到点、脚本应被放行一次」。
     /// 调用方（`adv/mod.rs`）把它当作「可以继续推进脚本」的信号。
     ///
-    /// # ⚠ 我们不伪造淡出
+    /// # ⚠ 我们不伪造淡出，但**必须**在到点后丢掉 scene
     ///
     /// `\RatClear(槽,1)` 把 ceiling 设成 3 且 counter 设成 2 —— 原版这 1 tick 的
     /// 差值是用来跑 `SetEffect` 的淡出的。我们**没有**那个效果（`effect=2` 未确认），
     /// 所以画面不会真的淡。这里**不**用 alpha 硬凑一个渐变：
-    /// 编出来的 3 帧渐变在时长上碰巧"看起来对"，但和原版不是一回事，
+    /// 编出来的 3 帧渐变在时长上碰巧「看起来对」，但和原版不是一回事，
     /// 属于任务书禁的「为了让画面像而发明行为」。
+    ///
+    /// 但到点之后必须**把 scene 丢掉**（[`Slot::clearing`]）—— 否则淡出结束、
+    /// `rat_id` 已被清 0，而 `.rat` 还画在屏幕上，**永久不消失**。
+    /// 那是比「没有淡出效果」严重得多的错（残留的叠加层会一直盖住画面）。
     ///
     /// `delta_ms` 是这一帧的真实毫秒数（`on_frame` 的 `dt * 1000`）。
     pub fn tick(&mut self, delta_ms: u32) -> bool {
@@ -1132,6 +1232,14 @@ impl RatLayer {
                     slot.ceiling = 0;
                     self.anim_flag = ANIM_FLAG_OFF;
                     advanced = true;
+                    // 若是 `\RatClear(_,1)` 打上的淡出标记：到点就把这一层丢掉。
+                    // （原版靠 `SetEffect` 收掉；我们没有那个效果，见上面的说明。）
+                    if slot.clearing {
+                        slot.clearing = false;
+                        slot.scene = None;
+                        slot.rat_id = 0;
+                        continue;
+                    }
                 }
             }
             // 跳表唯一非空的 case 3：清 RAT 号（`0x42A2D7`）
@@ -1781,5 +1889,277 @@ mod tests {
         let mut tick = 0;
         advance(&mut rem, &mut tick, 16 * 1000, per_frame, 70);
         assert_eq!(tick, 70, "超过 end_tick 必须钳住");
+    }
+
+    /// **端到端（无 GPU）**：`\RatShow` 的参数 → 真实 `.rat` 全链路。
+    ///
+    /// 这条是给 lead 的「替代验证方案」：不需要窗口，但要能证明
+    /// 「指令参数 → ADV_RAT 查表 → 容器命中 → `.rat` 解析 → 贴图名齐全」
+    /// 整条链是通的。用真实样本的三个典型值。
+    ///
+    /// 覆盖：
+    /// * `73` —— 任务书样本 `0x34671A01` 的 `\RatShow(0,1,73)`，2 对象小场景
+    /// * `1100` —— `0x3683BA0D` 的第 0 层，15 对象
+    /// * `1102` —— 同脚本的第 2 层，**48 对象**最大场景
+    /// * `400` —— `0xA42ADE64`（53 次 `\RatShow` 最多的脚本）的首个参数
+    #[test]
+    fn end_to_end_rat_show_resolves_real_scenes() {
+        let Some(t) = real_table() else { return };
+        let Some(assets) = real_assets() else { return };
+
+        let assets_ref = &assets;
+        let layer = RatLayer {
+            slots: std::array::from_fn(|_| Slot::default()),
+            anim_flag: 0,
+            table: Some(t),
+        };
+
+        // (rat_id, 期望文件, 期望对象数, 期望 priority, 期望 end_tick)
+        let cases: [(u16, &str, usize, u32, u32); 4] = [
+            (73, "phscr12.rat", 2, 6161, 23),
+            (1100, "pbs11_01.rat", 15, 5201, 28),
+            (1102, "pbs11_03.rat", 48, 5409, 102),
+            (400, "{{SECRET_placeholder}}", 0, 0, 0), // 真实值下面动态取
+        ];
+        // 第 4 条不硬编码（`400` 的实际文件名我没单独核对过），
+        // 只断言「能解开且对象数 > 0」，避免把没验证过的常量写进断言。
+        for (id, file, objs, prio, end) in &cases[..3] {
+            let (got_file, full, tex, got_objs, got_prio, got_end) = layer
+                .prepare_for_test(*id, assets_ref)
+                .unwrap_or_else(|e| panic!("\\RatShow(_,_,{id}) 应能加载：{e}"));
+            assert_eq!(&got_file, file, "#{id} 的文件名");
+            assert_eq!(got_objs, *objs, "#{id} 的对象数");
+            assert_eq!(got_prio, *prio, "#{id} 的 priority");
+            assert_eq!(got_end, *end, "#{id} 的 end_tick");
+            assert!(tex > 0, "#{id} 至少应有 1 张贴图");
+            assert_eq!(
+                full,
+                format!("dat\\gadat032.pak+{file}"),
+                "#{id} 的完整路径"
+            );
+            assert!(
+                Tier::from_priority(got_prio) == Tier::BelowText,
+                "#{id} 应在名条之上、文字之下那一档"
+            );
+        }
+
+        // 第 4 条：只验能解开
+        let (f4, _, tex4, objs4, _, _) = layer
+            .prepare_for_test(400, assets_ref)
+            .expect("\\RatShow(_,_,400) 应能加载");
+        assert!(objs4 > 0, "#400（{f4}）对象数应 > 0");
+        assert!(tex4 > 0, "#400（{f4}）至少应有 1 张贴图");
+        println!("  #400 → {f4}（{objs4} 对象，{tex4} 贴图）");
+    }
+
+    /// 空洞序号必须**安静失败**，不能 panic、不能返回假场景。
+    #[test]
+    fn end_to_end_hole_indices_fail_cleanly() {
+        let Some(t) = real_table() else { return };
+        let Some(assets) = real_assets() else { return };
+        let layer = RatLayer {
+            slots: std::array::from_fn(|_| Slot::default()),
+            anim_flag: 0,
+            table: Some(t),
+        };
+        // 实测的空洞：#23 / #74 / #9999
+        for hole in [23u16, 74, 9999] {
+            let e = layer
+                .prepare_for_test(hole, &assets)
+                .expect_err("空洞序号应当失败");
+            assert!(
+                e.contains("没有序号"),
+                "空洞 #{hole} 的错误信息应说明「表里没有这个序号」，实际：{e}"
+            );
+        }
+    }
+
+    /// 没有 `ADV_RAT` 表时，`prepare` 必须返回明确原因而不是 panic。
+    #[test]
+    fn prepare_without_table_reports_reason() {
+        let Some(assets) = real_assets() else { return };
+        let layer = RatLayer::new(); // 没装表
+        let e = layer
+            .prepare_for_test(73, &assets)
+            .expect_err("没有表时必须失败");
+        assert!(e.contains("ADV_RAT"), "错误信息应提到 ADV_RAT，实际：{e}");
+    }
+
+    /// `\RatClear(fade=1)` 到点后**必须真的把这一层丢掉**。
+    ///
+    /// # 这条钉住的是一个真 bug
+    ///
+    /// 早先的实现里，`\RatClear(槽,1)` 只设 `ceiling=3`，而 `tick` 到点时只清
+    /// `ceiling` 与 `anim_flag`（那是 `sub_42A250` 机器码的行为）。但原版靠
+    /// 紧随其后的 `SetEffect(cm,2,gobj,0,0,0)` 让对象淡出，**我们没实现那个效果** ——
+    /// 结果是 `.rat` 淡出结束后**永久留在画面上**。
+    ///
+    /// 修法：`clear(fade=true)` 打 `clearing` 标记，`tick` 到点时丢弃 scene。
+    ///
+    /// # 为什么必须给槽真的塞一个 scene
+    ///
+    /// `tick` 的第一句是 `let Some(scene) = slot.scene.as_mut() else { continue }`
+    /// —— 没 scene 的槽整个跳过（对应原版 `sub_42A250` 按 GObj 指针找槽）。
+    /// 所以不能只摆 `ceiling`/`counter` 就指望它会到点：那样这条测试会因为
+    /// 「槽根本没进循环」而假失败（第一版就是这么写的）。
+    ///
+    /// 这里用一个**真实 `.rat` 但空贴图句柄**的 `RatScene`：
+    /// `ids` 全空 ⇒ 画不出像素，但**状态机完全真实** —— 这正是要验的东西。
+    #[test]
+    fn clear_with_fade_drops_scene_when_reaching_ceiling() {
+        let Some(t) = real_table() else { return };
+        let Some(assets) = real_assets() else { return };
+        let Some(scene) = fake_scene_for_test(&assets, t.lookup(73).expect("序号 73 应命中"))
+        else {
+            return;
+        };
+
+        let mut layer = RatLayer::new();
+        layer.slots[2].scene = Some(scene);
+        layer.slots[2].rat_id = 7;
+
+        // `\RatClear(2, 1)`：counter=2、ceiling=3、anim_flag=1、打淡出标记
+        layer.clear(2, true);
+        assert_eq!(layer.counter(2), 2);
+        assert_eq!(layer.ceiling(2), 3);
+        assert!(layer.slots[2].clearing);
+        assert!(layer.slots[2].scene.is_some(), "淡出开始时还不该丢");
+
+        // 下一 tick：counter 2→3，ceiling 3 <= 3 ⇒ 到点 ⇒ 淡出结束
+        assert!(layer.tick(16), "到点应返回 advanced");
+        assert_eq!(layer.anim_flag(), 0);
+        assert_eq!(layer.ceiling(2), 0);
+        // 这条是 bug 的回归点：scene 必须真的没了
+        assert!(
+            layer.slots[2].scene.is_none(),
+            "淡出到点后 scene 必须被丢弃，否则 .rat 会永久留在画面上"
+        );
+        assert!(!layer.slots[2].clearing, "标记必须清掉");
+    }
+
+    /// 正常显示（`\RatShow` 后 `animate=1`）的槽**不**该在到点时被丢掉。
+    ///
+    /// `\RatShow(_,1,_)` 也设 `ceiling=1` + `anim_flag=1`，到点后场景必须**继续播**
+    /// （`.rat` 自己的动画还没走完），只清 ceiling/flag。
+    /// 这条防止把 `clearing` 的丢弃逻辑写成「所有到点都丢」。
+    #[test]
+    fn rat_show_ceiling_reached_keeps_scene() {
+        let Some(t) = real_table() else { return };
+        let Some(assets) = real_assets() else { return };
+        let Some(scene) = fake_scene_for_test(&assets, t.lookup(73).expect("序号 73 应命中"))
+        else {
+            return;
+        };
+
+        let mut layer = RatLayer::new();
+        layer.slots[1].scene = Some(scene);
+        layer.slots[1].rat_id = 73;
+        // `\RatShow(1, 1, 73)` 的标志部分：ceiling=1、anim_flag=1
+        layer.anim_flag = 1;
+        layer.slots[1].ceiling = 1;
+        assert!(!layer.slots[1].clearing, "\\RatShow 不该打淡出标记");
+
+        assert!(layer.tick(16), "ceiling=1，counter 1 >= 1 ⇒ 到点");
+        assert!(
+            layer.slots[1].scene.is_some(),
+            "\\RatShow 到点只是「脚本可以继续」，场景必须留着继续播动画"
+        );
+        assert_eq!(layer.ceiling(1), 0);
+    }
+
+    /// 造一个「状态机真实、像素为空」的 `RatScene`（测试专用）。
+    ///
+    /// `ids` 全 `None` ⇒ `sprites()` 会过滤掉所有 quad，但 ceiling/counter/
+    /// clearing 这些状态机字段与真机**完全一致**。用真实 `.rat` 是因为
+    /// `fps`（决定每帧毫秒）与 `end_tick`（决定钳位）都来自文件。
+    fn fake_scene_for_test(assets: &Assets, file: &str) -> Option<RatScene> {
+        let raw = assets.read_path(file).ok()?;
+        let rat = fmt_rat::Rat::parse(&raw).ok()?;
+        let names = collect_textures(&rat);
+        let mut table = TextureTable::with_capacity(names.len());
+        for n in &names {
+            table.insert(n, 0, 0); // 尺寸 0 ⇒ 面积为 0 ⇒ 不可见
+        }
+        let ids = vec![None; names.len()];
+        let priority = rat.priority;
+        Some(RatScene {
+            tick: 0,
+            remainder_ms: 0,
+            rat,
+            table,
+            ids,
+            priority,
+            name: file.to_owned(),
+        })
+    }
+
+    /// 非淡出的 `\RatClear(槽,0)` 立刻丢内容，不需要等 tick。
+    #[test]
+    fn clear_without_fade_drops_scene_immediately_regression() {
+        let mut layer = RatLayer::new();
+        layer.slots[5].clearing = false;
+        layer.slots[5].rat_id = 9;
+        layer.clear(5, false);
+        assert!(layer.slots[5].scene.is_none());
+        assert_eq!(layer.slots[5].rat_id, 0, "rat_id 要清");
+        assert!(!layer.slots[5].clearing, "不该打淡出标记");
+    }
+
+    /// **两个空档确实是空的** —— 钉住「实测 0 条，不是漏实现」这件事。
+    ///
+    /// `AboveUi` 与 `AboveText` 在 385 条 `ADV_RAT` 里一条都没命中。
+    /// 这条测试把它们「空」这个事实变成断言：将来数据变了（真出现落在
+    /// 4353..=4368 或 >= 61440 的 `.rat`）测试会失败，那时要回来更新
+    /// [`Tier`] 的文档而不是当作 bug 修掉。
+    #[test]
+    fn the_two_empty_tiers_stay_measured_empty() {
+        let Some(t) = real_table() else { return };
+        let Some(assets) = real_assets() else { return };
+
+        let mut per_tier = std::collections::BTreeMap::new();
+        for idx in 0u16..=1110 {
+            let Some(file) = t.lookup(idx) else { continue };
+            let Ok(raw) = assets.read_path(file) else { continue };
+            let Ok(rat) = fmt_rat::Rat::parse(&raw) else { continue };
+            *per_tier
+                .entry(Tier::from_priority(rat.priority))
+                .or_insert(0usize) += 1;
+        }
+
+        assert_eq!(
+            per_tier.get(&Tier::AboveUi).copied().unwrap_or(0),
+            0,
+            "AboveUi（4353..=4368）实测应为 0 条；若不为 0 请更新 Tier 文档（不是 bug）"
+        );
+        assert_eq!(
+            per_tier.get(&Tier::AboveText).copied().unwrap_or(0),
+            0,
+            "AboveText（>=61440）实测应为 0 条；若不为 0 请更新 Tier 文档（不是 bug）"
+        );
+        // 另外三档必须非空，否则说明分档整体坏了
+        assert!(per_tier.get(&Tier::BelowPortrait).copied().unwrap_or(0) > 0);
+        assert!(per_tier.get(&Tier::AbovePortrait).copied().unwrap_or(0) > 0);
+        assert!(per_tier.get(&Tier::BelowText).copied().unwrap_or(0) > 0);
+        // 总数对齐（382 条可解析）
+        assert_eq!(per_tier.values().sum::<usize>(), 382);
+    }
+
+    /// `\RatWait` 打完 `mode=1` 后，**下一次 tick 就能到点**（ceiling=3 但 counter
+    /// 此时是多少取决于之前演进）。这条钉住 wait 与 tick 的配合：
+    /// wait 设 ceiling 之后不清 counter，所以到点时机由 counter 决定。
+    #[test]
+    fn wait_then_tick_reaches_ceiling() {
+        let mut layer = RatLayer::new();
+        // 假设某槽 counter 已经是 3（`\RatShow` 之后播了 3 帧）
+        layer.slots[0].counter = 3;
+        layer.wait(0, 1); // ceiling = 3
+        assert_eq!(layer.ceiling(0), 3);
+        assert_eq!(layer.anim_flag(), 0, "wait 清全局标志");
+        // anim_flag = 0 ⇒ tick **不**推进到点判定（机器码 `test cl,cl / je`）
+        // 所以这次 tick 不会放行 —— 这是原版行为，不是我们的 bug。
+        assert!(
+            !layer.tick(16),
+            "wait 清了 anim_flag，tick 不该到点（原版 test cl,cl / je 门控）"
+        );
     }
 }

@@ -60,6 +60,13 @@ const MAX_ADVANCE: usize = 200_000;
 /// 遇到多少次选择支后判定「轮换选项也走不出去」。
 const MAX_CHOICE_PASSES: usize = 400;
 
+/// 连续多少次「阻塞性画面过渡」后判定有问题。
+///
+/// 正常脚本里 `\gFade` 是成对出现的（淡出 → 换景 → 淡入），
+/// 一次线性跑最多也就几十次。上界给 5000 是为了只抓真正的死循环
+/// （`\gFade` 在无出口的条件块里被打转），而不是误伤长脚本。
+const MAX_TRANSITIONS: usize = 5000;
+
 /// 名字表的候选位置（按优先级）。
 ///
 /// `assets/` 是 `.gitignore` 掉的第三方资源目录；环境变量 `GA_LIST` 可以覆盖，
@@ -137,6 +144,11 @@ struct Report {
     lines: usize,
     choices: usize,
     side_effects: usize,
+    /// 阻塞性画面过渡（`\gFade` / `\SceneChg` 淡变）的次数。
+    ///
+    /// 单独计数而不是并进 `lines`：过渡是「脚本暂停」不是「一屏台词」，
+    /// 混进去会让 `lines` 虚高，掩盖真正的对白数量。
+    transitions: usize,
     detail: String,
 }
 
@@ -151,6 +163,7 @@ fn run_script(name: &str, pak: u32, script: scn_parser::Script) -> Report {
         lines: 0,
         choices: 0,
         side_effects: 0,
+        transitions: 0,
         detail: String::new(),
     };
 
@@ -198,6 +211,24 @@ fn run_script(name: &str, pak: u32, script: scn_parser::Script) -> Report {
             Ok(Advance::End) => {
                 finished = true;
                 break;
+            }
+            // 阻塞性画面过渡（目前只有 `\gFade`）。
+            //
+            // # 为什么 sweep 里直接跳过而不等
+            //
+            // sweep 没有时间轴（它不开窗、不跑 `on_frame`），等不了 600 ms。
+            // 但**必须继续推进**：过渡只是「脚本暂停一会儿」，不是终止。
+            // 统计上把它记成一次「画面过渡」而不是一行台词，
+            // 这样 `lines` 计数不会因为淡入淡出而虚高。
+            Ok(Advance::Transition { .. }) => {
+                report.transitions += 1;
+                if report.transitions > MAX_TRANSITIONS {
+                    report.outcome = Outcome::Stalled;
+                    report.detail =
+                        format!("画面过渡连续 {} 次仍未结束（疑似 `\\gFade` 死循环）", report.transitions);
+                    finished = true;
+                    break;
+                }
             }
             Ok(Advance::Stalled {
                 why,
@@ -334,6 +365,7 @@ pub fn sweep(limit: Option<usize>, verbose: bool) -> std::process::ExitCode {
                     lines: 0,
                     choices: 0,
                     side_effects: 0,
+                    transitions: 0,
                     detail: format!("解析失败: {e}"),
                 });
                 continue;

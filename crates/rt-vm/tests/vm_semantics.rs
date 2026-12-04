@@ -674,10 +674,14 @@ fn raw_statement_produces_unknown_and_does_not_panic() {
 
 #[test]
 fn known_but_unmapped_command_becomes_other_not_unknown() {
-    // `\SceneChg` 是已知指令但没有专用动作 ⇒ Other（不算 Unknown）
+    // 找一个**仍然**没有专用动作的已知指令来验证 Other 通道。
+    //
+    // ⚠ 这里原来用的是 `\SceneChg`，它现在已经是 `Action::SceneChg` 了。
+    // 换成 `\FontColor`：它在 `KNOWN_COMMANDS` 里（`docs/08` 有），
+    // 但没有任何 crate 消费它的颜色值，所以仍然走 Other。
     let mut vm = vm_of(
         "IDS0001:{\r\n\
-         \\SceneChg(3,5,0,0,0,0,0)\r\n\
+         \\FontColor(2)\r\n\
          @1(\r\n之后\r\n@@)\r\n\
          \\Exit(0)\r\n\
          }/\r\n",
@@ -685,8 +689,8 @@ fn known_but_unmapped_command_becomes_other_not_unknown() {
     vm.start("IDS0001").unwrap();
     match vm.step().unwrap() {
         Action::Other { name, args } => {
-            assert_eq!(name, "SCENECHG");
-            assert_eq!(args.len(), 7);
+            assert_eq!(name, "FONTCOLOR");
+            assert_eq!(args.len(), 1);
         }
         other => panic!("应当是 Other，实际 {other:?}"),
     }
@@ -996,4 +1000,343 @@ fn advancing_to_next_scene_in_same_file() {
     let acts = run_all(&mut vm);
     assert_eq!(dialogues(&acts), vec![vec!["第二个".to_string()]]);
     assert_eq!(vm.stats().scene_advances, 1);
+}
+
+// ----------------------------------------------------------------------
+// 画面变换指令（A 组：`\SceneChg` / `\gFade` / `\gCut` / `\gFlash` /
+//                `\gShakeStart` / `\gShakeOff`）
+//
+// 每个指令一测，**参数用真实语料里的形状**（`docs/48abc` §1 的样本），
+// 而不是随手编的数：参数形状错了，解析器/VM 的边界就测不到位。
+//
+// 这一组的共同约定：VM 只做「脚本原值 → 动作」的转写，
+// 颜色表、钳制、坐标换算全部留给表现层。所以断言的是**原值**。
+// ----------------------------------------------------------------------
+
+#[test]
+fn scene_chg_parses_seven_positional_args() {
+    // 语料里 891/1306 次是 `\SceneChg(3,BG,0,0,0,0,0)` 这种「瞬切 + 清立绘」。
+    let mut vm = vm_of(
+        "IDS0001:{\r\n\
+         \\SceneChg(3,5,0,0,0,0,0)\r\n\
+         \\Exit(0)\r\n\
+         }/\r\n",
+    );
+    vm.start("IDS0001").unwrap();
+    match vm.step().unwrap() {
+        Action::SceneChg {
+            transition,
+            bg,
+            x,
+            y,
+            slots,
+        } => {
+            assert_eq!(transition, 3);
+            assert_eq!(bg, 5);
+            assert_eq!((x, y), (0, 0));
+            // **全 0 = 清空三槽**，不是「沿用上一组」。这条语义几乎影响
+            // 每一次换背景（1283/1306 次全 0），所以断言写死在这里。
+            assert_eq!(slots, [0, 0, 0]);
+        }
+        other => panic!("应当是 SceneChg，实际 {other:?}"),
+    }
+    // 它不是跨文件跳转，不该污染 `scene_changes` 统计
+    assert_eq!(vm.stats().unknowns, 0);
+
+    // 带非零立绘槽的形状（语料 23 次）
+    let mut vm = vm_of(
+        "IDS0001:{\r\n\
+         \\SceneChg(1,120,0,0,7,8,9)\r\n\
+         \\Exit(0)\r\n\
+         }/\r\n",
+    );
+    vm.start("IDS0001").unwrap();
+    assert_eq!(
+        vm.step().unwrap(),
+        Action::SceneChg {
+            transition: 1,
+            bg: 120,
+            x: 0,
+            y: 0,
+            slots: [7, 8, 9],
+        }
+    );
+}
+
+#[test]
+fn scene_chg_and_scene_change_are_different_actions() {
+    // `\SceneChg`（演出）与 `->IDSxxxx`（跨文件跳转）在脚本里长得很像，
+    // 但语义完全不同。用同一份脚本同时产出两者，钉住它们不串。
+    let mut vm = vm_of(
+        "IDS0001:{\r\n\
+         \\SceneChg(3,5,0,0,0,0,0)\r\n\
+         >0100->IDS0003\r\n\
+         }/\r\n",
+    );
+    vm.start("IDS0001").unwrap();
+    let acts = run_all(&mut vm);
+    assert!(
+        matches!(acts.first(), Some(Action::SceneChg { .. })),
+        "第一条应是 SceneChg，实际 {:?}",
+        acts.first()
+    );
+    assert!(
+        acts.iter()
+            .any(|a| matches!(a, Action::SceneChange { target, .. } if target == "IDS0003")),
+        "跨文件跳转应当仍然是 SceneChange：{acts:?}"
+    );
+}
+
+#[test]
+fn g_fade_out_and_in_keep_their_own_parameter_meaning() {
+    // 淡出：`\gFade(0, 颜色, 秒)` —— 颜色**有效**。
+    let mut vm = vm_of(
+        "IDS0001:{\r\n\
+         \\gFade(0,2,1.0)\r\n\
+         \\Exit(0)\r\n\
+         }/\r\n",
+    );
+    vm.start("IDS0001").unwrap();
+    assert_eq!(
+        vm.step().unwrap(),
+        Action::GFade {
+            fade_in: false,
+            color: 2,
+            ms: 1000,
+        }
+    );
+
+    // 淡入：`\gFade(1, 颜色, 秒)` —— 颜色**被丢**（引擎写死 0 = 黑），
+    // 但字段里保留脚本原值，因为「丢了什么」这件事本身是信息。
+    let mut vm = vm_of(
+        "IDS0001:{\r\n\
+         \\gFade(1,5,2.0)\r\n\
+         \\Exit(0)\r\n\
+         }/\r\n",
+    );
+    vm.start("IDS0001").unwrap();
+    assert_eq!(
+        vm.step().unwrap(),
+        Action::GFade {
+            fade_in: true,
+            color: 5,
+            ms: 2000,
+        }
+    );
+}
+
+#[test]
+fn g_fade_treats_any_nonzero_direction_as_fade_in() {
+    // handler `sub_41F520` 是 `if (v2) ... return v2;`，不是 `== 1`。
+    // 按 `== 1` 判会把 `\gFade(2,...)` 静默当成淡出（并且不阻塞）。
+    let mut vm = vm_of(
+        "IDS0001:{\r\n\
+         \\gFade(2,0,0.5)\r\n\
+         \\Exit(0)\r\n\
+         }/\r\n",
+    );
+    vm.start("IDS0001").unwrap();
+    match vm.step().unwrap() {
+        Action::GFade { fade_in, ms, .. } => {
+            assert!(fade_in, "非 0 方向必须走淡入分支");
+            assert_eq!(ms, 500);
+        }
+        other => panic!("应当是 GFade，实际 {other:?}"),
+    }
+}
+
+#[test]
+fn g_fade_is_blocking_but_g_cut_is_not() {
+    // 这是任务书点名的语义差别，用 `is_blocking()` 钉住。
+    //
+    // `\gFade`：handler 返回 5/6 ⇒ `sub_421D00` 本帧不再取指 ⇒ 阻塞。
+    // `\gCut` ：handler 返回 8，但 `sub_429930` 内部 `return 0`
+    //           ⇒ 同一帧继续往下跑 ⇒ **不阻塞**。
+    let mut vm = vm_of(
+        "IDS0001:{\r\n\
+         \\gFade(0,0,1.0)\r\n\
+         \\gCut(1)\r\n\
+         \\Exit(0)\r\n\
+         }/\r\n",
+    );
+    vm.start("IDS0001").unwrap();
+    let acts = run_all(&mut vm);
+    let fade = acts
+        .iter()
+        .find(|a| matches!(a, Action::GFade { .. }))
+        .expect("应当有 GFade");
+    let cut = acts
+        .iter()
+        .find(|a| matches!(a, Action::GCut { .. }))
+        .expect("应当有 GCut");
+    assert!(fade.is_blocking(), "\\gFade 必须阻塞");
+    assert!(!cut.is_blocking(), "\\gCut 不许阻塞");
+}
+
+#[test]
+fn g_cut_keeps_raw_mode_without_normalizing() {
+    // 语料里 1（显示名条）/ 0 / 2（隐藏）都有。
+    // `0` 与 `2` 在全部已知读取点上等价，但**没有任何 `== 2` 分支**
+    // 只是「没找到」而不是「不存在」，所以不折叠成布尔。
+    for mode in [0i32, 1, 2] {
+        let src = format!("IDS0001:{{\r\n\\gCut({mode})\r\n\\Exit(0)\r\n}}/\r\n");
+        let mut vm = vm_of(&src);
+        vm.start("IDS0001").unwrap();
+        assert_eq!(
+            vm.step().unwrap(),
+            Action::GCut { mode },
+            "\\gCut({mode}) 必须原样保留档位"
+        );
+    }
+    // 只有 1 个参数：多写的参数原版无视（handler 只解析 1 个），这里同样不读。
+    let mut vm = vm_of(
+        "IDS0001:{\r\n\
+         \\gCut(1,99)\r\n\
+         \\Exit(0)\r\n\
+         }/\r\n",
+    );
+    vm.start("IDS0001").unwrap();
+    assert_eq!(vm.step().unwrap(), Action::GCut { mode: 1 });
+}
+
+#[test]
+fn g_flash_parses_color_and_count_and_keeps_unused_arg2() {
+    // 语料标准形状：`\gFlash(1,1,1)`（64 次），1 = 白。
+    let mut vm = vm_of(
+        "IDS0001:{\r\n\
+         \\gFlash(1,1,1)\r\n\
+         \\Exit(0)\r\n\
+         }/\r\n",
+    );
+    vm.start("IDS0001").unwrap();
+    assert_eq!(
+        vm.step().unwrap(),
+        Action::GFlash {
+            color: 1,
+            count: 1,
+            arg2: Some(1),
+        }
+    );
+
+    // 多次闪：`count` 是闪烁次数（每次 100 ms）。
+    let mut vm = vm_of(
+        "IDS0001:{\r\n\
+         \\gFlash(1,3,0)\r\n\
+         \\Exit(0)\r\n\
+         }/\r\n",
+    );
+    vm.start("IDS0001").unwrap();
+    match vm.step().unwrap() {
+        Action::GFlash { color, count, arg2 } => {
+            assert_eq!((color, count), (1, 3));
+            assert_eq!(arg2, Some(0));
+        }
+        other => panic!("应当是 GFlash，实际 {other:?}"),
+    }
+}
+
+#[test]
+fn g_shake_start_keeps_raw_amplitude_and_period() {
+    // 语料标准形状：`\gShakeStart(32,32,0,0.5)`（12 次）。
+    //
+    // VM 层**不做** `max(_,2)` / `max(100×,50)` 钳制 —— 那是表现层的事。
+    // 这里断言的就是脚本原值，钳制由 effects 层负责并有自己的测试。
+    let mut vm = vm_of(
+        "IDS0001:{\r\n\
+         \\gShakeStart(32,32,0,0.5)\r\n\
+         \\Exit(0)\r\n\
+         }/\r\n",
+    );
+    vm.start("IDS0001").unwrap();
+    assert_eq!(
+        vm.step().unwrap(),
+        Action::GShakeStart {
+            amp_x: 32,
+            amp_y: 32,
+            period: 0,
+            // handler 存 `int(atof(0.5) × 10)` = 5
+            arg3_x10: Some(5),
+        }
+    );
+
+    // `0.9` 走的是 int 解析器，小数部分被丢 ⇒ period 实际 0（⇒ 50 ms）。
+    let mut vm = vm_of(
+        "IDS0001:{\r\n\
+         \\gShakeStart(12,12,0.9,0.1)\r\n\
+         \\Exit(0)\r\n\
+         }/\r\n",
+    );
+    vm.start("IDS0001").unwrap();
+    match vm.step().unwrap() {
+        Action::GShakeStart {
+            amp_x,
+            amp_y,
+            period,
+            arg3_x10,
+        } => {
+            assert_eq!((amp_x, amp_y), (12, 12));
+            // 语料里的 `0.9`：解析器按 int 截断（`sub_41DEF0`），所以是 0
+            assert_eq!(period, 0, "`0.9` 被 int 解析器截断成 0");
+            assert_eq!(arg3_x10, Some(1), "`0.1 × 10` = 1");
+        }
+        other => panic!("应当是 GShakeStart，实际 {other:?}"),
+    }
+}
+
+#[test]
+fn g_shake_off_takes_no_args_and_starts_no_shake() {
+    // 0 个参数、连 handler 都没有（`sub_420A00` 的 `case 3: return 4;`）。
+    let mut vm = vm_of(
+        "IDS0001:{\r\n\
+         \\gShakeOff()\r\n\
+         \\Exit(0)\r\n\
+         }/\r\n",
+    );
+    vm.start("IDS0001").unwrap();
+    assert_eq!(vm.step().unwrap(), Action::GShakeOff);
+
+    // 脚本多写参数也不能让它变成别的动作 —— 原版根本不解析。
+    let mut vm = vm_of(
+        "IDS0001:{\r\n\
+         \\gShakeOff(7)\r\n\
+         \\Exit(0)\r\n\
+         }/\r\n",
+    );
+    vm.start("IDS0001").unwrap();
+    assert_eq!(vm.step().unwrap(), Action::GShakeOff);
+}
+
+#[test]
+fn visual_commands_do_not_fall_into_other() {
+    // 回归钉子：这 6 条指令曾经**全部**掉进 `Action::Other`（那时 `Action`
+    // 只有 12 个变体），被静默丢弃 —— 于是「换背景不换立绘」「淡入淡出没反应」
+    // 这类问题永远查不出来。现在它们必须各自产出专用动作。
+    let mut vm = vm_of(
+        "IDS0001:{\r\n\
+         \\SceneChg(3,5,0,0,0,0,0)\r\n\
+         \\gFade(0,0,1.0)\r\n\
+         \\gCut(1)\r\n\
+         \\gFlash(1,1,1)\r\n\
+         \\gShakeStart(32,32,0,0.5)\r\n\
+         \\gShakeOff()\r\n\
+         \\Exit(0)\r\n\
+         }/\r\n",
+    );
+    vm.start("IDS0001").unwrap();
+    let acts = run_all(&mut vm);
+    let kinds: Vec<&str> = acts.iter().map(Action::kind).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            "SceneChg",
+            "GFade",
+            "GCut",
+            "GFlash",
+            "GShakeStart",
+            "GShakeOff",
+            "Exit"
+        ],
+        "六条画面指令必须各自成为专用动作，不许退化成 Other"
+    );
+    assert_eq!(vm.stats().others, 0, "不该有任何一条落到 Other");
 }

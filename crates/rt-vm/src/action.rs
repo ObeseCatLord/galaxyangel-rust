@@ -132,6 +132,178 @@ pub enum Action {
         target: String,
     },
 
+    /// 换背景：`\SceneChg(过渡种类, BG号, BG X, BG Y, 立绘槽0, 立绘槽1, 立绘槽2)`。
+    ///
+    /// ⚠ **与 [`Action::SceneChange`] 不是一回事**：那个是 `->IDSyyyy` 的跨文件
+    /// 跳转；这个纯数字实参的 `\SceneChg` 是**演出指令**（handler `sub_41F460`，
+    /// 返回状态码 1，见 `docs/48abc` §1.1）。
+    ///
+    /// # 为什么字段全是 `i32` 而不是「过渡枚举 + `u32` 背景号」
+    ///
+    /// 过渡种类实测只有 `1`（415 次）与 `3`（891 次），但代码里 `2`（白场）
+    /// 走的分支是通的、只是**语料里 0 个样本**，`>=4` 更是没测过
+    /// （`sub_424010` 的 `if (v2 && v2 <= 2)`）。提前收成枚举就等于把
+    /// 「没验证过的值」判死。同理 BG 号是 `Bg.tbl` 的键，负数没有意义，
+    /// 但「脚本写了负数该怎么办」是**表现层**的降级决定，不该由 VM 替它做。
+    SceneChg {
+        /// 过渡种类（`sub_424010`/`sub_424070` 的 `adv+532`）：
+        /// `1` = 黑场过渡，`2` = 白场过渡，`3` = 瞬切，其他 = 瞬切。
+        transition: i32,
+        /// `Bg.tbl:[BG]` 的键（`sub_424070` 的 `adv+536`）。
+        bg: i32,
+        /// 背景左上角 X（`adv+540`）。实测 1306/1306 全为 0（`docs/33` §2.3）。
+        x: i32,
+        /// 背景左上角 Y（`adv+544`）。同上。
+        y: i32,
+        /// 立绘三槽（`adv+548/552/556`）的 FACE 号，**0 = 空槽**。
+        ///
+        /// ⚠ **全 0 的含义是「清空三槽」，不是「沿用上一组」**。
+        /// 依据是机器码而不是伪 C：`0x42436E` 的 `push ecx`（`ecx = adv+548`）
+        /// 证明 `sub_4266F0` 的 `a2` 不是 NULL，而 `sub_4266F0` 在
+        /// `0x42677E` **无条件**关掉旧对象、`0x4267A9` 在值为 0 时直接跳过重画
+        /// （见 `apps/desktop/src/adv_driver.rs` 的 `parse_scene_chg_slots` 注释）。
+        ///
+        /// 实测 1283/1306 次是全 0 —— 所以这条语义几乎影响每一次换背景。
+        slots: [i32; 3],
+    },
+
+    /// 全屏色块淡变：`\gFade(方向, 颜色, atof秒)`。
+    ///
+    /// # 它是**阻塞**的
+    ///
+    /// handler `sub_41F520` 在 `arg0 != 0` 时返回 `arg0` 本身（= 1）、
+    /// 在 `arg0 == 0` 时返回 0；引擎拿到 5/6 之后跑 3/4 号子状态，
+    /// 期间 VM 主循环 `sub_421D00` 的 `case '\\'` 因为
+    /// `*(this+2820) != 1` 直接 `return 0`（**本帧不再取指**，见 `docs/48abc` §0.1）。
+    /// 所以调用方**必须等动画跑完**才能继续，不能像 `\gCut` 那样立刻往下走。
+    GFade {
+        /// `arg0 != 0` = 淡入（引擎 `sub_429C40(1, dur, 0)`），`0` = 淡出。
+        fade_in: bool,
+        /// 颜色索引 `arg1`（`sub_429C40` 的颜色表：1 白 / 2 红 / 3 蓝 / 4 绿 /
+        /// 5 品红 / 6 黄 / 7 青 / 其他 黑）。
+        ///
+        /// ⚠ **只在淡出时生效**：淡入路径 `sub_429C40(1, dur, 0)` 的第 4 参写死 0，
+        /// 而颜色表只在 `a2 == 0` 时被查 —— 淡入用的是**上一次淡出**设的颜色
+        /// （`docs/48abc` §1.1.2）。所以淡入时本字段只是「脚本写了什么」的记录。
+        color: i32,
+        /// 时长（毫秒）= `秒 × 1000`。
+        ///
+        /// 三个常数串起来正好还原：handler 存 `秒×10`、`sub_422080` 原样搬到
+        /// `adv+532/536`、引擎淡出算 `20 × (5 × 槽)` = `100 × 槽`、
+        /// 淡入算 `100 × 槽` ⇒ 两条路径都是 `秒 × 1000` ms。
+        ///
+        /// 原版还会经 `sub_427AA0` 钳制：关动画（`config[2]==0`）/ 按住 Ctrl /
+        /// 时长 `<= 1` 时变成 **1 ms**（`docs/33` §5.1）。VM 层**不做**这个钳制
+        /// —— 那是表现层读配置与按键的事。
+        ms: u32,
+    },
+
+    /// 场景名条显隐档位：`\gCut(档位)`（**只有 1 个参数**）。
+    ///
+    /// # 它到底切什么（按伪 C 逐个读出来，不按直觉）
+    ///
+    /// `sub_429930`：`adv+61772 = arg0; sub_427480(this, 1)`。
+    /// `sub_427480` 里唯一读 `adv+61772` 的地方是 `adv+61572/61576` **两个对象**：
+    ///
+    /// ```c
+    /// v22 = *(this + 61772);            // \gCut 设的档位
+    /// if ( !*(this + 61768) ) v22 = 0;  // 空格键的 UI 总开关关掉 ⇒ 视为 0
+    /// ...
+    /// if ( v22 == 1 ) v12 = a2; else v12 = 0;   // ← 只有 ==1 显示
+    /// CGMan::Show(this+36, *v10, v12);
+    /// ```
+    ///
+    /// 那两个对象就是 **`PLACE_WIN` 底框 + 名条文本对象**
+    /// （`adv+61572` = `PLACE_WIN`，见 `docs/29` 的窗口偏移表；
+    /// `adv+61576` 是 `sub_424070` 里 `CopyGObj(adv+61576)` 复制出来的名条）。
+    /// 背景与三张立绘在 `sub_427480` 里是用**它自己的实参** `a2` 开关的，
+    /// 跟 `adv+61772` 无关 —— 所以 `\gCut` **不是**「画面全黑」。
+    ///
+    /// ⇒ **`1` = 显示名条，其余（`0`/`2`/…）= 隐藏名条，且没有过渡**
+    /// （`sub_427480` 只调 `Show`，不调 `SetEffect`）。
+    ///
+    /// # 它**不阻塞**
+    ///
+    /// `sub_429930` 返回 0 ⇒ `sub_421D00` 的 `case '\\'` 走 `goto LABEL_41`，
+    /// 同一帧继续取指。与 [`Action::GFade`] 的阻塞语义相反，**不许合并实现**。
+    GCut {
+        /// `adv+61772` 的原始值（实测只有 `1`/`0`/`2`）。
+        ///
+        /// ⚠ `0` 与 `2` 在**全部已知读取点**上完全等价（`sub_427480`/`sub_42B0D0`/
+        /// `sub_42B210`/`sub_42B010`/`sub_426E40` 都只判「非 0」或「== 1」），
+        /// `seek "61772"` 全库 30 处命中里**没有任何 `== 2` 分支**。
+        /// 但「没找到」不等于「不存在」，所以原值照留，不折叠成布尔。
+        mode: i32,
+    },
+
+    /// 闪屏：`\gFlash(颜色, 次数, arg2)`（3 个 int）。
+    ///
+    /// `sub_429660`：建全屏矩形（priority `0xFFFF`）→ `SetEffect(1, 50ms)` 淡出 →
+    /// 起 50 ms 定时器 → 回调 `sub_429880` 每 tick 累加，`(tick & 1) + 1` 选
+    /// 淡出/淡入，`tick >> 1 < 次数` 才继续 ⇒ **一次闪 = 2 tick = 100 ms**
+    /// （50 ms 淡出 + 50 ms 淡入），共 `次数 × 100 ms`。
+    ///
+    /// 与 [`Action::GFade`] 共用同一个全屏矩形对象（`adv+61780`）：
+    /// 任一方开始都会 `CloseGObj` 掉旧的（`sub_429660` 开头、`sub_429C40` 里）。
+    GFlash {
+        /// 颜色索引 `arg0`（同 [`Action::GFade::color`] 的表）。
+        color: i32,
+        /// 闪几次（`adv+536`，回调里的 `v3`）。实测 1（64）/ 2（7）/ 3（1）。
+        count: i32,
+        /// `arg2`（`adv+540`）。**【未确认】原版没有任何消费点**：
+        /// `sub_429660` 只读 `adv+532`（颜色）与 `adv+536`（次数），
+        /// 全文不引用 `adv+540`；`sub_429880` 也不引用。
+        /// 保留它只是「不丢信息」，调用方应当忽略。
+        arg2: Option<i64>,
+    },
+
+    /// 开始画面震动：`\gShakeStart(振幅X, 振幅Y, 周期, atof秒)`。
+    ///
+    /// `sub_429450`：
+    /// * `adv+61748 = max(arg0, 2)`、`adv+61752 = max(arg1, 2)` —— **振幅下限 2**
+    /// * `adv+61764 = max(100 * arg2, 50)` ms —— **周期下限 50 ms**，再拿去起定时器
+    /// * `srand(time(0))` 播种
+    ///
+    /// 每个周期回调 `sub_4294E0`：
+    /// `dx = rand() % amp_x - amp_x / 2`、`dy = rand() % amp_y - amp_y / 2`，
+    /// 然后 `CGMan::Move` 背景**和三个立绘槽**（UI 不动）。
+    ///
+    /// # 为什么钳制不在这里做
+    ///
+    /// 这里交的是**脚本写下的原值**，钳制规则（`max(_, 2)` / `max(100×, 50)`）
+    /// 归表现层的 [`crate`] 消费者实现 —— VM 只做转写，和
+    /// [`Action::ShowFace`] 不做渲染决定是同一条边界。
+    GShakeStart {
+        /// `arg0`（振幅 X，原值；引擎按 `max(x, 2)` 用）。
+        amp_x: i32,
+        /// `arg1`（振幅 Y，原值）。实测**恒等于** `amp_x`（32/16/8/12/1）。
+        amp_y: i32,
+        /// `arg2`：周期的 0.1 秒单位数（引擎按 `max(100 × 它, 50)` ms 用）。
+        ///
+        /// 实测 `0`×48 / `0.9`×12 / `1`×12 / `3`×1。`0.9` 走的是 int 解析器
+        /// `sub_41DEF0`，小数部分被丢 ⇒ 实际是 `0` ⇒ 50 ms（20 Hz 抖动）。
+        period: i32,
+        /// `arg3`：handler 里 `int(atof(参数) × 10)` 的**结果**，即原版写进
+        /// `adv+11848` 的那个整数（`sub_41F4D0`：`this[2962] = (__int64)(v3 * 10.0)`）。
+        ///
+        /// 存 ×10 之后的整数而不是 `f64`：一是与引擎存的**是同一个值**
+        /// （不引入任何舍入差异），二是 `Action` 要能 `Eq`
+        /// （[`crate::Vm`] 的测试与上层都用 `PartialEq` 比较动作）。
+        ///
+        /// **【未确认】无消费点**：`sub_429450`/`sub_4294E0`/`sub_4295D0` 全文
+        /// 不读 `adv+11848`（`seek "11848"` 只命中 `sub_41FD10` 的 `\Se` 音效号，
+        /// 是另一个语义在共用同一地址）。保留它供将来核对，调用方应当忽略。
+        arg3_x10: Option<i64>,
+    },
+
+    /// 停止画面震动：`\gShakeOff()`（**0 个参数，连 handler 都没有**）。
+    ///
+    /// `sub_420A00` 里 `case 3: return 4;`（不解析、不校验），
+    /// 引擎 `sub_427660 case 4 → sub_4295D0`：删定时器、清周期，
+    /// 再把背景与三个立绘**复位到基准坐标**（`adv+61552/61556` 与各槽 base）。
+    /// **幂等**：没有定时器时只做位置还原。
+    GShakeOff,
+
     /// 脚本结束：`\Exit(n)`，或文件/场景走到头。
     Exit,
 
@@ -174,10 +346,26 @@ impl Action {
             Self::Wait { .. } => "Wait",
             Self::Choice { .. } => "Choice",
             Self::SceneChange { .. } => "SceneChange",
+            Self::SceneChg { .. } => "SceneChg",
+            Self::GFade { .. } => "GFade",
+            Self::GCut { .. } => "GCut",
+            Self::GFlash { .. } => "GFlash",
+            Self::GShakeStart { .. } => "GShakeStart",
+            Self::GShakeOff => "GShakeOff",
             Self::Exit => "Exit",
             Self::Other { .. } => "Other",
             Self::Unknown { .. } => "Unknown",
         }
+    }
+
+    /// 这条动作是不是**阻塞**的（原版会让 VM 停住本帧直到演出结束）。
+    ///
+    /// 只有 [`Action::GFade`] 是：它的 handler 返回非 0 状态码，
+    /// `sub_421D00` 的 `case '\\'` 因此直接 `return 0`（`docs/48abc` §0.1）。
+    /// [`Action::GCut`] 返回 0，同一帧继续往下跑 —— 两者**语义相反**，
+    /// 把这个区别做成方法而不是让每个调用方各自凭记忆判断。
+    pub const fn is_blocking(&self) -> bool {
+        matches!(self, Self::GFade { .. })
     }
 
     /// 是不是 `Exit`。
@@ -224,6 +412,40 @@ impl fmt::Display for Action {
                 Some(name) => write!(f, "SceneChange({name}->{target})"),
                 None => write!(f, "SceneChange({target})"),
             },
+            Self::SceneChg {
+                transition,
+                bg,
+                x,
+                y,
+                slots,
+            } => {
+                write!(f, "SceneChg(过渡{transition},BG {bg}")?;
+                if (*x, *y) != (0, 0) {
+                    write!(f, ",位置({x},{y})")?;
+                }
+                if slots != &[0, 0, 0] {
+                    write!(f, ",立绘{},{},{}", slots[0], slots[1], slots[2])?;
+                }
+                f.write_str(")")
+            }
+            Self::GFade {
+                fade_in,
+                color,
+                ms,
+            } => write!(
+                f,
+                "GFade({},{color},{ms}ms)",
+                if *fade_in { "淡入" } else { "淡出" }
+            ),
+            Self::GCut { mode } => write!(f, "GCut({mode})"),
+            Self::GFlash { color, count, .. } => write!(f, "GFlash(颜色{color},{count} 次)"),
+            Self::GShakeStart {
+                amp_x,
+                amp_y,
+                period,
+                ..
+            } => write!(f, "GShakeStart({amp_x},{amp_y},周期{period}×100ms)"),
+            Self::GShakeOff => f.write_str("GShakeOff"),
             Self::Exit => f.write_str("Exit"),
             Self::Other { name, args } => write!(f, "Other({name},{})", args.len()),
             Self::Unknown { name, args } => write!(f, "Unknown({name:?},{})", args.len()),
@@ -260,9 +482,34 @@ mod tests {
                 file: Some("0100".into()),
                 target: "IDS1001".into(),
             },
+            Action::SceneChg {
+                transition: 3,
+                bg: 5,
+                x: 0,
+                y: 0,
+                slots: [0, 0, 0],
+            },
+            Action::GFade {
+                fade_in: true,
+                color: 0,
+                ms: 1000,
+            },
+            Action::GCut { mode: 1 },
+            Action::GFlash {
+                color: 1,
+                count: 1,
+                arg2: Some(1),
+            },
+            Action::GShakeStart {
+                amp_x: 32,
+                amp_y: 32,
+                period: 0,
+                arg3_x10: Some(5),
+            },
+            Action::GShakeOff,
             Action::Exit,
             Action::Other {
-                name: "GCUT".into(),
+                name: "RATSHOW".into(),
                 args: vec!["1".into()],
             },
             Action::Unknown {
@@ -285,13 +532,29 @@ mod tests {
                 "Wait",
                 "Choice",
                 "SceneChange",
+                // `\SceneChg` 与上面的 `SceneChange`（跨文件跳转）**不是一回事**，
+                // 两者的 kind 也必须分得开，否则统计会把演出指令混进跳转里。
+                "SceneChg",
+                "GFade",
+                "GCut",
+                "GFlash",
+                "GShakeStart",
+                "GShakeOff",
                 "Exit",
                 "Other",
                 "Unknown"
             ]
         );
-        assert!(samples[9].is_exit());
-        assert!(samples[11].is_unknown());
+        assert!(samples[15].is_exit());
+        assert!(samples[17].is_unknown());
         assert_eq!(samples[0].dialogue_line_count(), 0);
+
+        // 阻塞语义：只有 `\gFade` 是阻塞的（`\gCut` 必须不是）。
+        //
+        // 这条断言是防回归的关键 —— 把两者合并成一个变体、或者给 `\gCut`
+        // 也加上阻塞，画面就会「切一下就停住」，而这种坏味道单看代码看不出来。
+        assert!(samples[10].is_blocking(), "\\gFade 必须阻塞");
+        assert!(!samples[11].is_blocking(), "\\gCut 不许阻塞");
+        assert!(!samples[9].is_blocking(), "\\SceneChg 不许阻塞");
     }
 }

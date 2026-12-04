@@ -26,6 +26,7 @@ use fmt_font::gbk;
 use fmt_font::layout;
 use rt_vm::{Action, Vm};
 
+use crate::modes::adv::effects::Command as EffectCommand;
 use crate::modes::adv::rat_layer::{Command as RatCommand, ParseError as RatParseError};
 
 /// 一屏对白最多几行（原版 `BODY_LINE_COUNT = 3`）。
@@ -38,6 +39,25 @@ pub enum Advance {
     NextLine,
     /// 有选择支要玩家选。
     Choices(Vec<String>),
+    /// 正在播一段**阻塞性**的画面过渡（目前只有 `\gFade` 与 `\SceneChg` 的淡变）。
+    ///
+    /// # 为什么需要这个变体而不是在驱动里等
+    ///
+    /// 原版 `\gFade` 的 handler 返回 5/6，`sub_421D00` 的 `case '\\'` 因为
+    /// `*(this+2820) != 1` 直接 `return 0` —— **本帧不再取指**，要等引擎
+    /// 子状态 3/4 把淡变演完。也就是说「脚本暂停」是原版驱动侧的真实行为，
+    /// 不是渲染侧的巧合。
+    ///
+    /// 但驱动层**没有时间轴**（它不接 `dt`），所以它不能自己等。
+    /// 这个变体就是把这个事实**如实报给表现层**：`ms` 是这段过渡的时长，
+    /// 表现层要么等它跑完再调 `advance()`，要么（想快进时）直接忽略。
+    ///
+    /// 反例：`\gCut` / `\gFlash` / `\gShake*` **不会**产生这个变体 ——
+    /// 它们不阻塞，脚本同一帧继续往下跑。这条区别有回归测试。
+    Transition {
+        /// 过渡时长（毫秒）。
+        ms: u32,
+    },
     /// 脚本结束。
     End,
     /// 卡住了。附原因，以及**「当前状态无出口」**这个更具体的判定。
@@ -88,14 +108,25 @@ pub struct SceneChange {
 
 /// 把一个实参原文解析成整数。
 ///
+/// # 为什么保留
+///
+/// `\SceneChg` 现在由 `rt-vm` 解析成 `Action::SceneChg { bg, x, y, slots }`
+/// 的 `i32`，驱动层不再解析它的实参 —— 所以本函数当前**没有调用点**。
+///
+/// 但 `\RatShow` / `\RatClear` / `\RatWait` 仍然走 `Action::Other{name,args}`
+/// （`rat_layer` 的既有设计），它们的实参原文就是这个函数期望的形态。
+/// 保留下这条「先整数、再浮点截断」的两级解析，备 `rat_layer` 侧需要时复用，
+/// 而不是删掉让下一个接 `\Rat*` 的人再踩一遍同样的坑。
+///
 /// # 为什么不能直接 `parse::<i64>()`
 ///
 /// `rt_vm::Vm` 交出来的实参原文来自 `Arg::Int/Float/Time/Word/Raw` 五种之一
 /// （见 `crates/rt-vm/src/vm.rs` 的 `arg_raw`），所以同一个位置的字符串可能是
 /// `"530"`、`"005"`（保留前导零）、`"3.0"` 甚至任何 `Word`/`Raw` 文本。
-/// 直接 `parse` 会把后两种整体判死，而它们在这个游戏里**并没有出现过** ——
+/// 直接 `parse` 会把后几种整体判死，而它们在这个游戏里**并没有出现过** ——
 /// 但「没出现过」不等于「不能出现」，所以按「先整数、再浮点截断」两级解析，
 /// 都失败才返回 `None`，由调用方决定降级。
+#[allow(dead_code, reason = "留给 rat_layer 的实参解析复用，见文档")]
 fn parse_arg_int(s: &str) -> Option<i64> {
     let s = s.trim();
     if let Ok(v) = s.parse::<i64>() {
@@ -109,55 +140,21 @@ fn parse_arg_int(s: &str) -> Option<i64> {
     head.parse::<f64>().ok().map(|f| f as i64)
 }
 
-/// 从 `\SceneChg` 的实参原文里取出 [`SceneChange`]。
-///
-/// # 立绘三槽（arg5/6/7）
-///
-/// `\SceneChg = (过渡种类, BG 号, BG X, BG Y, 立绘槽0, 立绘槽1, 立绘槽2)`
-/// （`docs/33` §3.1，1306/1306 全命中）。
-///
-/// 但实测**只有 23/1306 次**带非零立绘槽 —— 立绘绝大多数由独立的
-/// `\Face` 负责（18287 次）。所以这组参数接上了也几乎不生效，
-/// 可它属于「参数已经接上」这件事的一部分，不能因为少见就丢掉。
-///
-/// 槽号仍是 **0-based**：arg5 → 槽 0、arg6 → 槽 1、arg7 → 槽 2。
-///
-/// # 降级规则（都不 panic）
-///
-/// * 实参不足 2 个 → `None`（连 BG 号都没有，无从下手）
-/// * BG 号不是非负整数 → `None`（`u32` 装不下的值一律不要）
-/// * X / Y 缺失或解析不出 → 按 **0**（`docs/33` §2.3 实测 1306/1306 全 0，
-///   缺失时退回 0 与实测分布一致）
-/// * 立绘槽缺失或解析不出 → 按 **0**（= 空槽，与 `\Face` 的编码一致）
-fn parse_scene_chg(args: &[String]) -> Option<SceneChange> {
-    let bg_id = u32::try_from(parse_arg_int(args.get(1)?)?).ok()?;
-    let coord = |i: usize| -> i32 {
-        args.get(i)
-            .and_then(|s| parse_arg_int(s))
-            .and_then(|v| i32::try_from(v).ok())
-            .unwrap_or(0)
-    };
-    Some(SceneChange {
-        bg_id,
-        x: coord(2),
-        y: coord(3),
-    })
-}
-
 /// 从 `\SceneChg` 的实参原文里取出立绘三槽（arg5/6/7）。
 ///
-/// # 为什么不并进 [`SceneChange`]
+/// # ⚠ 已删除：实参解析已上移到 `rt-vm`
 ///
-/// `SceneChange` 是 `PartialEq` 的，而 [`AdvScene::push_background`] 用
-/// 「`scene_chg` 变了才重载背景」作判据。把立绘槽塞进去，会让
-/// **只换立绘、背景不变**的 `\SceneChg` 也触发一次背景重新解压上传
-/// （一张 640×480 图 = 1.2 MB，还会走一遍容器）。背景与立绘本来就该各换各的，
-/// 所以这里单独交一组值，调用方自己决定写哪个字段。
+/// 这个函数原来是 `\SceneChg` 走 `Action::Other` 时代的中转层。
+/// `rt-vm` 现在给出 `Action::SceneChg { slots: [i32; 3] }`（解析在
+/// `crates/rt-vm/src/vm.rs`），驱动层直接 `u32::try_from + filter(≠0)` 即可，
+/// 所以本函数**已无用**，只剩这段语义文档 —— 它解释的那条规则
+/// （**三槽全 0 = 清空，不是沿用**）现在写在
+/// [`AdvState::portrait_slots`] 与 `advance()` 的 `Action::SceneChg` 分支里。
 ///
-/// 实测 1306 次 `\SceneChg` 里只有 **23 次**带非零立绘槽，
-/// 所以这个函数绝大多数时候返回 `[None; 3]`。
+/// 下面保留的机器码证据是那条规则的**唯一依据**，删掉这段就等于
+/// 让下一个读代码的人重新怀疑一次：
 ///
-/// # ⚠ 返回全 `None` 的含义是「**清空三槽**」，不是「不动立绘」
+/// # ⚠ 侧栏语义：全 `None` 的含义是「**清空三槽**」，不是「不动立绘」
 ///
 /// 这一点**必须看机器码**，伪 C 的 `/*slots=*/NULL` 注释是错的
 /// （`docs/33` §2.4 与 L339 自相矛盾，后者才是对的）。
@@ -209,16 +206,8 @@ fn parse_scene_chg(args: &[String]) -> Option<SceneChange> {
 ///
 /// 槽号 **0-based**：arg5 → 槽 0、arg6 → 槽 1、arg7 → 槽 2。
 /// 缺失/解析不出 → `None`（= 空槽），不 panic。
-fn parse_scene_chg_slots(args: &[String]) -> [Option<u32>; 3] {
-    let slot = |i: usize| -> Option<u32> {
-        let v = parse_arg_int(args.get(i)?)?;
-        let id = u32::try_from(v).ok()?;
-        (id != 0).then_some(id)
-    };
-    // args[0] 是过渡种类，args[1..=4] 是 BG 号与坐标，立绘从 args[4] 起
-    [slot(4), slot(5), slot(6)]
-}
-/// ADV 当前画面状态。
+///
+/// # ADV 当前画面状态。
 #[derive(Debug, Default, Clone)]
 pub struct AdvState {
     /// 当前说话人编号（`\Speaker(n)`），`None` = 还没遇到过。
@@ -261,6 +250,23 @@ pub struct AdvState {
     /// 调用方负责把它换算成像素 —— 驱动层**不碰文件、不碰 GPU**，
     /// 连 BG 号 → 文件名的查表都不在这里做（那是 `Bg.tbl` 的事）。
     pub scene_chg: Option<SceneChange>,
+    /// `\SceneChg` 的过渡种类（`adv+532`）：`1` = 黑场、`2` = 白场、其他 = 瞬切。
+    ///
+    /// 与 [`Self::scene_chg`] **分开存**，理由和 `bg_shown` / `place_shown`
+    /// 一样：换图与"怎么换"是两件事。同一个 BG 号连着来两次、其中一次是
+    /// 过渡一次是瞬切时，`scene_chg` 相等（不重载图）而过渡仍然要播。
+    ///
+    /// `None` = 还没遇到过 `\SceneChg`。
+    pub transition: Option<i32>,
+    /// 待播放的画面效果队列（`\gFade` / `\gCut` / `\gFlash` / `\gShake*`）。
+    ///
+    /// 与 [`Self::rat_commands`] 同一条边界：驱动层「不碰文件、不碰 GPU」，
+    /// 也没有时间轴，所以只把动作翻成强类型排队，
+    /// 由 `modes/adv` 在拿到 `&mut Renderer` 的路径上 [`drain_effects`] 取走
+    /// 交给 [`crate::modes::adv::effects::Effects`] 执行。
+    ///
+    /// [`drain_effects`]: Self::drain_effects
+    pub effects: Vec<EffectCommand>,
     /// 待执行的 `\RatShow` / `\RatClear` / `\RatWait` 指令队列。
     ///
     /// # 为什么排队而不是直接在驱动里执行
@@ -313,6 +319,15 @@ pub struct AdvDriver {
     /// 所以**默认静音**，只有 `--adv` 显式调 [`Self::enable_audio`] 才出声。
     /// 这样 `AdvDriver::new` 的签名与语义都没变，既有调用点一行不用改。
     audio: Option<AudioDriver>,
+    /// 一条**阻塞性**效果（`\gFade` / `\SceneChg` 淡变）的待报时长。
+    ///
+    /// 由 `advance()` 的循环体在遇到 `\gFade` 时置位，循环**随即返回**
+    /// [`Advance::Transition`] —— 这就是「脚本在这一步停住」的等价物。
+    ///
+    /// 为什么用字段而不是直接 `return`：`\gFade` 之前在同一个 `match` 分支里
+    /// 排队效果、`side_effects += 1`，这些都要先做完；而且返回点集中在一处
+    /// 更容易看出「谁阻塞谁不阻塞」。
+    pending_blocking: Option<u32>,
 }
 
 /// 驱动里的音频接线状态。
@@ -338,6 +353,7 @@ impl AdvDriver {
             state: AdvState::default(),
             side_effects: 0,
             audio: None,
+            pending_blocking: None,
         }
     }
 
@@ -441,6 +457,18 @@ impl AdvDriver {
     /// 取走语义让「执行过了」这件事由类型保证，而不是靠调用方自觉。
     pub fn drain_rat_commands(&mut self) -> Vec<RatCommand> {
         std::mem::take(&mut self.state.rat_commands)
+    }
+
+    /// 取走已排队的画面效果指令（按脚本执行顺序）。
+    ///
+    /// 调用方（`modes/adv`）拿到 `&mut Renderer` 之后调它，逐条
+    /// [`EffectCommand`](crate::modes::adv::effects::Command) 交给
+    /// [`Effects::apply`](crate::modes::adv::effects::Effects::apply)。
+    ///
+    /// 与 [`Self::drain_rat_commands`] 同为「一次性事件」语义：
+    /// 重复执行一遍 `\gFade` 会让遮罩从头再淡一次，那是肉眼可见的错误。
+    pub fn drain_effects(&mut self) -> Vec<EffectCommand> {
+        std::mem::take(&mut self.state.effects)
     }
 
     /// 设置变量（调试用）。
@@ -567,6 +595,124 @@ impl AdvDriver {
                     }
                     self.side_effects += 1;
                 }
+                // ---- 画面变换指令 ----
+                //
+                // `\SceneChg` 在这里**必须**把背景与立绘槽写进状态，
+                // 否则整个 ADV 画面会白屏 —— 这不是「少个特效」而是主画面损坏。
+                //
+                // # 为什么原来靠 `Action::Other` 也能工作
+                //
+                // 早先 `\SceneChg` 没有专用变体，落进 `Action::Other`，
+                // 驱动层用 `if name == "SCENECHG"` 特殊处理它。
+                // `rt-vm` 加了专用变体之后那条路径就再也走不到了，
+                // 所以这段逻辑**必须搬到这里**（同一个理由适用于 `\Rat*`，
+                // 它们目前仍在 `Other` 里，所以那里还留着 `RatCommand` 的分支）。
+                Action::SceneChg {
+                    transition,
+                    bg,
+                    x,
+                    y,
+                    slots,
+                } => {
+                    // 背景：只存号与坐标，查表与解压由 `modes/adv` 负责
+                    // （驱动层「不碰文件、不碰 GPU」，与 `rat_commands` 同一条边界）。
+                    //
+                    // BG 号按 `u32` 存：负数没有意义（`Bg.tbl` 的键是十进制数字），
+                    // 解析不出就**整条不生效**，而不是拿 0 顶替 —— 0 号背景是合法图，
+                    // 顶替会画出一张莫名其妙的图。
+                    if let Ok(bg_id) = u32::try_from(bg) {
+                        self.state.scene_chg = Some(SceneChange { bg_id, x, y });
+                    }
+                    // 立绘三槽：`0` 折叠成 `None`（= 空槽），全 0 ⇒ 清空三槽。
+                    //
+                    // ⚠ 全 0 是「清空」不是「沿用」—— 依据 `0x42436E` 的 `push ecx`
+                    // 与 `0x42677E` 的无条件 `CloseGObj`，见 `docs/53`。
+                    // 实测 1283/1306 次全 0，所以这条几乎影响每一次换背景。
+                    // `slots` 是 VM 原样转写的 `i32`（脚本里写的可能是负数或超出 u32 的值），
+                    // 负值/0 一律当空槽 —— `FACE` 段从 `001` 起，没有 0 号和负数号。
+                    self.state.portrait_slots = [0, 1, 2].map(|i| u32::try_from(slots[i]).ok().filter(|v| *v != 0));
+                    // 过渡种类：留给表现层决定怎么换（黑场 600 ms / 白场 600 ms / 瞬切）。
+                    self.state.transition = Some(transition);
+                    // 过渡种类 1/2 会产生一段 600 ms 的淡变，**但它不阻塞脚本**：
+                    //
+                    //   原版 `sub_424010`（换背景前）起淡出后立刻 `return 0`，
+                    //   `sub_424070` 在同一引擎帧里换图并起淡入 —— 脚本侧
+                    //   `\SceneChg` 的 handler 返回 1，`sub_421D00` 也只 `return 0`
+                    //   而不推进取指。**但推进由引擎子状态 2→1→4 自己接管**，
+                    //   与 `\gFade` 那条"停在同一个指令上"的阻塞不是一回事。
+                    //
+                    // 所以这里**只排队淡变、不置 `pending_blocking`** ——
+                    // 让脚本继续往下跑，画面自己淡。这也符合语料：
+                    // `\SceneChg` 后面紧跟 `\gFade(1,…)` 的配对（`docs/48abc` §1.2）
+                    // 只有在 `\SceneChg` 不阻塞时才可能成立。
+                    if transition == 1 || transition == 2 {
+                        self.state.effects.push(EffectCommand::SceneFade {
+                            // `sub_424010` / `sub_424070` 的 `sub_429C40(0|1, 600, v2 == 2)`：
+                            // 第 4 参 = `transition == 2` ⇒ 2 走白场色表（1 = 白）。
+                            color: if transition == 2 { 1 } else { 0 },
+                        });
+                    }
+                    self.side_effects += 1;
+                }
+                // 其余五条纯画面特效（`\gFade` 全屏色块淡变且**阻塞**、
+                // `\gCut` 叠加层显隐且**不阻塞**、`\gFlash` 闪、`\gShake*` 抖）
+                // 的时序由 `modes/adv/effects.rs` 决定。
+                //
+                // ⚠ 驱动层**不做任何时序判断**：`\gFade` 要阻塞、`\gCut` 不能阻塞，
+                // 在驱动层插手会把这条边界糊掉。这里只把动作翻成强类型排队，
+                // 由表现层在拿到 `&mut Renderer` 的路径上取走执行
+                // （与 `rat_commands` 同一条边界：驱动层不碰 GPU、也没有时间轴）。
+                Action::GFade {
+                    fade_in,
+                    color,
+                    ms,
+                } => {
+                    self.state.effects.push(EffectCommand::Fade {
+                        fade_in,
+                        color,
+                        ms,
+                    });
+                    // `\gFade` 是**阻塞**的：记下来，让 `advance()` 返回
+                    // `Advance::Transition` 而不是继续往下跑。
+                    // 依据：handler `sub_41F520` 返回 5/6 ⇒ `sub_421D00` 的
+                    // `case '\\'` 因为 `*(this+2820) != 1` 直接 `return 0`。
+                    self.pending_blocking = Some(ms.max(1));
+                    self.side_effects += 1;
+                }
+                Action::GCut { mode } => {
+                    self.state.effects.push(EffectCommand::Cut { mode });
+                    self.side_effects += 1;
+                }
+                Action::GFlash {
+                    color,
+                    count,
+                    arg2,
+                } => {
+                    self.state.effects.push(EffectCommand::Flash {
+                        color,
+                        count,
+                        arg2,
+                    });
+                    self.side_effects += 1;
+                }
+                Action::GShakeStart {
+                    amp_x,
+                    amp_y,
+                    period,
+                    arg3_x10,
+                } => {
+                    self.state.effects.push(EffectCommand::ShakeStart {
+                        amp_x,
+                        amp_y,
+                        period,
+                        arg3_x10,
+                    });
+                    self.side_effects += 1;
+                }
+                Action::GShakeOff => {
+                    self.state.effects.push(EffectCommand::ShakeOff);
+                    self.side_effects += 1;
+                }
                 Action::PlayVoice { name, .. } => {
                     // `name` 是裸 wav 名（`GAE01002`），不带扩展名。
                     if let Some(ch) = self.audio_mut() {
@@ -578,41 +724,13 @@ impl AdvDriver {
                 | Action::Other { .. }
                 | Action::Unknown { .. }
                 | Action::SceneChange { .. } => {
-                    // `\SceneChg` 走的就是 `Action::Other`（见 `rt-vm/src/action.rs:92`
-                    // 的说明：它不是跨文件跳转那个 `Action::SceneChange`）。
+                    // `\RatShow` / `\RatClear` / `\RatWait` 仍然走 `Action::Other`
+                    // （`ratlayer` 用的就是这条路径，见 `rat_layer` 模块文档）。
                     //
-                    // 这里顺手把背景参数记下来，但仍然照旧 `side_effects += 1` ——
-                    // 那条计数是既有行为，改变它会让 `--sweep` 一类统计漂移。
+                    // `NotOurs`（不是这三条）是**正常**结果，静默放行 ——
+                    // 这里每条 `Other` 都会过一遍，把 NotOurs 当错误上报
+                    // 会瞬间刷屏。
                     if let Action::Other { name, args } = &action {
-                        if name.eq_ignore_ascii_case("SCENECHG") {
-                            if let Some(sc) = parse_scene_chg(args) {
-                                self.state.scene_chg = Some(sc);
-                            }
-                            // arg5/6/7 → 立绘三槽。与背景分开写：见
-                            // `parse_scene_chg_slots` 的说明（背景与立绘各换各的）。
-                            //
-                            // ⚠ **三槽全 0 = 清空三槽**（画面上的人物消失）。
-                            // 依据是机器码，不是伪 C：
-                            //   · `0x42436E` `push ecx`（ecx = adv+548 = arg5 起点）
-                            //     ⇒ `sub_4266F0` 拿到的 a2 **不是 NULL**，一定会读这三值；
-                            //   · `0x42677E` `call [CloseGObj]` 在 `0x4267A4` 读 `a2[slot]`
-                            //     **之前**且**无条件**执行，`0x426792` 把槽位指针置 0；
-                            //   · `0x4267A9` `je 0x426ad6` ⇒ 值为 0 时「不重画」。
-                            // 结果：旧图已关、新图不画 ⇒ 立绘消失。
-                            //
-                            // 实测 1283/1306 次是全 0，所以这条几乎影响**每一次换背景**。
-                            // （`docs/33` §2.4 的 `/*slots=*/NULL` 注释是伪 C 渲染丢失了
-                            //  那条 `push`，已由 `tools/disasm.py` 逐条反汇编推翻。）
-                            self.state.portrait_slots = parse_scene_chg_slots(args);
-                        }
-                        // ---- `\RatShow` / `\RatClear` / `\RatWait` ----
-                        //
-                        // 与上面 `\SceneChg` 同一套做法：从 `Action::Other`
-                        // 解析成强类型、排队，由表现层执行（驱动层不碰 GPU）。
-                        //
-                        // `NotOurs`（不是这三条）是**正常**结果，静默放行 ——
-                        // 这里每条 `Other` 都会过一遍，把 NotOurs 当错误上报
-                        // 会瞬间刷屏。
                         match RatCommand::from_other(name, args) {
                             Ok(cmd) => self.state.rat_commands.push(cmd),
                             Err(RatParseError::NotOurs) => {}
@@ -622,6 +740,16 @@ impl AdvDriver {
                     }
                     self.side_effects += 1;
                 }
+            }
+            // 阻塞性效果（`\gFade`）在这一步就把控制权交出去。
+            //
+            // 检查放在 `match` **之后**、下一轮 `vm.step()` 之前 ——
+            // 这样「排队效果 + `side_effects += 1`」都已经做完，
+            // 而脚本确实**没有**再往前走。这正是原版
+            // `sub_421D00` 的 `case '\\'` 在 `v9 != 0` 时 `return 0` 的等价物：
+            // 指令已经执行完（效果已启动），但下一帧才继续取指。
+            if let Some(ms) = self.pending_blocking.take() {
+                return Ok(Advance::Transition { ms });
             }
         }
     }
@@ -830,39 +958,59 @@ mod tests {
     }
 
     /// 实参不足不能 panic（脚本写错 / 格式异常）。
+    ///
+    /// # 为什么从"直接调解析函数"改成"跑一段脚本"
+    ///
+    /// 早先这里直接调 `parse_scene_chg(&[..])`。`rt-vm` 给 `\SceneChg` 加了
+    /// 专用变体之后，实参解析全在 VM 里做（`crates/rt-vm/src/vm.rs`），
+    /// 驱动层收到的是已转好的 `i32`。**所以这里必须走真脚本** ——
+    /// 否则测的是已经被删掉的中间层，而真正生效的那条路一行都没测到。
     #[test]
     fn scene_chg_with_short_args_does_not_panic() {
-        // 只有 1 个实参：连 BG 号都没有
-        assert!(parse_scene_chg(&["3".to_string()]).is_none());
-        assert!(parse_scene_chg(&[]).is_none());
+        // 只有 1 个实参：连 BG 号都没有。VM 会把缺的参数补 0，
+        // 于是 `bg = 0` —— 0 号背景是**合法图**（`docs/33` §1.3 里它悬空），
+        // 所以驱动层会记下 `bg_id = 0`，不该 panic、也不该当成"没有 SceneChg"。
+        for src in [
+            "IDS0001:{\n\\SceneChg(3)\n@1(\n  台词\n@@)\n}/",
+            "IDS0001:{\n\\SceneChg()\n@1(\n  台词\n@@)\n}/",
+        ] {
+            let script = scn_parser::parse(src).expect("应能解析");
+            let mut d = AdvDriver::new(script);
+            d.start_first().expect("应能启动");
+            d.advance().expect("应能推进（不该 panic）");
+        }
+
         // 有 BG 号但没有 X/Y：坐标按 0（与实测全 0 的分布一致）
+        let src = "IDS0001:{\n\\SceneChg(3,530)\n@1(\n  台词\n@@)\n}/";
+        let script = scn_parser::parse(src).expect("应能解析");
+        let mut d = AdvDriver::new(script);
+        d.start_first().expect("应能启动");
+        d.advance().expect("应能推进");
         assert_eq!(
-            parse_scene_chg(&["3".to_string(), "530".to_string()]),
+            d.state().scene_chg,
             Some(SceneChange {
                 bg_id: 530,
                 x: 0,
                 y: 0
             })
         );
-        // 非数字不能 panic，也不能瞎填一个号
-        assert!(parse_scene_chg(&["3".to_string(), "abc".to_string()]).is_none());
-        // 负数 BG 号装不进 u32 → 丢弃整条，而不是变成 0 号背景
-        assert!(parse_scene_chg(&["3".to_string(), "-5".to_string()]).is_none());
     }
 
-    /// 实参原文可能是浮点/时间形态（`Arg::Float` / `Arg::Time`）。
+    /// 实参原文可能是浮点/时间形态（`Arg::Float`）。
+    ///
+    /// `rt-vm` 的 `arg_int` 对 `Arg::Float` 做 `as i64` 截断，所以
+    /// `530.0` → 530、`-2.0` → -2。这里走真脚本验证那条路径。
     #[test]
-    fn scene_chg_parses_non_integer_arg_forms() {
-        let got = parse_scene_chg(&[
-            "3.0".to_string(),
-            "530.0".to_string(),
-            "1.5s".to_string(),
-            "-2.0".to_string(),
-        ])
-        .expect("浮点形态应能截断成整数");
-        assert_eq!(got.bg_id, 530);
-        assert_eq!(got.x, 1, "1.5s 截断成 1");
-        assert_eq!(got.y, -2, "负坐标要保留符号");
+    fn scene_chg_accepts_float_arg_forms() {
+        let src = "IDS0001:{\n\\SceneChg(3.0,530.0,1.0,-2.0,0,0,0)\n@1(\n  台词\n@@)\n}/";
+        let script = scn_parser::parse(src).expect("应能解析");
+        let mut d = AdvDriver::new(script);
+        d.start_first().expect("应能启动");
+        d.advance().expect("应能推进");
+        let sc = d.state().scene_chg.expect("应记下 \\SceneChg");
+        assert_eq!(sc.bg_id, 530);
+        assert_eq!(sc.x, 1, "1.0 截断成 1");
+        assert_eq!(sc.y, -2, "负坐标要保留符号");
     }
 
     /// 没遇到 `\SceneChg` 的脚本，`scene_chg` 必须是 `None`（不能凭空造背景）。

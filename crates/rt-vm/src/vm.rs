@@ -921,6 +921,76 @@ impl Vm {
             },
             // `\Wait(t)`：秒 → 毫秒（docs/08 §1.3 / docs/10 §3.6）
             "WAIT" => Action::Wait { ms: wait_ms(args) },
+
+            // ---- 画面变换指令（`docs/48abc` §1）----
+            //
+            // 这一组**全部**是「演出」指令，参数一律按脚本原值转写，
+            // 钳制/颜色表/坐标换算都留给表现层 —— 与 `\Face` 不做渲染决定
+            // 是同一条边界。
+            //
+            // `\SceneChg(过渡种类, BG号, BG X, BG Y, 立绘槽0..2)`，7 个 int。
+            //
+            // 实测 1306 次：arg0 只有 1(415)/3(891)；arg2/arg3 恒 0；
+            // arg4..arg6 只有 23 次带非零值。**全 0 的立绘槽是「清空」**
+            // （机器码证据见 `Action::SceneChg::slots` 的注释），照原样交出去。
+            "SCENECHG" => Action::SceneChg {
+                transition: arg_int(args, 0).unwrap_or(0) as i32,
+                bg: arg_int(args, 1).unwrap_or(0) as i32,
+                x: arg_int(args, 2).unwrap_or(0) as i32,
+                y: arg_int(args, 3).unwrap_or(0) as i32,
+                slots: [
+                    arg_int(args, 4).unwrap_or(0) as i32,
+                    arg_int(args, 5).unwrap_or(0) as i32,
+                    arg_int(args, 6).unwrap_or(0) as i32,
+                ],
+            },
+            // `\gFade(方向, 颜色, atof秒)`，3 个参数。
+            //
+            // 时长换算：`秒 × 1000`（推导见 `Action::GFade::ms` 的注释：
+            // handler ×10 → 引擎 ×100/×20×5，串起来正好 1000）。
+            //
+            // ⚠ **`fade_in = arg0 != 0`**，不是 `arg0 == 1`：handler
+            // `sub_41F520` 的 `if (v2)` 对任何非 0 值都走淡入分支，
+            // 而且会把 `arg0` 原样当状态码返回（`return v2`），
+            // 非 1 的值照样阻塞。按 `== 1` 判会把将来可能出现的
+            // `\gFade(2,...)` 静默当成淡出。
+            "GFADE" => Action::GFade {
+                fade_in: arg_int(args, 0).unwrap_or(0) != 0,
+                color: arg_int(args, 1).unwrap_or(0) as i32,
+                ms: arg_secs_ms(args, 2),
+            },
+            // `\gCut(档位)`，**只有 1 个参数**（handler `sub_41F5A0` → `sub_41F410(this, 1)`）。
+            //
+            // 原值照留：`1` = 显示名条，`0`/`2` 在全部已知读取点上等价，
+            // 但没有任何 `== 2` 分支这件事是「没找到」而不是「不存在」。
+            "GCUT" => Action::GCut {
+                mode: arg_int(args, 0).unwrap_or(0) as i32,
+            },
+            // `\gFlash(颜色, 次数, arg2)`，3 个 int。
+            //
+            // `arg2` 原版**无消费点**（`docs/48abc` §1.4），但仍交出去：
+            // 丢掉它会让「脚本写了什么」永久丢失，而这个 crate 的契约是
+            // 「不丢信息」。
+            "GFLASH" => Action::GFlash {
+                color: arg_int(args, 0).unwrap_or(0) as i32,
+                count: arg_int(args, 1).unwrap_or(0) as i32,
+                arg2: arg_int(args, 2),
+            },
+            // `\gShakeStart(振幅X, 振幅Y, 周期, atof秒)`：前 3 个 int + 第 4 个 double。
+            //
+            // 第 4 参是**唯一**用 `sub_41F350`（`atof`）的参数，handler 存
+            // `int(atof × 10)`；原版没有消费点（`docs/48abc` §1.5），
+            // 这里按同一个整数交出去。
+            "GSHAKESTART" => Action::GShakeStart {
+                amp_x: arg_int(args, 0).unwrap_or(0) as i32,
+                amp_y: arg_int(args, 1).unwrap_or(0) as i32,
+                period: arg_int(args, 2).unwrap_or(0) as i32,
+                arg3_x10: arg_float_x10(args, 3),
+            },
+            // `\gShakeOff()`：**0 个参数，连 handler 都没有**
+            // （`sub_420A00` 的 `case 3: return 4;` 不解析任何东西）。
+            // 所以这里也不读 args —— 脚本万一写了参数，原版同样无视。
+            "GSHAKEOFF" => Action::GShakeOff,
             // `\Exit(n)`：脚本结束（docs/08 §1.3，状态码 15）
             "EXIT" => {
                 self.state = RunState::Finished;
@@ -1038,6 +1108,29 @@ fn arg_int(args: &[Arg], idx: usize) -> Option<i64> {
     }
 }
 
+/// 取第 `idx` 个实参**按秒解析后再 ×10**（`int(atof(x) * 10)`）。
+///
+/// 这是原版 handler `sub_41F350` 的等价物：它做 `atof(this+2296)`，
+/// 调用方再 `(__int64)(v3 * 10.0)` —— 也就是 0.1 秒为单位的整数。
+///
+/// # 为什么原版要用 ×10 的整数
+///
+/// 引擎的参数槽是 `int`，而脚本写的是浮点秒。×10 之后 `0.1` → `1`、
+/// `0.5` → `5`、`3.0` → `30`，0.1 秒的粒度足够这些演出用，又不用改槽类型。
+///
+/// 非数值实参返回 `None`（**不猜**，与 [`arg_int`] 一致）。
+fn arg_float_x10(args: &[Arg], idx: usize) -> Option<i64> {
+    let secs = match args.get(idx)? {
+        Arg::Float { value, .. } => *value,
+        Arg::Int { value, .. } => *value as f64,
+        _ => return None,
+    };
+    if !secs.is_finite() {
+        return None;
+    }
+    Some((secs * 10.0) as i64)
+}
+
 /// 取第 `idx` 个实参的**原文**（保留前导零，如 `020`）。
 fn arg_text(args: &[Arg], idx: usize) -> String {
     args.get(idx).map(arg_raw).unwrap_or_default()
@@ -1059,6 +1152,27 @@ fn arg_raw(a: &Arg) -> String {
 /// （`1.0` / `0.3` / `0.6`…），1 次是 int。
 fn wait_ms(args: &[Arg]) -> u32 {
     let secs = match args.first() {
+        Some(Arg::Float { value, .. }) => *value,
+        Some(Arg::Int { value, .. }) => *value as f64,
+        _ => return 0,
+    };
+    if !secs.is_finite() || secs <= 0.0 {
+        return 0;
+    }
+    // 上限 1 小时：防止坏数据把上层卡死
+    ((secs * 1000.0).round() as u64).min(3_600_000) as u32
+}
+
+/// 取第 `idx` 个实参按**秒**解析并换成毫秒（`round(秒 × 1000)`）。
+///
+/// 与 [`wait_ms`] 的区别只是「参数位置由调用方指定」；换算规则一模一样，
+/// 因为原版 `\Wait` 与 `\gFade` 的秒 → 毫秒都是脚本秒 × 1000
+/// （后者绕了一圈 `×10` 再 `×100`，结果相同，见 [`Action::GFade::ms`]）。
+///
+/// 非数值实参返回 0 —— 与 [`wait_ms`] 一致：宁可「不过渡」也不要凭空
+/// 编一个时长出来。
+fn arg_secs_ms(args: &[Arg], idx: usize) -> u32 {
+    let secs = match args.get(idx) {
         Some(Arg::Float { value, .. }) => *value,
         Some(Arg::Int { value, .. }) => *value as f64,
         _ => return 0,

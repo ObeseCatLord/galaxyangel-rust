@@ -42,6 +42,10 @@
 
 mod bg;
 mod choice;
+// 画面变换效果（`\gFade` / `\gCut` / `\gFlash` / `\gShake*` / `\SceneChg` 淡变）。
+// 指令类型要跨模块给 `adv_driver` 用（那边把 `Action` 翻成强类型排队），
+// 所以是 `pub(crate)` —— 与 `rat_layer` 同一个理由。
+pub(crate) mod effects;
 mod face;
 mod place;
 mod portrait;
@@ -519,6 +523,10 @@ pub(crate) fn windowed_adv(script: Option<&str>, mode: GameMode) -> ExitCode {
                 choice_dirty: false,
                 choice_tex: std::collections::HashMap::new(),
                 rat_layer,
+                effects: effects::Effects::new(),
+                overlay_tex: [None; 8],
+                transition_left: 0.0,
+                transition_pending: false,
             };
             scene.begin_page();
             let sprites = scene.sprites(renderer);
@@ -747,6 +755,44 @@ struct AdvScene {
     /// 这么切是因为那套逻辑必须能被单元测试直接驱动 —— 同 [`Self::face_layer`] /
     /// [`Self::portrait_layer`] 的理由。
     rat_layer: rat_layer::RatLayer,
+    /// 画面变换效果的状态机（`\gFade` / `\gCut` / `\gFlash` / `\gShake*` /
+    /// `\SceneChg` 淡变）。
+    ///
+    /// 时间轴、颜色表、钳制全在 [`effects`] 里；这里只持有它并在三个时机
+    /// 调对应方法：`sprites()` 开头 `drain` 驱动排队的指令 → `apply`、
+    /// `tick()` 推进、`sprites()` 末尾取遮罩与抖动偏移。
+    ///
+    /// 与 [`Self::portrait_layer`] / [`Self::rat_layer`] 同源的理由：
+    /// 那些时间行为在真实脚本里极难手动复现，必须能被单元测试直接驱动。
+    effects: effects::Effects,
+    /// 当前那块全屏遮罩用的贴图（1×1 纯白，`upload` 一次复用）。
+    ///
+    /// # 为什么用 1×1 白图 + `with_alpha`，而不是每种颜色一张图
+    ///
+    /// `SpriteDraw` 只有 `alpha`，没有 tint 通道（`rt-gfx` 的 sprite 顶点带
+    /// `uv`/`alpha`，颜色取样自贴图）。而遮罩只有 8 种颜色（[`effects`] 的
+    /// 颜色表），全都在 `\gFade` 里出现。
+    ///
+    /// 取舍：要么给 `rt-gfx` 加 tint（要改渲染器，不在本任务范围），
+    /// 要么按颜色上传最多 8 张 1×1 贴图（每张 4 字节，代价可忽略）。
+    /// 这里选后者 —— **不改 `rt-gfx`** 是本任务写作用域的硬约束。
+    overlay_tex: [Option<rt_gfx::TextureId>; 8],
+    /// 阻塞性过渡还剩多久（毫秒）。`0` = 没有在等。
+    ///
+    /// # 为什么这个等待放在表现层
+    ///
+    /// `\gFade` 在原版会让脚本停住（`sub_421D00` 的 `case '\\'` 在 handler
+    /// 返回非 0 时 `return 0`，本帧不再取指）。我们这里由
+    /// [`adv_driver::Advance::Transition`] 把这个事实报上来，表现层等到 0
+    /// 才调下一次 `advance()` —— 语义等价，但"谁来等"不同：
+    /// 驱动层没有时间轴，等不了。
+    ///
+    /// ⚠ 这不是"装饰性延时"：没有它，`\gFade` 会在同一帧被后续指令立刻
+    /// 覆盖掉（例如紧跟着的 `\SceneChg` 又起一段淡变），肉眼完全看不到淡变。
+    transition_left: f32,
+    /// 是否正在等阻塞性过渡。用 `bool` 而不是 `transition_left > 0.0`，
+    /// 这样 `ms == 0` 的极端值也能走完一次"交还控制权"的循环。
+    transition_pending: bool,
 }
 
 /// 选项框的运行期状态：版式 + 选项原文 + 光标。
@@ -812,6 +858,31 @@ impl AdvScene {
         if self.rat_layer.tick(ms) {
             // 只在真有槽到点时打一行，避免每帧刷屏
             println!("  .rat 动画到点（原版此处会解除脚本挂起，见 rat_layer 模块文档）");
+        }
+
+        // 画面效果推进（`\gFade` 的 alpha 斜坡、`\gFlash` 的 50 ms 节拍、
+        // `\gShakeStart` 的换偏移周期、`\SceneChg` 的 600 ms 淡入）。
+        //
+        // 与立绘淡入/`.rat` 同理放 `tick` 而不是 `sprites()`：`sprites()` 会被
+        // 输入事件额外调用一次（`on_input` 也调它），在那边推进会因为
+        // "按一次键"而加速时间轴。
+        self.effects.tick(dt * 1000.0);
+
+        // 阻塞性过渡的等待。到点了才允许 `advance()` 继续 —— 这是
+        // 原版 `\gFade` "脚本停住"的等价物（见 `transition_left` 的字段文档）。
+        //
+        // 判据用 `transition_left` 而不是 `effects.fade_running()`：
+        // 后者对 `\SceneChg` 的 600 ms 淡变也返回 `true`，而那段**不该**
+        // 阻塞脚本（`\SceneChg` 只排队不置 `pending_blocking`，见 `advance()`）。
+        // 两者都到点才算完：`&&` 保证掉帧时不会出现"脚本走了、画面还在淡"。
+        if self.transition_pending {
+            self.transition_left -= dt * 1000.0;
+            if self.transition_left <= 0.0 && !self.effects.fade_running() {
+                self.transition_pending = false;
+                self.transition_left = 0.0;
+                // 过渡演完了：继续让脚本往下走。
+                self.advance();
+            }
         }
     }
 
@@ -914,6 +985,22 @@ impl AdvScene {
     fn advance(&mut self) {
         match self.driver.advance() {
             Ok(adv) => {
+                // 阻塞性画面过渡（`\gFade` / `\SceneChg` 淡变）：
+                // 原版这时脚本**停住**，等过渡演完才继续。
+                //
+                // 所以我们记下剩余时长并**直接返回** —— 不设 `pending_page`、
+                // 不调 `begin_page()`，画面保持当前这一屏，
+                // 由 `tick()` 等时长走完后再次调 `advance()`。
+                //
+                // ⚠ 这里**不能**像别的分支那样"继续往下跑"：那会让
+                // 紧跟在 `\gFade` 后面的指令（典型是 `\SceneChg`）在同一帧
+                // 生效，淡变被瞬间覆盖 —— 表现就是"淡入淡出完全看不到"。
+                if let adv_driver::Advance::Transition { ms } = adv {
+                    self.transition_pending = true;
+                    self.transition_left = ms as f32;
+                    println!("  [画面过渡] 脚本暂停 {ms} ms（原版此处不取指）");
+                    return;
+                }
                 // 选项框：进入选择模式，**不**当作普通台词页处理。
                 if let adv_driver::Advance::Choices(options) = &adv {
                     let layout = choice::ChoiceLayout::new(options.len());
@@ -980,7 +1067,21 @@ impl AdvScene {
         // 一帧 ≈ 16 ms，肉眼无差；换来的是驱动层保持「不碰文件、不碰 GPU」的边界。
         self.apply_pending_rat_commands(renderer);
 
-        self.push_background(&mut sprites, renderer);
+        // 画面效果指令（`\gFade` / `\gCut` / `\gFlash` / `\gShake*`）。
+        //
+        // 与 `.rat` 同一条理由：要 `&mut Renderer`，所以在 `sprites()` 里执行。
+        // 代价是"指令晚一帧生效"，一帧 16 ms，肉眼无差。
+        //
+        // **必须在 `push_background` 之前**：`\gCut` 会改"名条该不该显示"，
+        // 而 `push_place` 在很后面读它；`\gFade` 的遮罩要压在**所有**东西
+        // 之上（最后 push），但它的状态在这里就更新好。
+        for cmd in self.driver.drain_effects() {
+            self.effects.apply(cmd);
+        }
+        // 抖动偏移要先拿到：`push_background` 与 `push_portraits` 都要叠加它。
+        let shake = self.effects.shake_offset();
+
+        self.push_background(&mut sprites, renderer, shake);
 
         // `.rat` 叠加层第 1 档：priority < 1280 = **立绘之下**
         // （实测只有 `1046` 一档 10 条，`phscr0Xb.rat`）。
@@ -995,7 +1096,7 @@ impl AdvScene {
         // UI 窗口是 `0xF000` = 61440 —— 远大于立绘，所以 UI 必须压住立绘。
         // 反过来的症状就是「选项框被人物挡住」，而原版是**选项框叠在立绘上**
         // （负责人正是拿这一点对比出差异的）。
-        self.push_portraits(&mut sprites, renderer);
+        self.push_portraits(&mut sprites, renderer, shake);
 
         // `.rat` 第 2 档：1280..=4352 = 立绘之上、UI 之前。
         self.push_rat_tier(rat_layer::Tier::AbovePortrait, &mut sprites);
@@ -1076,7 +1177,71 @@ impl AdvScene {
         // 保留是为了 priority 空间的完整性 —— 真出现时不必改代码）。
         self.push_rat_tier(rat_layer::Tier::AboveText, &mut sprites);
 
+        // 全屏遮罩（`\gFade` / `\gFlash` / `\SceneChg` 淡变）压在**所有东西之上**。
+        //
+        // 层序依据：原版全屏矩形的 priority 是 `0xFFFF` = 65535
+        // （`sub_429C40` / `sub_429660` 都写 `SetPriority(obj, 0xFFFF)`），
+        // 而 `docs/33` §6.6 记的层级是「淡入遮罩 0xFFFF > UI 0xF000 > 立绘 > 背景」。
+        // 所以它必须最后 push。
+        self.push_overlay(&mut sprites, renderer);
+
         sprites
+    }
+
+    /// 全屏遮罩：`\gFade` / `\gFlash` / `\SceneChg` 淡变的那一块色板。
+    ///
+    /// # 为什么要按颜色准备 8 张 1×1 贴图
+    ///
+    /// `SpriteDraw` 只有 `alpha`，没有 tint（[`effects`] 的颜色表有 8 项）。
+    /// 两条路：
+    ///
+    /// 1. 给 `rt-gfx` 加 tint 通道 —— 要改渲染器、顶点格式、着色器，
+    ///    **不在本任务的写作用域**（任务书明确要求不动 `crates/rt-gfx/`）；
+    /// 2. 每种颜色一张 1×1 纯色贴图，用 `with_alpha` 控透明度。
+    ///
+    /// 选 2：8 张 1×1 RGBA = 32 字节，`upload` 一生最多 8 次，
+    /// 与"改渲染器"的代价完全不成比例。而且 `draw_uv_alpha` 的混合是
+    /// `SrcAlpha/OneMinusSrcAlpha`（直通 alpha），1×1 纯色 + alpha 正是它
+    /// 期望的输入 —— 不需要 `unpremultiply` 之类的补偿。
+    fn push_overlay(&mut self, sprites: &mut Vec<SpriteDraw>, renderer: &mut Renderer) {
+        let Some((rgb, alpha, color_idx)) = self.effects.overlay() else {
+            return;
+        };
+        // alpha 为 0 的帧不画：`SpriteDraw` 画一个全透明全屏矩形虽然视觉上
+        // 无影响，但会白占一次全屏 blit 的填充率。淡入的第一帧正好是 0。
+        if alpha == 0 {
+            return;
+        }
+        let tex = match self.overlay_tex[color_idx] {
+            Some(id) => id,
+            None => {
+                let surf = fmt_image::Surface {
+                    width: 1,
+                    height: 1,
+                    pixels: vec![rgb[0], rgb[1], rgb[2], 255],
+                };
+                let id = renderer.upload(&surf);
+                self.overlay_tex[color_idx] = Some(id);
+                id
+            }
+        };
+        // 拉伸到整个逻辑分辨率：`clipped` 的 `dst_size` 决定"画多大"，
+        // 与贴图自身的 1×1 无关（`src` 取整张 1×1、`texture_size` 也是 1×1）。
+        //
+        // 用 `SCREEN_WIDTH/HEIGHT` 而不是写死 640/480 —— 逻辑分辨率是运行时值
+        // （`rt-gfx` 的全屏/等比缩放那套允许改），写死会在改分辨率时
+        // 只盖住左上角一块。
+        sprites.push(
+            SpriteDraw::clipped(
+                tex,
+                0.0,
+                0.0,
+                (SCREEN_WIDTH, SCREEN_HEIGHT),
+                (0, 0, 1, 1),
+                (1, 1),
+            )
+            .with_alpha(alpha),
+        );
     }
 
     /// 把某一档的 `.rat` 精灵追加到列表尾（= 画在这一层之上）。
@@ -1125,7 +1290,12 @@ impl AdvScene {
     /// 几秒内耗光 GPU 资源（`sprites()` 里那段注释记的就是这个坑，
     /// 文字层靠 `update_texture` 复用一张才没踩到）。
     /// 背景是**离散切换**的，天然只需要在换图时上传。
-    fn push_background(&mut self, sprites: &mut Vec<SpriteDraw>, renderer: &mut Renderer) {
+    fn push_background(
+        &mut self,
+        sprites: &mut Vec<SpriteDraw>,
+        renderer: &mut Renderer,
+        shake: (i32, i32),
+    ) {
         let want = self.driver.state().scene_chg;
 
         // 换了（含首次出现）就重新取图
@@ -1214,7 +1384,20 @@ impl AdvScene {
                 Some(sc) => (sc.x as f32, sc.y as f32),
                 None => (0.0, 0.0),
             };
-            sprites.push(SpriteDraw::new(tex, x, y));
+            // 震动偏移：原版 `sub_4294E0` 用
+            // `CGMan::Move(cgman, bg, adv+61552 + dx, adv+61556 + dy, 1)`
+            // 把背景**整体**平移 —— 基准就是 `\SceneChg` 给的 arg3/arg4
+            // （存在 `adv+61552/61556`）。
+            //
+            // 这里在绘制时叠加偏移而不是改 `bg_shown`：基准坐标是脚本状态，
+            // 偏移是瞬时表现，混进 `bg_shown` 会让
+            // 「`bg_shown != want` 就重载图」那条判据每帧都成立，
+            // 于是每帧都解压一张 1.2 MB 的背景。
+            sprites.push(SpriteDraw::new(
+                tex,
+                x + shake.0 as f32,
+                y + shake.1 as f32,
+            ));
         }
     }
 
@@ -1245,7 +1428,12 @@ impl AdvScene {
     ///
     /// 由 [`portrait::PortraitLayer`] 的计时给出 alpha，挂在 `SpriteDraw::with_alpha` 上。
     /// 淡入**不改变「画谁」**，所以它和状态机是两件独立的事。
-    fn push_portraits(&mut self, sprites: &mut Vec<SpriteDraw>, renderer: &mut Renderer) {
+    fn push_portraits(
+        &mut self,
+        sprites: &mut Vec<SpriteDraw>,
+        renderer: &mut Renderer,
+        shake: (i32, i32),
+    ) {
         // 1) 先把驱动这一帧给的三槽喂进状态机，决定每槽要做什么。
         //
         // `0` 的折叠在 `observe` 里做（`AdvState::portrait_slots` 在驱动层
@@ -1283,7 +1471,16 @@ impl AdvScene {
                 continue;
             };
             let alpha = self.portrait_layer.alpha(slot);
-            sprites.push(SpriteDraw::new(tex, x, y).with_alpha(alpha));
+            // 震动偏移：原版 `sub_4294E0` 把**三个立绘槽**也一起平移
+            // （`CGMan::Move` 每个槽都从它的基准坐标 + dx,dy 起算）。
+            //
+            // 叠加在绘制时而不是改 `portrait_pos`：`portrait_pos` 是
+            // "这一槽在画面上的基准位置"，跟贴图一起存（见字段注释），
+            // 改它会让 `PortraitLayer` 的状态与 HTTP 记录脱节。
+            sprites.push(
+                SpriteDraw::new(tex, x + shake.0 as f32, y + shake.1 as f32)
+                    .with_alpha(alpha),
+            );
         }
     }
 
@@ -1503,7 +1700,24 @@ impl AdvScene {
         }
 
         if let (Some(tex), Some((x, y))) = (self.place_tex, self.place_pos) {
-            sprites.push(SpriteDraw::new(tex, x, y));
+            // `\gCut` 控的是**名条显不显示**（`adv+61772`，见
+            // `crates/rt-vm/src/action.rs` 里 `Action::GCut` 的文档）。
+            //
+            // 原版这个档位作用在 `adv+61572/61576` **两个对象**上：
+            // `PLACE_WIN` 底框 + 名条本体（`sub_427480` 里
+            // `if (v22 == 1) v12 = a2; else v12 = 0;` 同时控这两个）。
+            // 我们这边底框属于 `ui_layout` 的 UI 层、名条是这张独立贴图，
+            // 所以这里只能控名条 —— 底框会留着。
+            //
+            // ⚠ **已知差异**：原版 `\gCut(2)` 会把 `PLACE_WIN` 的**空框**
+            // 也一起隐藏，我们只隐藏框里的图。要完全一致得让 `layout`
+            // 支持按名隐藏 `PLACE_WIN`（`ui_layout` 在别的任务写作用域里）。
+            //
+            // 贴图仍然保留（`place_tex` 不移除）：`\gCut(1)` 要能立刻显示回来，
+            // 而重新加载要解压 + 上传一次。
+            if self.effects.place_visible() {
+                sprites.push(SpriteDraw::new(tex, x, y));
+            }
         }
     }
 
