@@ -226,6 +226,52 @@ impl ResourceIndex {
 
     // ---- 常用路径的便捷访问（都来自表，不硬编码）----
 
+    /// 原版启动画面：`BASE/ENTRY` → director 类型号（`docs/83`）。
+    ///
+    /// # 原版怎么用它
+    ///
+    /// `sub_40454C` 附近的启动序列（`docs/83` §2.6）：
+    ///
+    /// ```asm
+    /// 004054BA  mov dword [esi], 8        ; 兜底 type=8
+    /// 004054CC  mov edx, [0x4D3634]       ; "BASE"
+    /// 004054D3  call [0x4D3314]           ; OpenSection("BASE")
+    /// 004054DD  mov edx, [0x4D3654]       ; "ENTRY"
+    /// 004054F3  call [0x4D32F0]           ; GetStrFromKey("ENTRY")
+    /// 004054FE  call 0x41B240             ; 字符串 → 类型号
+    /// 0040550A  mov [esi], eax            ; 直接当 type 用
+    /// 0040550E  mov dword [esi], 8        ; 查不到 → 兜底 8
+    /// 00405517  call 0x405C70             ; 创建 director
+    /// ```
+    ///
+    /// ⇒ **`ENTRY` 的字符串经 [`entry_type_of`] 转成一个数，那个数直接就是
+    /// director 的 type**，中间没有任何别的映射。
+    ///
+    /// # 本函数做什么、不做什么
+    ///
+    /// 只**读**并返回类型号 —— 它**不改变任何行为**（方案 C，`docs/83` §6）。
+    /// 当前启动路径仍由命令行参数决定（`main.rs` 的 `Action::Default` 进标题），
+    /// 与读到的值**恰好一致**（实测数据里 `ENTRY="title"` → 8 → 标题画面）。
+    ///
+    /// 之所以先做成「只观察」，是因为当前行为已经正确，改成「由它决定初始画面」
+    /// 只会多一条可能失败的启动路径（见 `docs/83` §6 方案 A 的取舍）。
+    ///
+    /// 返回 `None` = 表里没有 `BASE/ENTRY` 键，或值不在 [`entry_type_of`] 表里。
+    /// 调用方**不该**因此报错 —— 原版此时也是静默退回 type 8。
+    pub fn entry_type(&self) -> Option<u8> {
+        let raw = self.get("BASE", "ENTRY")?;
+        entry_type_of(raw)
+    }
+
+    /// `BASE/ENTRY` 的原始字符串（不解释成类型号）。
+    ///
+    /// 与 [`entry_type`](Self::entry_type) 分开是因为：日志里想同时显示
+    /// 「读了什么」和「解释成什么」，把两者压在同一个返回值里会让调用方
+    /// 无法区分「键不存在」与「键存在但值不认识」。
+    pub fn entry_raw(&self) -> Option<&str> {
+        self.get("BASE", "ENTRY")
+    }
+
     /// 所有 `.scn` 脚本所在容器，例如 `dat\gadat001.pak+`。
     pub fn scenario_root(&self) -> Option<AssetPath> {
         self.get_path("BASE", "SCENARIO")
@@ -555,6 +601,71 @@ fn count_placeholders(raw: &str) -> usize {
         i += 1;
     }
     n
+}
+
+/// `BASE/ENTRY` 字符串 → director 类型号（`docs/83` §2）。
+///
+/// # 数据来源
+///
+/// 原版 `sub_41B240` 是一张**线性查找表**（VA `0x4D43DC`，19 项 + 哨兵），
+/// 每项 8 字节 = `{名字指针 u32, 值 u32}`。
+///
+/// ⚠ **`esi` 的初值是 `0x4D43DC`，而它指向「值」字段，不是项首**
+/// （`docs/83` §2.2 记录了这段踩坑）。反汇编语义：
+///
+/// ```asm
+/// 0041B259  mov esi, 0x4D43DC     ; 指向第一项的【值】
+/// 0041B25E  mov eax, [esi - 4]    ; 名字 = esi-4（回退 4 字节）
+/// 0041B26C  add esi, 8            ; 下一项
+/// 0041B27B  mov eax, [edi*8 + 0x4D43DC]   ; 返回值 = esi
+/// ```
+///
+/// 所以「基址」`0x4D43DC` **不是结构体开头** —— 按「基址=项首」去解读会把
+/// 整张表读错位一格，得出「表里没有 `adv`」这种与三方证据都矛盾的结论。
+///
+/// # 为什么硬编码这张表
+///
+/// 它**不是游戏数据**，是引擎常量（编译进 `.exe` 的 `static` 数组）。
+/// 数据侧只有 `ENTRY` 那个**字符串**是可配的；字符串→数字的映射属于代码。
+/// 从 `.exe` 里读这张表需要随包分发游戏主程序，那是不该有的依赖。
+///
+/// # 与 `apps/desktop/src/adv_text.rs` 旧注释的交叉验证
+///
+/// 那里早就写着「`adv=1 map=5 slg=2 movie=9 new=11`」（`docs/29`）。
+/// 本轮实测四者**全部吻合**，构成第三方独立验证。
+///
+/// # 匹配规则
+///
+/// 原版用 `strcmp`（`0x4D33A0`）—— **大小写敏感**。这里照做，
+/// 不做 `eq_ignore_ascii_case`：数据里就是小写，放宽匹配会掩盖数据错误。
+pub fn entry_type_of(name: &str) -> Option<u8> {
+    // 顺序与原版表一致（`adv` 是第 0 项）。查找是线性的，与 `sub_41B240` 同构，
+    // 这样「表里第几项」可以直接对照反汇编。
+    const TABLE: [(&str, u8); 19] = [
+        ("adv", 1),
+        ("slg", 2),
+        ("slg_result", 3),
+        ("dialog", 4),
+        ("map", 5),
+        ("eyecatch", 6),
+        ("chaptertitle", 7),
+        ("title", 8),
+        ("movie", 9),
+        ("param", 10),
+        ("new", 11),
+        ("load", 12),
+        ("save", 13),
+        ("config", 14),
+        ("appendix", 15),
+        ("menu", 16),
+        ("gameover", 17),
+        ("ending", 18),
+        ("test", 19),
+    ];
+    TABLE
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|&(_, v)| v)
 }
 
 #[cfg(test)]
@@ -978,5 +1089,116 @@ mod tests {
         assert!(p.is_dir_prefix(), "`dat\\` 是纯目录前缀");
         assert!(!p.is_container_prefix(), "不是容器前缀");
         assert_eq!(p.pak(), None, "目录前缀不该被当成容器");
+    }
+
+    // ══════════════════════════════════════════════════════════════════
+    // `BASE/ENTRY` → director 类型（`docs/83`）
+    //
+    // 这张表是从 `GA_chs.exe` 的 `sub_41B240`（表 @ `0x4D43DC`）逐条 dump 出来的，
+    // 是引擎常量而不是游戏数据。下面这几条测试钉的是：
+    //   * 表内容与反汇编一致（防止有人「顺手改一下」）
+    //   * 匹配是**大小写敏感**的（原版用 strcmp）
+    //   * 真实数据里 `ENTRY` 确实是 `title` 且解析成 8
+    // ══════════════════════════════════════════════════════════════════
+
+    /// 19 项表逐条核对（值来自反汇编，不是抄文档）。
+    #[test]
+    fn entry_type_table_matches_disassembly() {
+        // 顺序即原版表顺序，索引也要对得上反汇编。
+        let expect = [
+            ("adv", 1u8),
+            ("slg", 2),
+            ("slg_result", 3),
+            ("dialog", 4),
+            ("map", 5),
+            ("eyecatch", 6),
+            ("chaptertitle", 7),
+            ("title", 8),
+            ("movie", 9),
+            ("param", 10),
+            ("new", 11),
+            ("load", 12),
+            ("save", 13),
+            ("config", 14),
+            ("appendix", 15),
+            ("menu", 16),
+            ("gameover", 17),
+            ("ending", 18),
+            ("test", 19),
+        ];
+        for (name, ty) in expect {
+            assert_eq!(super::entry_type_of(name), Some(ty), "{name} 应为 {ty}");
+        }
+        // 19 项都在；编号 1..=19 连续无缺口。
+        let mut seen: Vec<u8> = expect.iter().map(|&(_, v)| v).collect();
+        seen.sort_unstable();
+        assert_eq!(seen, (1..=19).collect::<Vec<u8>>(), "编号应为 1..=19 连续");
+    }
+
+    /// **`adv` 必须在表里且等于 1**。
+    ///
+    /// 这条单独写是因为它是本轮调研中**最容易搞错**的一格：
+    /// 如果按「基址 = 项首」去读 `0x4D43DC` 那张表，会整张错位一格，
+    /// 得出「表里没有 `adv`」——而那与 `docs/29`、`adv_text.rs` 的注释、
+    /// 以及 `ENTRY="title"` 的实测三方都矛盾（`docs/83` §2.2）。
+    #[test]
+    fn adv_is_one_not_missing() {
+        assert_eq!(super::entry_type_of("adv"), Some(1));
+    }
+
+    /// `title` = 8，且这正是「启动兜底 type」的值。
+    ///
+    /// 原版 `0x4054BA` 先写死 `type=8`，`0x40550A` 再用 `ENTRY` 解析结果覆盖，
+    /// `0x40550E` 解析失败时又写回 8。`ENTRY="title"` ⇒ 正常值与兜底值相同，
+    /// 所以「读表失败」和「读到 title」在原版里**表现一致**。
+    #[test]
+    fn title_is_eight_and_equals_fallback() {
+        assert_eq!(super::entry_type_of("title"), Some(8));
+    }
+
+    /// 匹配**大小写敏感**（原版 `strcmp`）。
+    #[test]
+    fn entry_type_is_case_sensitive() {
+        assert_eq!(super::entry_type_of("Title"), None);
+        assert_eq!(super::entry_type_of("TITLE"), None);
+        assert_eq!(super::entry_type_of("ADV"), None);
+        // 未知值也必须是 None，而不是被猜成某个默认号。
+        assert_eq!(super::entry_type_of(""), None);
+        assert_eq!(super::entry_type_of("chaptertitle "), None, "尾空格不容错");
+    }
+
+    /// **真数据**：`ga_base.tbl` 的 `BASE/ENTRY` 是 `title`，解析成 8。
+    ///
+    /// 没有资源目录时跳过（与既有 `real_data` 测试同一策略）。
+    #[test]
+    fn real_data_entry_is_title_and_resolves_to_eight() {
+        let Ok(assets) = crate::assets_source::Assets::open_default() else {
+            return;
+        };
+        let Ok(bytes) = assets.read_hash(nametable::filehash("ga_base.tbl")) else {
+            return;
+        };
+        let Ok(idx) = ResourceIndex::parse(&bytes) else {
+            return;
+        };
+
+        assert_eq!(idx.entry_raw(), Some("title"), "实测 BASE/ENTRY 应为 title");
+        assert_eq!(idx.entry_type(), Some(8), "title 应解析成 8");
+    }
+
+    /// 缺 `ENTRY` 键时 `entry_raw`/`entry_type` 都返回 `None`，**不 panic**。
+    ///
+    /// 调用方（`main.rs` 的启动日志）依赖「读不到 = None」这条契约
+    /// 来做到「绝不因为诊断日志而中断启动」。
+    #[test]
+    fn missing_entry_is_none_not_panic() {
+        // 构造一张只有别的段/键的最小 IIDX：复用真实表的字节太脆，
+        // 直接测一个空 entries 的实例更直接。
+        let idx = ResourceIndex {
+            entries: Default::default(),
+            tex_bits: 32,
+        };
+        assert_eq!(idx.entry_raw(), None);
+        assert_eq!(idx.entry_type(), None);
     }
 }

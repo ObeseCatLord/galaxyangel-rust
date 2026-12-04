@@ -709,14 +709,14 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/adv_driver.rs:1012",
+        location: "apps/desktop/src/adv_driver.rs:1050",
         what: "驱动层：`\\Wait(t)` 且 `ms > 0` → 报出 `Advance::Wait{ms}` 并**立刻返回**，不让脚本越过停顿",
         // 这条曾经是缺陷：`Action::Wait` 落在 `| Action::Other { .. }` 分支里
         // 被 `..` 吃掉，全库 771 次 `\\Wait` 的停顿全部无声消失。
         // 「停顿按秒计时」的证据在 docs/64（`GetTickCount()+秒×1000`），
         // 但「VM 停住 vs 表现层倒计时」谁负责，是移植侧的结构选择。
         //
-        // 2026-12 细化：现在多了 `ms > 0` 前置判断（`adv_driver.rs:1009`）——
+        // 2026-12 细化：现在多了 `ms > 0` 前置判断（`adv_driver.rs:1047`）——
         // `ms == 0` 是「不用等」，报出去反而让调用方白起一个倒计时。
         // 这是**行为细化，不是漂移**：`ms > 0` 那支的语义（报出并返回）没变，
         // 所以这里改的是行号 + 把新条件写进 `what`，而不是换一条行为。
@@ -724,6 +724,30 @@ pub const BEHAVIORS: &[Behavior] = &[
             doc: "64-VM指令逐条核实.md",
             line: 670,
             addr: "GetTickCount",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/adv_driver.rs:1202",
+        what: "驱动层：跨文件跳转时把每次 `\\>` 的目标按序记进 `jumps`（**观测点**）",
+        // ── 为什么这条的证据不指向测试自己 ────────────────────────────
+        //
+        // `reusing_assets_does_not_change_the_story_chain` 里断言了
+        // `JUMPS|IDS0100,IDS0101,IDS2100,IDS3000` 这个绝对基线。
+        // 但**测试断言不能给测试自己作证** —— 那样台账只是在说「我断言我对」
+        // （`docs/01` 事故 9 的变体：拿不可验证的东西当证据）。
+        //
+        // 所以这里钉的是**观测点存在**：`jumps.push` 是个真实的落点，
+        // 而它记下的 `target` 来自 `.scn` 里 `>` 的操作数，
+        // 经 `id.tbl` 的 `CODE`/`FILENAME` 映射解析（`docs/62:50-56`，800/800 段规律）。
+        // **数据是原版的，我们只负责不把它解析错** —— 这才是外部事实。
+        //
+        // 期望的具体数值见 `docs/82:296`（`JUMPS|IDS0100,IDS0101,IDS2100,IDS3000`）。
+        // 该测试还额外挡了一个「一致地坏掉」的假绿：只断言两条路径相等时，
+        // 两边同时失败也满足相等（`docs/82` §6.3 变异验证踩到的坑）。
+        evidence: Evidence::MachineCode {
+            doc: "62-剧本ID表与偏移表.md",
+            line: 56,
+            addr: "ID_0100",
         },
     },
     Behavior {
@@ -1236,7 +1260,7 @@ pub const DOC_CONFLICTS: &[DocConflict] = &[DocConflict {
 /// 所以再加一道：**HEAD 变了，台账就必须由人确认一次**。确认的动作就是
 /// 把 `LEDGER_BASELINE_COMMIT` 改成新 commit —— 改动本身出现在 diff 里，
 /// 审阅的人一眼就能看到「哦，他核对过了」。
-pub const LEDGER_BASELINE_COMMIT: &str = "7b13107";
+pub const LEDGER_BASELINE_COMMIT: &str = "e45ba1f";
 
 /// 仓库根目录（`apps/desktop` 往上两级）。
 fn repo_root() -> PathBuf {
@@ -1461,6 +1485,9 @@ const EXTRA_BEHAVIOR_MARKERS: &[&str] = &[
     "exit_requested",     // title::state（退出按钮 → 置位）
     "take_exit_request",  // title::mod（宿主读位）
     "request_exit",       // title::mod / rt-gfx（帧末关窗）
+    // ---- 2026-12（`e45ba1f`）新增 ----
+    // 跨文件跳转的观测落点。它不是「输入家族」形态，但决定玩家走哪条剧情线。
+    "jumps.push",         // adv_driver（`\>` 目标按序入账）
 ];
 
 /// 一处扫描命中。

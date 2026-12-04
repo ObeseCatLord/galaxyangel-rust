@@ -83,6 +83,26 @@ fn main() -> ExitCode {
         println!("逻辑分辨率: {w}x{h}（默认 640x480）");
     }
 
+    // 原版启动会读 `ga_base.tbl:BASE/ENTRY` 决定初始 director（`docs/83` §2.6）。
+    //
+    // # 这一行只是「观察」，不决定任何行为
+    //
+    // 我们的启动画面仍由命令行参数决定（见下面 `match cli.action`）。
+    // 之所以先只打印而不接进分派，是因为：
+    //
+    // * 当前行为**已经正确** —— 实测数据里 `ENTRY="title"` → type 8 → 标题画面，
+    //   而无参启动正是 `Action::Default` → 标题画面。**两边一致。**
+    // * 把它接进分派只会**多一条可能失败的启动路径**（表读不到、值不认识），
+    //   而收益（支持 mod 改 `ENTRY`）目前不是真实需求。
+    //
+    // 详细取舍见 `docs/83` §6（方案 A 未采纳 / 方案 C 采纳）。
+    //
+    // 价值在于：`ENTRY` 从此**被真的读过一次并出现在日志里**。
+    // 在此之前它是纯死值 —— 如果哪天换了一份数据、`ENTRY` 不是 `title`，
+    // 我们能立刻从日志看出来「数据和我们的行为已经不一致了」，
+    // 而不是等玩家报告「进错画面」。
+    report_entry_scene();
+
     match cli.action {
         Action::Help => {
             cli::print_help();
@@ -99,5 +119,88 @@ fn main() -> ExitCode {
         // 之前这里是 `plain::windowed()`，只画一张 `pawwin.t32` —— 一个没有
         // 任何按钮的死画面，看起来像「游戏坏了」。
         Action::Default => modes::title::windowed_title(None, None, false, None),
+    }
+}
+
+/// 打印 `ga_base.tbl:BASE/ENTRY` 及其解释出的 director 类型（`docs/83`）。
+///
+/// # 铁律：这个函数**绝不能失败**
+///
+/// 它只写一行诊断日志。任何 I/O 错误、解析错误、缺键都必须被**吞掉并附上原因**，
+/// 绝不能让启动因此中断 —— 玩家不该因为一行日志看不到标题画面。
+///
+/// 因此这里**不用** `?`、不 `panic`、不 `unwrap`，并且调用方也不检查返回值。
+///
+/// # 三种输出形态
+///
+/// ```text
+/// [启动] BASE/ENTRY = "title" → director type 8（标题画面）
+/// [启动] BASE/ENTRY = "???" → 不认识的值（原版此处同样退回标题画面）
+/// [启动] BASE/ENTRY 读取失败（<原因>），按原版兜底进标题画面
+/// ```
+///
+/// 第三种覆盖：资源目录不存在、`ga_base.tbl` 打不开、表解析失败、缺 `ENTRY` 键。
+/// 全部**不是**致命错误 —— 原版在缺 `ENTRY` 时也是静默退回 type 8。
+fn report_entry_scene() {
+    // 资源打不开是「没装游戏数据」的正常情况（CI、单元测试），
+    // 不是错误，所以措辞用「读取失败」而不是「错误」。
+    let index = match crate::assets_source::Assets::open_default()
+        .and_then(|a| a.read_hash(nametable::filehash("ga_base.tbl")))
+        .map_err(|e| e.to_string())
+        .and_then(|bytes| resource_index::ResourceIndex::parse(&bytes))
+    {
+        Ok(idx) => idx,
+        Err(why) => {
+            println!("[启动] BASE/ENTRY 读取失败（{why}），按原版兜底进标题画面");
+            return;
+        }
+    };
+
+    // 分开处理「键不存在」与「值不认识」：这两者对排查的意义完全不同
+    // （前者是数据缺键，后者是数据写错），压成一句话会让人误判。
+    let Some(raw) = index.entry_raw() else {
+        println!("[启动] BASE/ENTRY 键不存在，按原版兜底进标题画面");
+        return;
+    };
+
+    match index.entry_type() {
+        Some(ty) => println!(
+            "[启动] BASE/ENTRY = {raw:?} → director type {ty}（{}）",
+            entry_scene_label(ty)
+        ),
+        None => println!(
+            "[启动] BASE/ENTRY = {raw:?} → 不认识的值（原版此处同样退回标题画面）"
+        ),
+    }
+}
+
+/// director 类型号 → 中文短标签（只用于日志，不参与任何逻辑）。
+///
+/// 与 [`resource_index::entry_type_of`] 是**反向**的同一张表。
+/// 不合并成一个函数是因为用途不同：那个负责「字符串→号」（决定行为），
+/// 这个负责「号→给人看的字」（纯诊断）。混在一起会让「日志措辞」
+/// 和「行为依据」耦合 —— 改个标签就可能改错行为。
+fn entry_scene_label(ty: u8) -> &'static str {
+    match ty {
+        1 => "ADV 剧情",
+        2 => "SLG",
+        3 => "SLG 结果",
+        4 => "对话",
+        5 => "地图 / 舰内游走",
+        6 => "过场插画（EYECATCH）",
+        7 => "章节标题",
+        8 => "标题画面",
+        9 => "影片",
+        10 => "参数设置",
+        11 => "新游戏",
+        12 => "读档",
+        13 => "存档",
+        14 => "设置",
+        15 => "鉴赏",
+        16 => "菜单",
+        17 => "游戏结束",
+        18 => "结局",
+        19 => "测试",
+        _ => "未知类型",
     }
 }
