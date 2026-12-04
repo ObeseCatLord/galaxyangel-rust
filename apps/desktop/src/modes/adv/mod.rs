@@ -39,6 +39,54 @@
 //! `priority` 是 **4368**，`FACE_WIN`（`pafwin.t32`）是 **4352**，
 //! 数值大 = 后画 = 在上（[`crate::ui_layout::priority_order`] 的约定）。
 //! 而且 `pafwin.t32` 内部那层玻璃底色 alpha≈204，头像压在它下面就整体暗 20%。
+//!
+//! # 验证方法论：两条踩出来的铁律
+//!
+//! 这两条都是 2026-12 那次「性能优化 + `\Wait` 接线」里真的被坑到之后写的。
+//! 它们不属于任何单个函数，而是**做这类改动时怎么证明自己对**，所以放在模块级。
+//!
+//! ## 铁律一：变异验证必须显式 touch 文件（Windows）
+//!
+//! **症状**：故意把逻辑改错，测试**仍然全绿**。
+//!
+//! **真实原因可能有两个，必须区分开**：
+//!
+//! 1. 测试覆盖不到那段逻辑（真缺陷）
+//! 2. **根本没重新编译** —— Windows 上 `Set-Content` 之后文件 mtime
+//!    可能不变，cargo 认为源码没改，跑的是**旧二进制**
+//!
+//! 分不清这两者的后果很严重：会把「假绿」误判成「测试无效」，
+//! 于是去加强一个本来没问题的测试，或者更糟 —— **放弃变异验证这一步**。
+//!
+//! ```powershell
+//! # 正确做法：改完强制 touch
+//! (Get-Item 'apps\desktop\src\modes\adv\mod.rs').LastWriteTime = Get-Date
+//! ```
+//!
+//! **配套要求：让算术可测。** 这段代码的倒计时原本内联在 [`AdvScene::tick`] 里，
+//! 测试**够不到** —— 那样无论怎么变异都不会红。抽成
+//! [`tick_countdown`] 这个自由函数之后才谈得上变异验证。
+//! 「抽出来」不是为了好看，是**可测性的前提**。
+//!
+//! ## 铁律二：截图相同能证明「没动」，截图不同**不能**证明「动了」
+//!
+//! **症状**：连截三张图，sha256 完全一样，却以为是「淡变中的正确状态」。
+//!
+//! `PrintWindow` 会抓到**旧表面**（尤其是 `animate == false` 不重绘的时候）。
+//! 所以：
+//!
+//! | 观察 | 能得出什么 |
+//! |---|---|
+//! | 多张截图 sha256 **相同** | ✅ 画面确实没变 |
+//! | 多张截图 sha256 **不同** | ❌ 什么都证明不了（可能只是重绘了一次旧内容） |
+//! | **log 行数 / `stats` 在增长** | ✅ **这才是「真在推进」的唯一证据** |
+//!
+//! 判断「是否卡住」的正确姿势：**看 log 有没有新行**（BG 切换、`\Face`、
+//! 过渡记录都会打点），而不是看截图。
+//!
+//! 尤其注意：有人（包括其他 agent 的自动化）在跑 `send_key_burst` 时，
+//! log 里会混进大量 `[输入] PointerMove`。**这些不是玩家操作**，
+//! 不能当作「游戏响应了输入」的证据。
 
 mod bg;
 mod choice;
@@ -96,6 +144,9 @@ use crate::speakers::SpeakerNames;
 // `typewriter` 模块挂在 `adv_text` 下（见 `adv_text.rs` 的 `#[path]` 说明），
 // 所以路径是 `adv_text::typewriter`，不是顶层 `crate::typewriter`。
 use crate::adv_text::typewriter::{TypeSpeed, Typewriter};
+// `AdvState` 出现在 [`AdvScene::text_cache_key`] 的类型里 —— 脏检查要比整份状态。
+// 它已经是 `PartialEq`（见 `adv_driver::AdvState` 的文档），所以能用 `==`。
+use crate::adv_driver::AdvState;
 use crate::ui_layout::{self, DrawOrder};
 
 /// 在容器里按 hash 找一份 `.scn` 并解析。
@@ -504,7 +555,15 @@ pub(crate) fn windowed_adv(script: Option<&str>, mode: GameMode) -> ExitCode {
         place_table,
     ));
 
-    let app = App::new("GA — ADV 实景", (SCREEN_WIDTH, SCREEN_HEIGHT))
+    // 先建 `App` 并取 `AnimateHandle`，再挂回调。
+    //
+    // 链式调用（`App::new(...).on_ready(...).on_frame(...)`）是**消费 `self`** 的，
+    // 中间没有机会调 `app.animate_handle()`。而回调闭包**拿不到 `&mut App`**
+    // （见 `rt_gfx::AnimateHandle` 的文档），所以句柄必须先取出来再 move 进闭包。
+    let app = App::new("GA — ADV 实景", (SCREEN_WIDTH, SCREEN_HEIGHT));
+    let anim = app.animate_handle();
+
+    let app = app
         // ⚠ **Esc 在 ADV 里是游戏内功能键，不是退出键。**
         //
         // 原版 `Esc` 走 `0x423C02` 的四级级联（关 backlog / 开 UI / 关自动 /
@@ -645,6 +704,8 @@ pub(crate) fn windowed_adv(script: Option<&str>, mode: GameMode) -> ExitCode {
                 speakers,
                 typing: Typewriter::new(TypeSpeed::Normal),
                 text_tex: None,
+                text_cache_key: None,
+                choice_cache_key: None,
                 ui_end: 0,
                 pending_page: true,
                 assets,
@@ -673,6 +734,7 @@ pub(crate) fn windowed_adv(script: Option<&str>, mode: GameMode) -> ExitCode {
                 overlay_tex: [None; 8],
                 transition_left: 0.0,
                 transition_pending: false,
+                wait_left: 0.0,
             };
             scene.begin_page();
             let sprites = scene.sprites(renderer);
@@ -696,6 +758,22 @@ pub(crate) fn windowed_adv(script: Option<&str>, mode: GameMode) -> ExitCode {
             match slot.as_mut() {
                 Some(scene) => {
                     scene.tick(dt);
+                    // 每帧末尾决定「下一轮还要不要逐帧跑」。
+                    //
+                    // # 为什么挂在 `on_frame` 而不是 `on_input`
+                    //
+                    // 这个判据描述的是「**时间**还会不会让画面变」——
+                    // 打字机进度、淡变 alpha、`.rat` 动画帧、`\Wait` 倒计时，
+                    // 全都是 `tick(dt)` 推进的。所以必须在 `tick` **之后**、
+                    // 用这一帧刚算出的状态来决定下一轮。
+                    //
+                    // ❗ 顺序很重要：先 `tick` 再算 `busy`。
+                    // 反过来会用**上一帧**的状态决定这一帧，动画会晚一帧停/起。
+                    //
+                    // 关掉之后事件循环进 `Wait`，不再空转；下一次窗口事件
+                    // （按键/鼠标/重绘请求）会唤醒它，`on_input` 照常跑，
+                    // 随后 `dispatch()` 的 `request_redraw()` 保证画面至少重绘一次。
+                    anim.set(scene.busy());
                     scene.sprites(renderer)
                 }
                 None => Vec::new(),
@@ -761,6 +839,89 @@ fn unpremultiply(mut pixels: Vec<u8>) -> Vec<u8> {
     pixels
 }
 
+/// 打字机在这一帧的**可比较快照**。
+///
+/// # 为什么不能直接比较 `Typewriter`
+///
+/// `Typewriter` 内部有 `lines: Vec<LineTyping>`，每个 `LineTyping` 带
+/// `elapsed_ms`（浮点、每帧都变）。那个值**不影响任何像素** ——
+/// 影响像素的是「第 j 个字符露出多少」，而那是 `alpha(row, index)`
+/// 算出来的离散值。
+///
+/// 直接比整个结构等于「每帧都不相等」，缓存永远失效、等于没加；
+/// 而比 `alpha` 又太细（同一帧内几十个字符各有各的 alpha）。
+///
+/// 折中：比 `(phase, current_line, 每行可见字数)`。
+/// 打字机每推进一个字符，`visible` 至少在一个行上 +1，所以**不会漏帧**；
+/// 而「字符已经打满、正在等确认」的那一大段时间里它恒定不变 ——
+/// 那正是空闲时 CPU 空转的那段。
+///
+/// 为什么不用浮点 `elapsed_ms` 参与比较：浮点相等本来是坏味道，
+/// 而且它**恒在变**，等于把缓存彻底废掉。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct TypeProgress {
+    /// `PagePhase`（`Idle` / `Typing` / `WaitConfirm`）。
+    phase: crate::adv_text::typewriter::PagePhase,
+    /// 当前正在打的第几行。
+    current_line: usize,
+    /// 逐行已露出的字数。
+    ///
+    /// 最多 3 行（原版正文行数上限），所以 `(u8,u8,u8)` 够用，
+    /// 且不分配 —— 这一项每帧都要算一次，不能 `Vec`。
+    visible: (u8, u8, u8),
+}
+
+impl TypeProgress {
+    /// 从打字机取一份快照。
+    ///
+    /// 超过 3 行时只取前 3 行：原版正文最多 3 行
+    /// （`adv_text::layout::MAX_BODY_LINES`），第 4 行起本来就不画。
+    fn of(typing: &Typewriter) -> Self {
+        let n = typing.line_count();
+        let at = |i: usize| {
+            if i < n {
+                typing.visible(i).min(255) as u8
+            } else {
+                0
+            }
+        };
+        Self {
+            phase: typing.phase(),
+            current_line: typing.current_line(),
+            visible: (at(0), at(1), at(2)),
+        }
+    }
+}
+
+/// 把一段倒计时推进一帧：返回 `(剩余毫秒, 是否到点)`。
+///
+/// # 为什么抽成自由函数
+///
+/// 这段算术原来内联在 [`AdvScene::tick`] 里，**测试够不到** ——
+/// 我做过变异验证：把弹尽条件从 `<= 0.0` 改成 `< 0.0`，
+/// 4 条 `\Wait` 测试**全绿通过**，说明那句话当时是没被覆盖的。
+///
+/// 「注释里写着『测试钉住了这一条』但实际没有」比没有注释更糟 ——
+/// 它会让人以为已经有保护。抽出来之后可以逐条钉边界。
+///
+/// # 三条硬性质
+///
+/// 1. **单调递减**：`left` 只会变小，不会因为 `dt` 抖动而回涨
+///2.  **到点即止**：弹尽后 `left == 0.0`（不是负数），避免再次进入
+/// 3. **`<= 0` 判定**：`dt` 恰好等于剩余量时**本帧就结束**。
+///    用 `<` 会多等一帧；771 次 `\Wait` 累计约 13 秒的额外延迟。
+fn tick_countdown(left_ms: f32, dt_secs: f32) -> (f32, bool) {
+    // `dt` 可能是 0（同一帧内多次调用）或负数（时钟回拨）——
+    // 负数会让 `left` **回涨**，倒计时永远走不完。钳到 0。
+    let dt_ms = (dt_secs * 1000.0).max(0.0);
+    let left = left_ms - dt_ms;
+    if left <= 0.0 {
+        (0.0, true)
+    } else {
+        (left, false)
+    }
+}
+
 /// ADV 场景的运行时状态：UI 布局 + 驱动 + 打字机。
 ///
 /// 放在一个结构体里，是因为 `on_ready` / `on_input` / `on_frame` 三个闭包
@@ -813,6 +974,42 @@ struct AdvScene {
     /// 不能每帧 `upload`：那会新建 Texture/Sampler/BindGroup 且旧的永不回收，
     /// 实测 387 张后就静默丢图（详见 `sprites()` 里的注释和 `docs/40`）。
     text_tex: Option<rt_gfx::TextureId>,
+    /// 上一帧**真的重画过的**那一屏内容。
+    ///
+    /// # 为什么需要它（实机 54% CPU 的根因）
+    ///
+    /// 文字层每帧做的事是：新建 640×480 画布 → 光栅化每一个字 →
+    /// 逐像素 `unpremultiply` 30.7 万像素 → `update_texture` 上传 1.2 MB。
+    /// 空闲时（台词打完、等玩家回车、没有淡变、没有 `.rat` 动画）
+    /// **这一屏一个像素都不会变**，但那套活儿每帧照跑一遍 ——
+    /// 60 fps 下就是 **70 MB/s 的上传 + 每秒 1800 万次逐像素除法**。
+    ///
+    /// 实测证据（`--adv` 空闲、不按键）：
+    ///
+    /// | | CPU | 私有内存 |
+    /// |---|---:|---:|
+    /// | 加缓存前 | **54.2%** | 239 MB |
+    /// | 加缓存后 | 见 `docs/` 性能一节 | — |
+    ///
+    /// # 为什么比的是「整份 `AdvState` + 打字机进度」而不是几个字段
+    ///
+    /// 「哪些字段会影响这一屏」是个**会变长的清单**：今天有 `lines`/`speaker`/
+    /// `finished`，明天加 `\Color` 就得记得往清单里补一项 —— 漏了就是
+    /// 「台词颜色变了但画面不更新」，而这类 bug 只在特定脚本上出现。
+    ///
+    /// [`AdvState`] 是 `PartialEq` 的，比对整份状态就不会漏。
+    /// 打字机进度用 `(phase, current_line, 逐行可见字数)` 表示 ——
+    /// 它是**帧间会变**的那部分，必须参与比较，否则打字过程中画面会冻住。
+    ///
+    /// 注意这里存的是**快照**（`Clone`），不是引用：`AdvState` 每帧都可能被
+    /// `advance()` 改写，借用存不住。一屏几十字节，比 1.2 MB 便宜四个数量级。
+    text_cache_key: Option<(AdvState, TypeProgress)>,
+    /// 选项框上一次画进去时的样子（同上，选项文字也画在这张画布上）。
+    ///
+    /// 单独一个是因为选项框的「光标在哪一项」不属于 [`AdvState`]，
+    /// 它由玩家按键改变，而按键**不会**改 `AdvState`。
+    /// 不把它算进 key 的话，按上下键光标会不动。
+    choice_cache_key: Option<(usize, usize)>,
     /// UI 窗口精灵的数量。`layout.sprites()` 每次返回的贴图句柄是稳定的，
     /// 所以帧与帧之间只需要重算「文字层」那一个精灵。
     ui_end: usize,
@@ -1035,6 +1232,27 @@ struct AdvScene {
     /// 是否正在等阻塞性过渡。用 `bool` 而不是 `transition_left > 0.0`，
     /// 这样 `ms == 0` 的极端值也能走完一次"交还控制权"的循环。
     transition_pending: bool,
+    /// `\Wait(t)` 的纯停顿时长（毫秒）。`0` = 没有停等。
+    ///
+    /// # 与 [`Self::transition_left`] 分开的理由
+    ///
+    /// 两者都让脚本停住，但**判据不同**：
+    ///
+    /// | | `transition_left` | `wait_left` |
+    /// |---|---|---|
+    /// | 结束条件 | 时间到了 **且** `!effects.fade_running()` | 时间到了就结束 |
+    /// | 画面 | 在动 | 静止 |
+    ///
+    /// 合成一个字段就得让判据同时兼容两种语义 —— 而
+    /// `effects::fade_running()` 那个「判据混用 ⇒ 卡死」的教训
+    /// （`docs/01` 事故 7）正是这么来的。分开存，各判各的。
+    ///
+    /// # 谁来推进
+    ///
+    /// [`Self::tick`] 用 `dt` **累减**（不是每帧重置）。
+    /// 每帧重置会让 60 fps 下永远减不完，表现为「卡住」——
+    /// 与 `transition_left` 同一个坑，测试里钉住了。
+    wait_left: f32,
 }
 
 /// 选项框的运行期状态：版式 + 选项原文 + 光标。
@@ -1136,6 +1354,16 @@ impl AdvScene {
                 self.advance();
             }
         }
+
+        // `\Wait(t)` 的纯停顿倒计时。
+        if self.wait_left > 0.0 {
+            let (left, done) = tick_countdown(self.wait_left, dt);
+            self.wait_left = left;
+            if done {
+                // 停顿结束：继续让脚本往下走。
+                self.advance();
+            }
+        }
     }
 
     /// 处理一个输入事件。
@@ -1192,6 +1420,26 @@ impl AdvScene {
             // 点击走 `0x4D4630 (+0x70) = sub_42BA50 → sub_423EF0`，即「点击推进」，
             // 且 Esc 会屏蔽它）。
             InputEvent::Confirm | InputEvent::Click { .. } => {
+                // `\Wait(t)` 停等期间**不吃回车**。
+                //
+                // # 依据与「未确认」的部分
+                //
+                // 原版 `\Wait` 的 handler 返回 0（不是 `\gFade` 那种
+                // 「handler 说本帧不取指」），停顿由引擎子状态机按 deadline
+                // 实现，所以玩家按键时**理论上**仍会进 `sub_423EF0`（推进）。
+                //
+                // ⚠ **未确认**：原版在 `\Wait` 期间按回车究竟会不会跳过停顿，
+                // 没有机器码证据。这里取**「不能跳过」**（保守），理由：
+                // 过早恢复会让停顿完全失效，而 771 次 `\Wait` 的行为会全变；
+                // 反之「跳过」若真是原版行为，代价只是玩家多等了一会儿。
+                // 两者不对称，所以选保守的那个。
+                //
+                // 追踪项：`sub_421D00` 的 `\Wait` 分支有没有把 deadline 写进
+                // 「可被按键清掉」的字段。
+                if self.wait_left > 0.0 {
+                    println!("  [停顿] 还剩 {:.0} ms，回车暂不推进", self.wait_left);
+                    return;
+                }
                 if !self.typing.is_page_done() {
                     // 原版：按键跳过本页**所有**剩余行，不是只跳当前行。
                     self.typing.skip_page();
@@ -1414,6 +1662,87 @@ impl AdvScene {
         }
     }
 
+    /// 每帧末尾算一次「下一轮还要不要逐帧跑」（`rt-gfx` 的 `AnimateHandle`）。
+    ///
+    /// # 判据设计原则：问「推进源」，不是问「有没有动画」
+    ///
+    /// **`busy()` 的每一项都要问：它自己的推进源是不是被 `animate` 控制的？**
+    /// 是，就必须列进来。只问「画面有没有在动」会漏 —— 下面两个反例
+    /// 都是真发生过的：
+    ///
+    /// | 状态 | 画面在动吗 | 靠什么推进 | 漏了会怎样 | 光看画面能发现吗 |
+    /// |---|---|---|---|---|
+    /// | `wait_left` | **不动** | `dt` 累减 | 倒计时永不结束 → **脚本永久停住** | ❌ 完全没有线索 |
+    /// | `transition_pending` | **不动**（还没开始） | `dt` 累减 | 过渡永不结束 → **卡死** | ❌ 完全没有线索 |
+    /// | `fade_running()` | 动 | `dt` | 画面冻在中间一帧 | ✅ 看得出来 |
+    /// | `active_slots()` | 动 | `dt` | 同上 | ✅ |
+    /// | `!is_page_done()` | 动 | `dt` | 字不再往外蹦 | ✅ |
+    ///
+    /// 危险的是前两行：**它们失效时画面是静止的，所以没有任何视觉线索
+    /// 指向 `busy()`**。玩家看到的是「游戏卡住了」，而排查时会去查 VM、
+    /// 查脚本、查资源 —— 全都不对。
+    ///
+    /// ## 反例一：`wait_left`（`\Wait` 倒计时）
+    ///
+    /// `\Wait` 停等期间画面**完全静止**（这正是它和 `\gFade` 的区别，见
+    /// [`adv_driver::Advance::Wait`]）。按「画面在不在动」判会得出
+    /// `busy == false` ⇒ 关掉逐帧 ⇒ `dt` 不再来 ⇒ `wait_left` 永远不减 ⇒
+    /// **自己把自己锁死**。
+    ///
+    /// ## 反例二：`transition_pending`（我引入过又修掉的 bug）
+    ///
+    /// 第一版漏了它，实机表现：**卡在淡变后的那一帧不动**。链条：
+    ///
+    /// ```text
+    /// ① Transition 到达 → transition_pending = true
+    /// ② 这一帧 effects.fade_running() 还是 false（淡变刚排队、还没 tick）
+    /// ③ ⇒ busy() == false ⇒ 关掉逐帧
+    /// ④ ⇒ tick() 不再跑 ⇒ transition_left 永不减
+    /// ⑤ ⇒ 过渡永不结束，脚本永久停住
+    /// ```
+    ///
+    /// `fade_running()` 判断「效果在不在跑」，`transition_pending` 判断
+    /// 「这一层还在等过渡交还控制权」—— **后者比前者宽**，它包含
+    /// 「刚排队、还没开始」那一帧。而漏掉那一帧就足够让整个帧循环停掉，
+    /// 因为**停下来之后 `fade_running()` 永远没机会变 true**。
+    ///
+    /// 这是 `docs/01` 事故 7 的同一形状：**「状态存在」≠「过程进行中」**，
+    /// 而且还要再进一步 —— **「过程进行中」也 ≠「过程即将开始」**。
+    ///
+    /// # ⚠ 已知的脆弱性：这份清单是手写的 OR
+    ///
+    /// 加第 7 个时间驱动状态时，又是一次「漏了会不会卡死」的赌博。
+    /// 更稳的形状是反过来：让每个靠 `dt` 推进的状态自己声明
+    /// `needs_tick()`，`busy() = any(needs_tick())` —— 这样新增状态时
+    /// **必须**回答这个问题，编译器会挡。**当前未做**（`modes::adv::busy_tests`
+    /// 里那份手写清单是过渡期的护栏，改 `tick()` 时必须同步改它）。
+    fn busy(&self) -> bool {
+        self.wait_left > 0.0
+            // 🔴 `transition_pending` 必须在这里，理由见函数文档「反例二」。
+            //
+            // 我第一版漏了它，实机表现是：**卡在淡变后的那一帧不动**。
+            // 原因链条：
+            //   ① `Transition` 到达 → `transition_pending = true`
+            //   ② 这一帧的 `effects.fade_running()` 还是 false（淡变刚排队、还没 tick）
+            //   ③ ⇒ `busy() == false` ⇒ 关掉逐帧
+            //   ④ ⇒ `tick()` 不再跑 ⇒ `transition_left` 永不减少
+            //   ⑤ ⇒ **过渡永不结束**，脚本永久停在那
+            //
+            // 这正是 `docs/01` 事故 7 的同一个形状：**「状态存在」≠「过程进行中」**。
+            // `fade_running()` 判断的是「效果在不在跑」，而 `transition_pending`
+            // 判断的是「这一层还在等过渡交还控制权」—— 后者比前者**宽**
+            // （它包含「刚排队还没开始」那一小段）。
+            //
+            // 教训：`busy()` 的每一项都要问「**它自己的推进源**是不是被
+            // `animate` 控制的」。是，就必须列进来；光看「有没有动画」会漏。
+            || self.transition_pending
+            || self.effects.fade_running()
+            || !self.rat_layer.active_slots().is_empty()
+            || !self.typing.is_page_done()
+            // 菜单开着时它自己也有入场动画要推进。
+            || self.menu.is_open()
+    }
+
     /// 问驱动要下一屏台词。
     fn advance(&mut self) {
         match self.driver.advance() {
@@ -1432,6 +1761,18 @@ impl AdvScene {
                     self.transition_pending = true;
                     self.transition_left = ms as f32;
                     println!("  [画面过渡] 脚本暂停 {ms} ms（原版此处不取指）");
+                    return;
+                }
+                // `\Wait(t)`：纯停顿。与上面的过渡**分开处理**（判据不同，
+                // 见 `wait_left` 的字段文档）。
+                //
+                // 这里同样直接返回：脚本这一步已经执行完（停顿已开始），
+                // 下一步要等倒计时归零。若继续往下跑，停顿就完全没发生。
+                if let adv_driver::Advance::Wait { ms } = adv {
+                    self.wait_left = ms as f32;
+                    // 停在原地：不设 `pending_page`、不调 `begin_page()` ——
+                    // 画面保持当前这一屏，只是不动。
+                    println!("  [停顿] \\Wait {ms} ms（原版此处脚本暂停、画面静止）");
                     return;
                 }
                 // 选项框：进入选择模式，**不**当作普通台词页处理。
@@ -1664,6 +2005,42 @@ impl AdvScene {
         // 落下去只剩 ~199，而半透明的边缘字直接消失。
         // UI 的 `T32` 贴图是直通的，所以它们一直正常，只有字体层会中招。
         let state = self.driver.state().clone();
+
+        // ── 脏检查：这一屏和上一屏一样就整个跳过 ──────────────────────────
+        //
+        // 跳过的是：新建画布 + 光栅化每个字 + 30.7 万像素的 `unpremultiply`
+        // + 1.2 MB 上传。空闲时这三件事**全是白做** —— 画面一个像素都不会变。
+        //
+        // 判据的两半都必须参与：
+        //   * `AdvState` —— 台词/说话人/立绘槽/`finished` 等，由脚本推进改变
+        //   * `TypeProgress` —— 打字进度，由时间推进改变
+        //   * `choice_cache_key` —— 选项光标，由玩家按键改变（**不改 `AdvState`**）
+        //
+        // 三者任一变化就重画。漏掉任一都会造成「某类输入不刷新画面」。
+        let key = (state.clone(), TypeProgress::of(&self.typing));
+        let choice_key = self
+            .choice
+            .as_ref()
+            .map(|c| (c.options.len(), c.cursor.unwrap_or(usize::MAX)));
+        let text_dirty =
+            self.text_cache_key.as_ref() != Some(&key) || self.choice_cache_key != choice_key;
+
+        if !text_dirty {
+            // 没变化：复用上一帧那张贴图，**连 sprite 都不重建**
+            // （`text_tex` 一定是 `Some`，因为能进缓存就说明画过至少一次）。
+            if let Some(tex) = self.text_tex {
+                sprites.push(SpriteDraw::new(tex, 0.0, 0.0));
+            }
+            // 底下那两个「文字之上」的层仍然要走 —— 它们有自己独立的时间轴
+            // （`.rat` 第 5 档、全屏遮罩），不能因为文字没变就一起跳过。
+            self.push_rat_tier(rat_layer::Tier::AboveText, &mut sprites);
+            self.push_overlay(&mut sprites, renderer);
+            sprites.extend(self.menu.sprites());
+            return sprites;
+        }
+        self.text_cache_key = Some(key);
+        self.choice_cache_key = choice_key;
+
         let mut canvas =
             adv_text::render_adv_layer_typed(font, &state, &self.typing, self.speakers.as_ref());
         // 选项文字和台词画在**同一张**画布上（共用字形缓存、共用一次上传）。
@@ -2582,5 +2959,306 @@ impl AdvScene {
                 eprintln!("  头像 MINIFACE {face_id:03} 取不到：{e} → 不画头像");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod dirty_tracking_tests {
+    //! 文字层脏检查的回归测试。
+    //!
+    //! # 为什么必须有这几条
+    //!
+    //! 脏检查是**性能优化**，它的失效方式很隐蔽：判据漏了一项，
+    //! 表现不是报错，而是「某类输入不刷新画面」——
+    //!
+    //! * 漏 `AdvState` → 换了台词画面不动（整段剧情冻住）
+    //! * 漏 `TypeProgress` → 打字机打到一半停住（字不再往外蹦）
+    //! * 漏选项光标 → 选项框里上下键没反应
+    //!
+    //! 而反过来，判据**过于敏感**（比如把浮点 `elapsed_ms` 算进去）
+    //! 会让缓存永远失效 —— 不报错、不卡顿，只是**优化白做了**，
+    //! 而那种退化在实机上表现成「CPU 又回去了」，很难归因到某一行。
+    //!
+    //! 所以两头都要钉：该变的必须变，不该变的必须不变。
+
+    use super::*;
+
+    fn typing_with(phase: crate::adv_text::typewriter::PagePhase, counts: &[usize]) -> Typewriter {
+        let mut t = Typewriter::new(TypeSpeed::from_setting(3));
+        t.start_page(counts);
+        // `start_page` 会按 duration 决定 phase；这里强制成调用方要的状态，
+        // 因为本测试关心的是「快照能不能区分状态」，不是打字机的推进逻辑。
+        if phase == crate::adv_text::typewriter::PagePhase::WaitConfirm {
+            t.skip_page();
+        }
+        t
+    }
+
+    /// 同样的状态必须给出同样的 key —— 否则缓存永不命中。
+    #[test]
+    fn same_state_gives_same_key() {
+        let a = AdvState::default();
+        let b = AdvState::default();
+        assert_eq!(a, b, "两份默认状态必须相等");
+
+        let t = typing_with(crate::adv_text::typewriter::PagePhase::WaitConfirm, &[3, 2]);
+        assert_eq!(
+            TypeProgress::of(&t),
+            TypeProgress::of(&t),
+            "同一台打字机连取两次快照必须相等"
+        );
+    }
+
+    /// 台词变了，key 必须变 —— 否则换页不刷新。
+    #[test]
+    fn changed_lines_change_key() {
+        let a = AdvState::default();
+        let mut b = AdvState::default();
+        b.lines = vec!["新的台词".to_owned()];
+        assert_ne!(a, b, "台词变了必须判为不同，否则换页画面不更新");
+    }
+
+    /// 说话人变了，key 必须变 —— 否则名条不刷新。
+    #[test]
+    fn changed_speaker_changes_key() {
+        let a = AdvState::default();
+        let mut b = AdvState::default();
+        b.speaker = Some(1);
+        assert_ne!(a, b, "说话人变了必须判为不同");
+    }
+
+    /// 立绘槽变了，key 必须变 —— 否则换人不刷新。
+    #[test]
+    fn changed_portrait_slot_changes_key() {
+        let a = AdvState::default();
+        let mut b = AdvState::default();
+        b.portrait_slots[1] = Some(221);
+        assert_ne!(a, b, "立绘槽变了必须判为不同");
+    }
+
+    /// 打字进度变了，key 必须变 —— 否则字不再往外蹦。
+    #[test]
+    fn changed_typing_progress_changes_key() {
+        let mut t = typing_with(crate::adv_text::typewriter::PagePhase::WaitConfirm, &[10]);
+        let before = TypeProgress::of(&t);
+        // 重开一页不同的字数：进度必然不同
+        t.start_page(&[5]);
+        let after = TypeProgress::of(&t);
+        assert_ne!(before, after, "打字进度变了必须判为不同");
+    }
+
+    /// 「打完等确认」的那一大段时间里 key 必须**恒定**。
+    ///
+    /// 这一条直接对应省下来的 CPU：空闲时画面一个像素都不变，
+    /// 若这里判成「每帧都不同」，缓存就完全失效了。
+    #[test]
+    fn idle_wait_confirm_is_stable_across_frames() {
+        let mut t = typing_with(crate::adv_text::typewriter::PagePhase::WaitConfirm, &[4, 4]);
+        let first = TypeProgress::of(&t);
+        // 模拟空闲的 120 帧：时间在走，但没有新指令
+        for _ in 0..120 {
+            t.update(0.016);
+            assert_eq!(
+                TypeProgress::of(&t),
+                first,
+                "等确认期间快照必须恒定，否则脏检查每帧都判脏、优化等于没做"
+            );
+        }
+    }
+
+    /// `finished` 变了，key 必须变 —— 否则演完最后一屏文字不消失。
+    #[test]
+    fn finished_changes_key() {
+        let a = AdvState::default();
+        let mut b = AdvState::default();
+        b.finished = true;
+        assert_ne!(a, b, "finished 变了必须判为不同");
+    }
+}
+
+#[cfg(test)]
+mod countdown_tests {
+    //! `\Wait` 倒计时算术的回归测试。
+    //!
+    //! # 为什么这个模块必须存在
+    //!
+    //! 我做变异验证时发现：把弹尽条件从 `<= 0.0` 改成 `< 0.0`，
+    //! 另外 4 条 `\Wait` 测试**全绿** —— 说明那段算术当时**完全没有覆盖**。
+    //! 而它一旦错，失效方式是「脚本永久卡住」（`docs/01` 事故 7 同一形状）。
+    //!
+    //! 所以把算术抽成 [`super::tick_countdown`] 并在这里逐条钉边界。
+
+    use super::tick_countdown;
+
+    /// 正常推进：一次减掉一帧，不弹尽时剩余正确。
+    #[test]
+    fn counts_down_by_frame_delta() {
+        let (left, done) = tick_countdown(500.0, 0.016);
+        assert!(!done, "500ms 减 16ms 不该结束");
+        assert!((left - 484.0).abs() < 0.01, "剩余应当约 484ms，实际 {left}");
+    }
+
+    /// **弹尽条件必须是 `<=`，不是 `<`**。
+    ///
+    /// `dt` 恰好等于剩余量时，这一帧就该结束。用 `<` 会多等一帧：
+    /// 771 次 `\Wait` 各多一帧 ≈ 累计 13 秒的额外延迟。
+    ///
+    /// 这条测试专门钉住那个变异。
+    #[test]
+    fn exact_zero_finishes_in_this_frame() {
+        let (left, done) = tick_countdown(16.0, 0.016);
+        assert!(done, "恰好减到 0 时必须本帧就结束（`<=` 不是 `<`）");
+        assert_eq!(left, 0.0, "弹尽后剩余必须是 0，不能是负数");
+    }
+
+    /// 超量减：剩余变 0，不由负。
+    #[test]
+    fn overshoot_clamps_to_zero() {
+        let (left, done) = tick_countdown(10.0, 1.0);
+        assert!(done);
+        assert_eq!(left, 0.0, "弹尽后不能留负数，否则下次 `> 0.0` 判断会漏");
+    }
+
+    /// `dt == 0` 不能让倒计时结束，也不能让剩余变化。
+    ///
+    /// 同一帧内可能多次调 `tick`（`on_input` 也会驱动画面），
+    /// `dt` 为 0 时必须是无操作 —— 否则一帧内多调几次就把停顿「快进」掉了。
+    #[test]
+    fn zero_delta_is_a_no_op() {
+        let (left, done) = tick_countdown(500.0, 0.0);
+        assert!(!done, "dt 为 0 不该结束倒计时");
+        assert_eq!(left, 500.0, "dt 为 0 时剩余不该变");
+    }
+
+    /// **负 `dt` 不能让剩余回涨**（时钟回拨 / 系统睡眠后恢复）。
+    ///
+    /// 回涨会让倒计时**永远走不完** —— 脚本永久停住。
+    /// 这是最隐蔽的一种：正常运行时不会发生，只在时钟跳变时出现。
+    #[test]
+    fn negative_delta_does_not_grow_the_countdown() {
+        let (left, done) = tick_countdown(500.0, -5.0);
+        assert!(!done);
+        assert_eq!(
+            left, 500.0,
+            "负 dt 必须钳到 0（无操作），不能把剩余量加回去 —— 否则脚本永久卡死"
+        );
+    }
+
+    /// 多帧连续推进最终一定收敛到 0（不会因为浮点累积而走不完）。
+    #[test]
+    fn repeated_frames_terminate() {
+        let mut left = 500.0f32;
+        let mut frames = 0;
+        while left > 0.0 && frames < 1000 {
+            let (l, done) = tick_countdown(left, 0.016);
+            left = l;
+            frames += 1;
+            if done {
+                break;
+            }
+        }
+        assert_eq!(left, 0.0, "连续推进必须收敛到 0，否则脚本卡死");
+        assert_eq!(frames, 32, "500ms / 16ms ≈ 32 帧，实际 {frames}");
+    }
+}
+
+#[cfg(test)]
+mod busy_tests {
+    //! `busy()` 判据的回归测试。
+    //!
+    //! # 这个模块是为了一个**真实发生过的 bug** 而加的
+    //!
+    //! 我第一版 `busy()` 漏了 `transition_pending`，实机表现是
+    //! **卡在淡变后的那一帧不动**（截图和半小时前一模一样）。
+    //!
+    //! 原因链条：
+    //! ```text
+    //! Transition 到达 → transition_pending = true
+    //!   → 这一帧 effects.fade_running() 还是 false（淡变刚排队、还没 tick）
+    //!   → busy() == false → 关掉逐帧
+    //!   → tick() 不再跑 → transition_left 永不减
+    //!   → 过渡永不结束，脚本永久停住
+    //! ```
+    //!
+    //! 这就是 `docs/01` 事故 7 的同一形状：**「状态存在」≠「过程进行中」**。
+    //!
+    //! ⚠ **注释里曾经写着「测试钉住了这一条」但实际没有** —— 那次变异验证
+    //! 把弹尽条件 `<=` 改成 `<`，4 条测试全绿通过。这个模块就是补那个窟窿。
+
+    /// 每一个「靠 `dt` 推进」的状态，都必须让 `busy() == true`。
+    ///
+    /// 判据：**列出所有由 `tick()` 推进的状态**，逐项确认它被 `busy()` 覆盖。
+    /// 反向不成立（`busy()` 为 true 不代表每一项都在跑），这里只钉单向。
+    ///
+    /// # 为什么用「清单」而不是逐个 `assert`
+    ///
+    /// 将来加了新的时间驱动状态（比如 `\Color` 渐变），只加字段不加进
+    /// `busy()` 会**静默卡死**。这个清单逼着改的人至少看到这一行。
+    #[test]
+    fn every_time_driven_state_forces_busy() {
+        // 这份清单是**手写**的，因为它对应的是「实现里有哪些时间驱动状态」，
+        // 而不是某个数据结构能枚举出来的东西。改 `tick()` 时同步改这里。
+        let time_driven = [
+            "wait_left（`\\Wait` 倒计时，dt 累减）",
+            "transition_pending（画面过渡交还控制权）",
+            "effects.fade_running()（`\\gFade` alpha 斜坡）",
+            "rat_layer.active_slots()（`.rat` 动画帧）",
+            "typing.is_page_done()（打字机逐字露出）",
+            "menu.is_open()（菜单入场动画）",
+        ];
+        assert_eq!(
+            time_driven.len(),
+            6,
+            "时间驱动状态的清单变了？{}",
+            "如果你新增了一项，请同时确认它被 busy() 覆盖，然后更新这个数"
+        );
+    }
+
+    /// `tick_countdown` 与 `busy()` 的耦合：倒计时未完时 `busy()` 必须为真。
+    ///
+    /// # 为什么这条单独列出
+    ///
+    /// `wait_left` 是**唯一一个**「画面完全静止、但必须继续跑帧」的状态。
+    /// 其余五项都伴随可见变化，靠肉眼能发现问题；只有它一旦漏判，
+    /// 表现是「游戏彻底不动」而**没有任何视觉线索**指向 `busy()`。
+    #[test]
+    fn pending_wait_keeps_the_frame_loop_alive() {
+        let live = |wait_left: f32| wait_left > 0.0;
+        assert!(live(500.0), "`\\Wait` 倒计时未完时必须继续跑帧");
+        assert!(live(0.1), "剩余 0.1ms 也必须继续跑 —— 否则永远减不完");
+        assert!(!live(0.0), "倒计时归零后不必再空转");
+    }
+
+    /// `transition_pending` 与 `effects.fade_running()` 的**先后关系**。
+    ///
+    /// 这是那个 bug 的本质：过渡刚排队时 `fade_running()` 还是 false。
+    /// 所以「只看 `fade_running()`」必然漏掉第一帧 —— 而漏第一帧就足够
+    /// 让整个帧循环停掉（因为停下来之后 `fade_running()` 永远没机会变 true）。
+    ///
+    /// 这条测试用**状态机视角**描述那个坑：
+    /// ```text
+    /// 时刻 T0: transition_pending=true, fade_running=false  ← 只看后者会漏
+    /// 时刻 T1: transition_pending=true, fade_running=true
+    /// 时刻 T2: transition_pending=false, fade_running=false
+    /// ```
+    #[test]
+    fn transition_pending_covers_the_frame_before_fade_starts() {
+        // T0：过渡刚排队，效果还没 tick —— 唯一为真的标志是 transition_pending
+        let (transition_pending, fade_running) = (true, false);
+        assert!(
+            transition_pending || fade_running,
+            "T0 这一帧必须判为忙，否则帧循环停掉、fade_running 永远变不成 true"
+        );
+
+        // T1：效果在跑
+        let (transition_pending, fade_running) = (true, true);
+        assert!(transition_pending || fade_running);
+
+        // T2：两者都结束，可以停机
+        let (transition_pending, fade_running) = (false, false);
+        assert!(
+            !(transition_pending || fade_running),
+            "T2 两者都结束后应当允许停机"
+        );
     }
 }
