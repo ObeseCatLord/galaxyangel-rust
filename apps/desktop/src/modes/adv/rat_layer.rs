@@ -221,7 +221,7 @@ pub enum Command {
         ///
         /// 机器码：`!= 0` → `0xF170=2` + `0xF16C=3` + `0xF264=1` + `sub_423FF0(this,18)`；
         /// `== 0` → `0xF170=2` + `0xF16C=0`，**不动** `0xF264`。两支都调
-        /// `SetEffect(cm, 2, gobj, 0,0,0)`（实参顺序是机器码逆出来的，伪 C 写反了）。
+        /// `SetEffect(cm, gobj, 2, 0,0,0)`（伪 C 与机器码一致，见 `docs/60` H1 的更正）。
         fade: bool,
     },
     /// `\RatWait(槽, N)` —— `sub_42A1E0`。
@@ -742,7 +742,7 @@ struct Slot {
     ///
     /// # 为什么需要这个字段
     ///
-    /// 原版 `\RatClear(fade=1)` 靠 `SetEffect(cm, 2, gobj, 0,0,0)` 让对象
+    /// 原版 `\RatClear(fade=1)` 靠 `SetEffect(cm, gobj, 2, 0,0,0)` 让对象
     /// **在 3 帧里淡掉**，而 `sub_42A250` 的跳表只清 `+0` 的 RAT 号、
     /// **不关 GObj**。我们没有 `SetEffect`（effect=2 未确认，见模块文档），
     /// 所以只能用「到点时丢掉 scene」来表达「这一层不再画了」——
@@ -1101,7 +1101,7 @@ impl RatLayer {
     /// ; 两个分支都做：counter(0xF170) = 2
     /// ; 参数1 != 0 → 0xF264=1, ceiling=3, sub_423FF0(this,18)
     /// ; 参数1 == 0 → ceiling=0（不动 0xF264）
-    /// ; 汇合后都调 SetEffect(cm, 2, gobj, 0,0,0)
+    /// ; 汇合后都调 SetEffect(cm, gobj, 2, 0,0,0)
     /// ```
     pub fn clear(&mut self, slot: u8, fade: bool) {
         let idx = usize::from(slot);
@@ -1124,8 +1124,9 @@ impl RatLayer {
             // 机器码明确：这一支**不**修改 0xF264
         }
 
-        // `SetEffect(cm, 2, gobj, 0, 0, 0)`：effect=2 的实参顺序是机器码逆出来的
-        // （伪 C 写成 `SetEffect(cm, gobj, 2, 0,0,0)` 是错的）。
+        // `SetEffect(cm, gobj, 2, 0, 0, 0)`：实参顺序由 `Iks2DGrp.dll` 导出名钉死
+        // （`?SetEffect@CGMan@@QAEJPAXW4GOBJ_EFFECT@@KKK@Z`：void* 在 enum 之前）。
+        // 伪 C 与机器码在此一致 —— 早期文档曾误称「伪 C 写反了」，已撤回（`docs/60` H1）。
         //
         // ⚠ `effect == 2` 的具体含义**未确认**（`CGMan::SetEffect` 未逆，
         // `docs/48d` §11 #10）。本渲染器没有对应能力，所以：
@@ -1991,7 +1992,7 @@ mod tests {
     ///
     /// 早先的实现里，`\RatClear(槽,1)` 只设 `ceiling=3`，而 `tick` 到点时只清
     /// `ceiling` 与 `anim_flag`（那是 `sub_42A250` 机器码的行为）。但原版靠
-    /// 紧随其后的 `SetEffect(cm,2,gobj,0,0,0)` 让对象淡出，**我们没实现那个效果** ——
+    /// 紧随其后的 `SetEffect(cm,gobj,2,0,0,0)` 让对象淡出，**我们没实现那个效果** ——
     /// 结果是 `.rat` 淡出结束后**永久留在画面上**。
     ///
     /// 修法：`clear(fade=true)` 打 `clearing` 标记，`tick` 到点时丢弃 scene。
