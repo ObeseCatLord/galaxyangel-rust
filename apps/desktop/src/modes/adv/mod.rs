@@ -1464,6 +1464,39 @@ struct ChoiceState {
     cursor: Option<usize>,
 }
 
+/// 按版式决定 `TELOP_WIN` / `TALK_WIN` / `FACE_WIN` 三个窗口的显隐。
+///
+/// 返回 `(窗口键, 是否可见)`，调用方逐条喂给 `UiLayout::set_visible`。
+///
+/// # 为什么抽成独立函数
+///
+/// 为了**能单测**。`AdvScene` 需要 `Renderer` + 字体 + `.rat` 才构造得出来，
+/// 单测里造不出 —— 但「哪种版式显示哪个窗」是纯逻辑，没理由跟着测不到。
+///
+/// ⚠ 不要改用 `include_str!` 匹配源码文本来测。试过了，**是假绿的**：
+/// 把 `set_visible(...)` 整行注释掉，测试仍然全绿 —— 因为注释里也含同样的
+/// 字符串。教训见 `docs/01` 规则 10/21：断言「源码里有这句话」≠
+/// 断言「这句话会执行」。
+///
+/// # 规则（用户实测 + 机器码支撑）
+///
+/// * 旁白 `@0(` → `TELOP_WIN` 开，`TALK_WIN`/`FACE_WIN` 关
+/// * 普通 `@1(` → 反过来
+///
+/// 旁白藏 `TALK_WIN` 是**几何硬约束**：17 行末行 `y=484`，而 `TALK_WIN`
+/// 覆盖 `y=341..475`，不藏就会被压住（实测「局势已经到了极为严峻的地步……」
+/// 确实被遮）。旁白藏 `FACE_WIN` 是因为没有说话人（`@0` 前跟 `\Face(000,0,0,0)`）。
+///
+/// ⚠ **按钮栏不在这里**：它是控制层，跟 `ui_visible` 走，不跟版式走。
+/// 旁白页长达 17 行，若按钮跟着藏掉，玩家点不到 ✕（切换 UI 显隐）⇒ 死锁。
+fn narration_window_visibility(narration: bool) -> [(&'static str, bool); 3] {
+    [
+        ("TELOP_WIN", narration),
+        ("TALK_WIN", !narration),
+        ("FACE_WIN", !narration),
+    ]
+}
+
 impl AdvScene {
     /// 台词换了：重新量一遍每行字数，并把打字机复位到这一页的第 0 行。
     ///
@@ -2696,6 +2729,50 @@ impl AdvScene {
         // 「窗口 = UI」这个语义边界划分。如果实机对比发现某个对象该留没留，
         // 调整这里的分组即可 —— 分组是集中在一个 `if` 里的，改起来是一处。
         if self.ui_visible {
+            // ── 旁白底板 `TELOP_WIN` 的动态显隐（2026-12 新增）────────────
+            //
+            // 用户实测：「旁白人也有专属的对话框」—— 完全正确。
+            // 之前 `@0(` 的 17 行白字**直接画在星空/地球上**，可读性极差，
+            // 末行还被底部 `TALK_WIN` 遮住一半。
+            //
+            // # 证据链（三层，全机器码/资源实证）
+            //
+            // 1. 原版旁白就开这个窗（`docs/72` §3.2）：
+            //    00422CD5  mov  eax,[0x4D455C]    ; "TELOP_WIN" 键指针
+            //    00422D51  call [0x4D30CC]         ; OpenGObj("TELOP_WIN")
+            //    00422D57  test eax,eax            ; ← 无条件，无显隐闸门
+            //    00422D69  mov  esi,0x64           ; 紧接着摆 17 行文字
+            //
+            // 2. `docs/72` 的 U1 本次查清。全文扫描 `.text` 里对
+            //    `[reg+0xF148]`/`[reg+0xF14C]` 的**所有**写入：
+            //    5 处 +0xF148 / 3 处 +0xF14C，**全部写 1，无一处写 0**；
+            //    +0xF148 全文只有 1 处读取（0x424CB5）。而 0x423462 那处夹在
+            //    一整段初始化清零里（+0xF158/+0xF12A/+0xF138… 全置 0，只有它置 1）。
+            //    ⇒ **它不是条件闸门，是「初始化默认值 = 开」**。U1 答案是「无条件」。
+            //
+            // 3. 资源矩形早录好了：`ui_layout::EXPECTED_RECTS` 有
+            //    `("TELOP_WIN", 61, 79, 519, 329)`，贴图也已解码上传。
+            //    它被隐藏的唯一原因是 `GameMode::ambient_windows()` 把它归进
+            //    「模态窗，用户触发才出」（`adv_text.rs` L427）。那条归类对
+            //    `BS_WIN`（backlog）成立，对 `TELOP_WIN` **不成立** ——
+            //    旁白是脚本驱动的，不是用户触发的。
+            //
+            // # 为什么按版式动态开关，而不是加进常驻窗口
+            //
+            // `TELOP_WIN` 是 519×329 大窗，普通对白时不该出现，否则会糊住画面
+            // （这正是 `docs/22` 里「把模态窗当常驻」那个错误的配方）。
+            //
+            // # ⚠ 与文字的坐标关系（`docs/72` §3.2.1 的重要限定）
+            //
+            // 「文字对象不挂在 `TELOP_WIN` 下，它们是同层兄弟」，而且 17 行末行
+            // `y=484` **超出** `TELOP_WIN` 底边 `79+329=408` 达 76 px。
+            // ⇒ **不要为了「让文字进框」去改文字坐标。** 用户说过文字位置对，
+            //    这里只补框，一个字都不动。
+            let narration = self.driver.state().dialogue_kind == "0";
+            for (key, visible) in narration_window_visibility(narration) {
+                self.layout.set_visible(key, visible);
+            }
+
             let ui = self.layout.sprites();
             self.ui_end = ui.len();
             sprites.extend(ui);
@@ -2712,8 +2789,16 @@ impl AdvScene {
             // 依据是「按钮贴图挂在 TALK_WIN 上沿、属于对话 UI」这个几何事实。
             self.push_buttons(&mut sprites, renderer);
 
-            // 小头像压在 `FACE_WIN` 之上（priority 4368 > 4352，见模块文档）
-            self.push_miniface(&mut sprites, renderer);
+            // 小头像压在 `FACE_WIN` 之上（priority 4368 > 4352，见模块文档）。
+            // 旁白没有说话人 ⇒ 不画（`FACE_WIN` 已按 `narration` 隐藏，
+            // 这里同步跳过，免得小头像孤零零浮在旁白大框外面）。
+            //
+            // ⚠ 按钮栏**不跟着**旁白隐藏：它是控制层（跟 `ui_visible`），
+            // 不是信息层（跟版式）。旁白页长达 17 行，若按钮跟着藏掉，
+            // 玩家就点不到 ✕（切换 UI 显隐）⇒ 死锁。
+            if !narration {
+                self.push_miniface(&mut sprites, renderer);
+            }
 
             // 场景名条压在 `PLACE_WIN` 底框之上（同样是 priority 4368 > 4368 的同值
             // 兜底顺序：后 push 的在上）。放在 UI 之后、文字层之前。
@@ -4865,5 +4950,97 @@ mod button_click_tests {
             body.contains("点中"),
             "必须打印点中了哪个按钮（组/图标/id/矩形）"
         );
+    }
+}
+
+#[cfg(test)]
+mod narration_window_tests {
+    //! 旁白（`@0(`）必须显示 `TELOP_WIN` 底板、且藏掉 `TALK_WIN` / `FACE_WIN`。
+    //!
+    //! # 为什么这批测试存在
+    //!
+    //! 用户实测（2026-12）：
+    //!
+    //! > 「其实就是旁白的显示效果，位置对，但是**旁白人也有专属的对话框**」
+    //!
+    //! 实测截图：旁白的 17 行白字**直接画在星空/地球背景上**，可读性极差，
+    //! 末行还被底部 `TALK_WIN` 遮住一半。
+    //!
+    //! # 这个 bug 的形状值得记
+    //!
+    //! **数据全都在，只是没人把它连起来**：
+    //!
+    //! * `DialogueLayout::NARRATION` 定义了 17 行版式 —— 用了；
+    //! * `ui_layout::EXPECTED_RECTS` 有 `TELOP_WIN (61,79,519,329)` —— **没人用**；
+    //! * `ui_layout` 把 `TELOP_WIN` 贴图解码上传了 —— **但 `set_visible(false)` 藏了**；
+    //! * `@0(` 会 `OpenGObj("TELOP_WIN")` 的机器码证据 —— 早就有。
+    //!
+    //! `docs/72` 当时的 U1 没查清，文档还写了「在 U1 关闭前加它属于猜测，
+    //! 请勿实装」—— 那条建议把正确实现挡了整整一轮。本次查清 U1：
+    //! 5 + 3 处写入**全部写 1**，`+0xF148` 全文只有 1 处读取 ⇒ 不是条件闸门。
+    //!
+    //! # 为什么测纯函数而不是测源码文本
+    //!
+    //! 初版写了 `include_str!("mod.rs")` 匹配源码的测试，**变异验证时是假绿的**：
+    //! 把 `set_visible("TELOP_WIN", narration)` 整行注释掉，11 条测试全绿 ——
+    //! 因为注释里也含同样字符串。见 `docs/01` 规则 10/21。
+    //! 现在测 [`super::narration_window_visibility`] 的**返回值**，改实现就得改返回值。
+
+    use super::narration_window_visibility;
+
+    /// 旁白：`TELOP_WIN` 开，`TALK_WIN` / `FACE_WIN` 关。
+    #[test]
+    fn narration_shows_telop_and_hides_talk() {
+        let got = narration_window_visibility(true);
+        assert_eq!(got.len(), 3, "必须管三个窗口");
+        let find = |k: &str| {
+            got.iter()
+                .find(|(key, _)| *key == k)
+                .unwrap_or_else(|| panic!("{k} 必须在返回值里，实际 {got:?}"))
+                .1
+        };
+        assert!(find("TELOP_WIN"), "旁白必须显示 TELOP_WIN 底板");
+        assert!(
+            !find("TALK_WIN"),
+            "旁白必须藏 TALK_WIN —— 17 行末行 y=484 落在 TALK_WIN 的 341..475 内，\
+             不藏就会被压住（实测「局势已经到了极为严峻的地步……」被遮）"
+        );
+        assert!(!find("FACE_WIN"), "旁白没有说话人，FACE_WIN 必须藏");
+    }
+
+    /// 普通对白：反过来，一个都不能错。
+    ///
+    /// 这条是**回归防线**：改旁白时最容易顺手把普通对白弄坏，
+    /// 而普通对白占全库 99.8%（17717 块 vs 29 块）。
+    #[test]
+    fn talk_hides_telop_and_shows_talk() {
+        let got = narration_window_visibility(false);
+        let find = |k: &str| {
+            got.iter()
+                .find(|(key, _)| *key == k)
+                .unwrap_or_else(|| panic!("{k} 必须在返回值里，实际 {got:?}"))
+                .1
+        };
+        assert!(!find("TELOP_WIN"), "普通对白不能显示旁白大框（519×329 会糊住画面）");
+        assert!(find("TALK_WIN"), "普通对白必须显示 TALK_WIN");
+        assert!(find("FACE_WIN"), "普通对白必须显示头像框");
+    }
+
+    /// 两种情况必须**完全相反**，不允许有任何一个窗口在两种版式下都开或都关。
+    ///
+    /// 这条防的是「改了但没生效」——比如把某个值写成常量 `true`，
+    /// 上面两条测试可能各自还能过，但这条会立刻红。
+    #[test]
+    fn the_two_layouts_are_exact_opposites() {
+        let narr = narration_window_visibility(true);
+        let talk = narration_window_visibility(false);
+        for (i, (k, n)) in narr.iter().enumerate() {
+            assert_eq!(*k, talk[i].0, "两种版式的窗口顺序必须一致，否则调用方会错位");
+            assert_ne!(
+                *n, talk[i].1,
+                "{k} 在旁白和普通对白下取值相同（都是 {n}）—— \
+                 这等于该窗口的显隐不受版式影响，那这个函数就没有意义"
+            );
+        }
     }
 }
