@@ -756,6 +756,7 @@ pub(crate) fn windowed_adv(script: Option<&str>, mode: GameMode) -> ExitCode {
                 transition_pending: false,
                 wait_left: 0.0,
                 exit_handle: exit_for_scene.clone(),
+                state_ended: false,
             };
             scene.begin_page();
             let sprites = scene.sprites(renderer);
@@ -1327,6 +1328,30 @@ struct AdvScene {
     /// 后者不存在，`lib.rs` 只重导出了 `App` / `FrameFn` / `InputFn` /
     /// `SetupFn` / `SpriteDraw`，漏了 `ExitHandle`。不要顺着 `App` 的位置猜。
     exit_handle: rt_gfx::window::ExitHandle,
+    /// 脚本是否已经**演完**（`Advance::End`）或**卡住**（`Advance::Stalled`）。
+    ///
+    /// # 为什么要这个标志，而不是靠 `driver.state().finished`
+    ///
+    /// `finished` 是**驱动层**的事实（VM 走到程序末尾）。但表现层需要的是
+    /// 「**不该再推进了**」—— 这两件事在本移植里不等价：
+    ///
+    /// | 情形 | `finished` | 该不该再调 `advance()` |
+    /// |---|---|---|
+    /// | 正常演完 | `true` | ❌ 不该 |
+    /// | `Stalled` | `false` | ❌ 不该（再调还是同一个 Stall）|
+    ///
+    /// 而且 `Stalled` 根本不是原版状态，`finished` 对它没有意义。
+    ///
+    /// ⇒ 用表现层自己的标志，语义是「**这一层决定停住**」，
+    /// 而不是「驱动层说结束了」。两者分开，将来若给 `Stalled` 加自动恢复，
+    /// 改的是这里，不会牵动驱动层。
+    ///
+    /// # 置真之后的行为
+    ///
+    /// [`Self::busy`] 返回 `false` ⇒ 逐帧关掉 ⇒ 不再空转；
+    /// [`Self::tick`] 与 [`Self::advance`] 都提前返回 ⇒ 画面冻结在最后一帧。
+    /// 玩家仍可 Esc 开菜单、点关窗按钮退出。
+    state_ended: bool,
 }
 
 /// 选项框的运行期状态：版式 + 选项原文 + 光标。
@@ -1361,6 +1386,25 @@ impl AdvScene {
 
     /// 每帧推进。
     fn tick(&mut self, dt: f32) {
+        // 脚本已演完 / 已卡住：画面冻结在最后一帧，时间轴全部停住。
+        //
+        // # 为什么放在最前面（连菜单都判之前）
+        //
+        // `state_ended` 的语义是「**这一层不再推进任何东西**」。
+        // 放在菜单判断之后会让「脚本演完 → 打开菜单 → 关掉菜单」这条路径
+        // 重新走一遍下面的打字机/淡入/`.rat` 推进，于是冻结的画面动了一下。
+        //
+        // 代价是脚本演完后菜单自己的入场动画也不动了。这是**故意的**：
+        // 演完之后玩家能做的事只有关窗（或 Esc 看菜单但不推进剧情），
+        // 而一个不再变化的画面比一个「一半在动一半冻结」的画面更容易理解。
+        //
+        // ⚠ 若将来要让「演完后菜单仍可动画」，必须把本判断移到
+        // `menu.is_open()` **之后**，并且同时检查 `busy()` 里对应的项 ——
+        // 两者必须一起改，否则会出现「busy 说不需要逐帧、但 tick 里有东西要推进」
+        // 的卡死形状（`docs/01` 事故 7）。
+        if self.state_ended {
+            return;
+        }
         // 菜单开着时 ADV 时间轴**整个冻结**，只推进菜单自己的入场动画。
         //
         // 原版此刻 ADV 场景根本不存在（被 `sub_4290F0` 换成场景 16 了），
@@ -1791,6 +1835,18 @@ impl AdvScene {
     /// **必须**回答这个问题，编译器会挡。**当前未做**（`modes::adv::busy_tests`
     /// 里那份手写清单是过渡期的护栏，改 `tick()` 时必须同步改它）。
     fn busy(&self) -> bool {
+        // 脚本已演完 / 已卡住：**不需要**再逐帧跑。
+        //
+        // 这是 `state_ended` 在 `busy()` 里的对应项 —— 与 `tick()` 开头那个
+        // 提前返回**必须成对存在**。只加 `tick` 不加这里，事件循环会一直
+        // 空转（浪费 CPU，但不会错）；只加这里不加 `tick`，画面会冻在
+        // 半路上（因为 tick 里还有没推完的动画）。
+        //
+        // 两者都加之后：`tick` 不再推进任何东西，`busy` 也说不需要逐帧，
+        // 于是事件循环进 `Wait`，靠窗口事件唤醒 —— 玩家按 Esc / 关窗照常有反应。
+        if self.state_ended {
+            return false;
+        }
         self.wait_left > 0.0
             // 🔴 `transition_pending` 必须在这里，理由见函数文档「反例二」。
             //
@@ -1819,6 +1875,19 @@ impl AdvScene {
 
     /// 问驱动要下一屏台词。
     fn advance(&mut self) {
+        // 脚本已演完 / 已卡住：不再问驱动要下一屏。
+        //
+        // # 不返回的话会发生什么（这就是本次修的缺陷）
+        //
+        // `advance()` 每帧都会被调（`on_frame` → `busy()` → 玩家输入推进）。
+        // 若 `End` / `Stalled` 之后继续调，驱动会**一直返回同一个变体**，
+        // 于是每一帧都走一遍兜底 `begin_page()` ⇒ 最后一句台词反复重打。
+        //
+        // 而在 `state_ended` 之后停住，画面就冻结在最后一屏 ——
+        // 这正是玩家对「演完了」的预期。
+        if self.state_ended {
+            return;
+        }
         match self.driver.advance() {
             Ok(adv) => {
                 // 阻塞性画面过渡（`\gFade` / `\SceneChg` 淡变）：
@@ -1962,13 +2031,95 @@ impl AdvScene {
                 //
                 // 与 `Exit` 同理会落到兜底翻页。这里显式接住并**明说跳过** ——
                 // 「少了一段动画」和「这里有个 bug」在日志里必须能分辨。
-                // ★ `\movie(n)`：开场 OP / 过场影片。
-                //
-                // 与 `Exit` 同理会落到兜底翻页。这里显式接住并**明说跳过** ——
-                // 「少了一段动画」和「这里有个 bug」在日志里必须能分辨。
                 if let adv_driver::Advance::Movie { n } = adv {
                     println!("  [影片] \\movie({n}) → 跳过（本移植不实现 MPEG 解码）");
                     self.advance();
+                    return;
+                }
+                // ★ `End`：脚本演完了。
+                //
+                // # 这个分支不加会怎样（实测过，不是推测）
+                //
+                // `End` 落进下面的兜底 → `pending_page = true` + `begin_page()`
+                // → `begin_page()` 调 `typing.start_page(&counts)` 把打字机
+                // **复位到当前页第 0 行**，而 `End` **不改 `state.lines`**。
+                //
+                // ⇒ **最后一句台词反复重打，永不停止。**
+                //
+                // 而且 `on_frame` 每帧都会调 `advance()`（见 `busy()`），
+                // 所以不是「重打一次」而是「一直重打」。
+                //
+                // # 原版脚本跑完之后是什么行为？——**没有直接证据**
+                //
+                // 我查了这些地方，都**没有**找到「程序走到末尾之后引擎做什么」
+                // 的反汇编或数据证据：
+                //
+                // | 查过 | 结果 |
+                // |---|---|
+                // | `docs/42` 对白推进语义 | 只讲 `sub_421AC0` 装行槽，不讲末尾 |
+                // | `docs/08` 脚本控制流 | 讲 `\` 分支与跳转，不讲末尾 |
+                // | `docs/57` ADV 等待点击 | 讲 ▼ 闪烁的循环条件，不讲末尾 |
+                // | `rt_vm::RunState` | `Finished` = 程序末尾/栈空，**是「不得再执行指令」**，不含画面语义 |
+                //
+                // `docs/42` §6 甚至反过来说：**「正确做法是把这类脚本归类，
+                // 而不是让它『跑完』」** —— 说明「跑完」在原版里不是常规路径，
+                // 真实数据里几乎所有脚本都是靠 `\Exit(n)` 交出去的
+                // （全库 79 次 `\Exit`，而「跑到 `}`」的情形主要出现在
+                // 纯变量初始化的入口脚本如 `9998.scn` / `9999.scn`）。
+                //
+                // # 所以本实现是**暂定行为**，不是「还原原版」
+                //
+                // 选择「停在最后一屏不动」，理由：
+                //
+                // 1. **它不是新的猜测** —— `Transition` / `Wait` 已经是这个形状
+                //    （不设 `pending_page`、不调 `begin_page()`、直接 `return`），
+                //    这里是同一个模式的第三次应用，不是发明新语义。
+                // 2. **它是所有候选里唯一不会骗人的** ——
+                //    自动回标题是**明确错误**的（回标题要 `\Exit(4)`，已单独实现）；
+                //    自动进下一章也是错的（那是 `\Exit(5)` 的事）。
+                //    而「停住让玩家自己关窗」至少不会把玩家带到错的地方。
+                // 3. **它保留了玩家看到的最后那一屏** —— 比清屏或黑屏更少破坏。
+                //
+                // ⚠ 若将来拿到「原版末尾行为」的证据，**应当改这里**，
+                // 而不是在别处加特判。证据可能来自：ADV 帧回调在
+                // `RunState::Finished` 时的分支、或 `sub_422080` 场景重建
+                // 路径对「没有 `\Exit` 参数」的处理。
+                if let adv_driver::Advance::End = adv {
+                    println!("  [结束] 脚本已演完，画面停在最后一屏（暂定行为，无原版证据）");
+                    // 不设 `pending_page`：不重开打字机。
+                    // 不调 `begin_page()`：那一屏已经完整显示过了。
+                    //
+                    // 也不 `request_exit()`：玩家可能还想看最后这句，
+                    // 或者在菜单里做点别的。关窗是玩家的决定，不是脚本的决定
+                    // （与 `\Exit(4)` 的区别正在于此：那个是**脚本要求**离开）。
+                    self.state_ended = true;
+                    return;
+                }
+                // ★ `Stalled`：驱动层诊断出「脚本某状态没有出口」。
+                //
+                // # 为什么必须单独接住
+                //
+                // `Stalled` **不是原版行为**，是本移植的诊断变体
+                // （`Advance::Stalled { why, needs_preceding_state }`）。
+                // 它带着 `why` 字段说明卡在哪 —— 那是排查问题的唯一线索。
+                //
+                // 落进兜底会：`begin_page()` 重打当前页，同时
+                // **把 `why` 完全丢弃**（只有一行 `{adv:?}` 的 Debug 输出）。
+                // 于是「卡住了」表现为「台词莫名重打」，而原因看不到。
+                //
+                // 这里显式打印 `why` 并停住：画面不再动，但**日志里说清了为什么**。
+                if let adv_driver::Advance::Stalled {
+                    ref why,
+                    needs_preceding_state,
+                } = adv
+                {
+                    println!("  [诊断] 脚本卡住了：{why}");
+                    if needs_preceding_state {
+                        println!(
+                            "  [诊断] 这类脚本需要前置存档状态（不是实现缺陷，                             见 `docs/42` §6 的归类建议）"
+                        );
+                    }
+                    self.state_ended = true;
                     return;
                 }
                 self.pending_page = true;
@@ -3701,7 +3852,17 @@ mod advance_variant_coverage_tests {
     /// 我选择「显式列出已知问题」而不是「把测试写松」：
     /// 写松（比如断言 `v.len() == handled.len() + 2`）会在别人加第 3 个
     /// 未处理变体时**照样绿**。列清单则每加一个都得来这里签名。
-    const KNOWN_UNHANDLED: &[&str] = &["End", "Stalled"];
+    /// # 已知的未接住变体：**已清空**
+    ///
+    /// `End` 与 `Stalled` 曾在这里。它们现在都在 `advance()` 里被显式接住
+    /// （`End` → 停在最后一屏；`Stalled` → 打印 `why` 后停住）。
+    ///
+    /// **这个清单只允许变短** —— 这是它存在的意义。空数组不是「没有约束」，
+    /// 而是「当前所有变体都接住了，任何一个漏接都会让主测试变红」。
+    ///
+    /// 若将来确实需要延后处理某个新变体，往这里加名字并写清疏漏后果；
+    /// 配套的 `known_unhandled_list_is_not_stale` 会挡住「补了处理却忘了删名字」。
+    const KNOWN_UNHANDLED: &[&str] = &[];
 
     #[test]
     fn every_variant_is_handled_or_explicitly_known_unhandled() {
@@ -3751,6 +3912,225 @@ mod advance_variant_coverage_tests {
                 "`{v}` 已经在 `advance()` 里被接住了，\
                  但还留在 `KNOWN_UNHANDLED` 清单里。\n\
                  请把它从清单删掉 —— 否则清单会长期显示一个不存在的缺口。"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod script_end_tests {
+    //! `Advance::End` / `Advance::Stalled` 到达时，表现层必须**停住**。
+    //!
+    //! # 这个模块是为了一个真实缺陷而加的
+    //!
+    //! `End` / `Stalled` 曾经和 `Exit` / `Movie` 一样落进 `advance()` 的兜底：
+    //!
+    //! ```text
+    //! End 到达 → self.pending_page = true;
+    //!          → self.begin_page();
+    //!          → typing.start_page(同一份 state.lines)  ← 打字机复位到第 0 行
+    //! ```
+    //!
+    //! 而 `End` **不改 `state.lines`** ⇒ **最后一句台词反复重打，永不停止**。
+    //!
+    //! `Exit` 全库 107 次，**`End` 每个脚本都有** —— 所以这个缺陷比 `Exit` 更常见。
+    //!
+    //! # 为什么测的是源码结构而不是运行时行为
+    //!
+    //! 与 `advance_variant_coverage_tests` 同一个理由：`AdvScene` 需要
+    //! `Renderer` + 字体 + `.rat` 资源才能构造，单元测试里造不出来。
+    //!
+    //! 这里能钉住的是**契约**：`End` / `Stalled` 分支里必须有
+    //! `state_ended = true` 且**不能**出现 `begin_page()`。
+    //! 前者保证后续 `tick` / `advance` / `busy` 会停；
+    //! 后者保证不重开打字机。
+
+    /// 取出 `if let Advance::<name> ... { ... }` 分支的完整函数体文本。
+    ///
+    /// # 为什么自己写括号匹配
+    ///
+    /// 分支体里含嵌套花括号（`if needs_preceding_state { ... }`），
+    /// 用「找下一个 `}`」会截断。必须按深度配对。
+    fn branch_body(src: &'static str, name: &str) -> String {
+        let needle = format!("if let adv_driver::Advance::{name}");
+        let start = src
+            .find(&needle)
+            .unwrap_or_else(|| panic!("`advance()` 里找不到 `{needle}` 分支"));
+
+        // ★ 必须先跳过**模式**里的花括号，再找**块**的开头。
+        //
+        // `Stalled` 的写法是：
+        //
+        // ```text
+        // if let Advance::Stalled { ref why, needs_preceding_state } = adv {
+        //     ... 本体 ...
+        // }
+        // ```
+        //
+        // 这里有两个 `{`：第一个是**结构体模式**，第二个才是块。
+        // 第一版直接取第一个 `{` 做深度匹配，于是「分支体」只截到了模式本身，
+        // 所有断言都在检查 `{ ref why, needs_preceding_state }` —— 看起来
+        // 「找不到 state_ended」，实际是找错了地方。
+        //
+        // 判据：块的开头是 `= adv` 之后第一个 `{`（`if let PAT = EXPR {`）。
+        let after = &src[start..];
+        let eq = after
+            .find("= adv")
+            .unwrap_or_else(|| panic!("`{needle}` 不是 `= adv` 形式"));
+        let body_start = eq
+            + after[eq..]
+                .find('{')
+                .unwrap_or_else(|| panic!("`{needle}` 的 `= adv` 后面没有块"));
+
+        let bytes = after.as_bytes();
+        let mut depth = 0i32;
+        let mut end = None;
+        for (i, &b) in bytes.iter().enumerate().skip(body_start) {
+            match b {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let end = end.unwrap_or_else(|| panic!("`{needle}` 的花括号不配对"));
+        after[..end + 1].to_owned()
+    }
+
+    fn advance_body() -> &'static str {
+        let src = include_str!("mod.rs");
+        let start = src
+            .find("fn advance(&mut self)")
+            .expect("找不到 `fn advance(&mut self)`");
+        let body = &src[start..];
+        let end = body.find("/// 当前该画的所有精灵").unwrap_or(body.len());
+        &body[..end]
+    }
+
+    /// 去掉整行注释后的代码文本。
+    ///
+    /// # 为什么必须去掉（这是我自己踩的坑）
+    ///
+    /// 第一版直接对原文做「不许包含 `begin_page()`」断言，
+    /// **结果因为分支里的注释写着「不调 `begin_page()`」而失败** ——
+    /// 注释在描述禁令，却被当成了违反禁令。
+    ///
+    /// 教训：**结构断言的判据必须是代码，不是注释。** 注释里出现某个标识符
+    /// 与代码里调用它，是两件完全不同的事；用子串搜索分不开这两者。
+    fn code_only(src: &str) -> String {
+        src.lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// ★ `End` 分支必须：置 `state_ended`、**不**调 `begin_page()`、**不**请求退出。
+    ///
+    /// 三条都是**负向**要求（「不许做什么」），因为缺陷的形态就是
+    /// 「多做了一件事」—— 把演完当成「翻下一页」。
+    #[test]
+    fn end_stops_without_restarting_the_typewriter() {
+        let raw = branch_body(advance_body(), "End");
+        // 正向断言查原文；负向断言查去注释后的代码 —— 否则注释里提到
+        // `begin_page()` 会被当成违规（这个误判我真踩到了）。
+        let code = code_only(&raw);
+        let body = raw.as_str();
+
+        assert!(
+            body.contains("self.state_ended = true"),
+            "`End` 分支必须置 `state_ended = true`，否则后续 `tick` / `advance` / `busy` \
+             都不会停，画面继续变化。实际分支体：\n{body}"
+        );
+        assert!(
+            !code.contains("begin_page()"),
+            "`End` 分支**绝对不能**调 `begin_page()` —— 那是重开打字机，\
+             而 `End` 不改 `state.lines`，于是最后一句台词反复重打。\n\
+             （这个缺陷真的发生过：`End` 落进兜底，每帧重打一次。）\n\
+             实际分支体：\n{body}"
+        );
+        assert!(
+            !code.contains("pending_page = true"),
+            "`End` 分支不该设 `pending_page` —— 下一帧 `tick()` 会据此调 `begin_page()`，\
+             等于绕过了上一条禁令。实际分支体：\n{body}"
+        );
+        assert!(
+            !code.contains("request_exit()"),
+            "`End` 分支**不该**自动请求退出 —— 玩家可能还想看最后这一屏。\n\
+             脚本要求离开时用的是 `\\Exit(4)`（那条路径已单独实现并调 `request_exit`）。\n\
+             `End` 是「演完了，你自己决定」，`\\Exit(4)` 是「脚本要求走了」。\n\
+             实际分支体：\n{body}"
+        );
+    }
+
+    /// ★ `Stalled` 分支必须：打印 `why`、置 `state_ended`、**不**调 `begin_page()`。
+    ///
+    /// `Stalled` 是本移植的诊断变体（原版没有），它带着 `why` 说明卡在哪。
+    /// 把 `why` 丢掉等于把唯一的排查线索丢掉。
+    #[test]
+    fn stalled_reports_why_and_stops() {
+        let raw = branch_body(advance_body(), "Stalled");
+        let code = code_only(&raw);
+        let body = raw.as_str();
+
+        assert!(
+            body.contains("why"),
+            "`Stalled` 分支必须使用 `why` 字段（它是卡住原因的唯一线索）。实际分支体：\n{body}"
+        );
+        assert!(
+            body.contains("state_ended = true"),
+            "`Stalled` 分支必须置 `state_ended = true`，否则每帧重复 Stall。实际分支体：\n{body}"
+        );
+        assert!(
+            !code.contains("begin_page()"),
+            "`Stalled` 分支不能重开打字机 —— 卡住不是「翻页」。实际分支体：\n{body}"
+        );
+        assert!(
+            body.contains("needs_preceding_state"),
+            "`Stalled` 的 `needs_preceding_state` 必须被消费 —— 它区分「实现缺陷」与\
+             「这类脚本需要存档状态」（`docs/42` §6 的归类建议）。\
+             完全忽略它会让两种完全不同的情况在日志里长得一样。实际分支体：\n{body}"
+        );
+    }
+
+    /// `state_ended` 必须在 `tick` / `advance` / `busy` **三处**都被检查。
+    ///
+    /// # 为什么三处都要
+    ///
+    /// | 少了哪个 | 后果 |
+    /// |---|---|
+    /// | `tick` | 打字机/淡入/`.rat` 继续推进 ⇒ 冻结的画面会动 |
+    /// | `advance` | 驱动每帧返回同一个 `End` ⇒ 反复走兜底 |
+    /// | `busy` | 事件循环空转（浪费 CPU，不算错但没必要）|
+    ///
+    /// 只加 `tick` 不加 `busy` 是最容易犯的：看起来「冻住了」，实际在满速空转。
+    #[test]
+    fn state_ended_is_checked_in_tick_advance_and_busy() {
+        let src = include_str!("mod.rs");
+        for (fn_name, tail) in [
+            ("fn tick(&mut self, dt: f32)", "fn "),
+            ("fn advance(&mut self)", "fn "),
+            ("fn busy(&self) -> bool", "fn "),
+        ] {
+            let start = src
+                .find(fn_name)
+                .unwrap_or_else(|| panic!("找不到 `{fn_name}`"));
+            let body = &src[start..];
+            // 到下一个 `fn ` 声明为止（够覆盖函数体开头）。
+            let end = body[10..]
+                .find(&format!("\n    {tail}"))
+                .map(|i| i + 10)
+                .unwrap_or(body.len().min(4000));
+            let body = &body[..end];
+            assert!(
+                body.contains("self.state_ended"),
+                "`{fn_name}` 里没有检查 `self.state_ended` ——\
+                 脚本演完后这个函数仍会推进/空转。\n\
+                 三处（tick / advance / busy）必须**成对**存在，见本模块文档的表。"
             );
         }
     }
