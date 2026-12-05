@@ -496,6 +496,78 @@ impl SceneState {
     ///
     /// `renderer` 用于**换场**（新场景的贴图要上传）。除 `Confirm` 之外
     /// 的事件都不碰它 —— 换场是唯一需要 GPU 的输入后果。
+    /// 屏幕点 `(x, y)` 命中了哪个按钮 → `buttons` 数组里的下标。
+    ///
+    /// # 为什么用 `plan_frame` 的 `dest` 而不是写死坐标
+    ///
+    /// 按钮位置和尺寸全部来自 `.rat` 的 `plan_frame` 输出（每帧实时算），
+    /// 写死坐标就等于把「资源必须还用原来那些」这条约束破坏掉 ——
+    /// 换一张 `.rat` 或改一个 `rest_tick`，写死的坐标立刻全错。
+    ///
+    /// 与 `adv/menu.rs` 的 `hit_test` 是同一套做法：拿这一帧真实的目标矩形
+    /// 去框选，再经 `source_object` 反查 `buttonID`。
+    ///
+    /// # 与「选中态视觉」的关系
+    ///
+    /// 早先这里写的是「鼠标命中测试待实现（选中态视觉未定）」。
+    /// **那是把两件事混成一件了**：
+    ///
+    /// * 「点哪里对应哪个按钮」—— 只需要几何，`plan_frame` 已经给了，**不缺数据**；
+    /// * 「高亮哪个按钮」—— 需要一个没查清的视觉规格（`docs/56` 开放项）。
+    ///
+    /// 用户实测「主菜单按钮没反应」说明玩家要的是前者。
+    /// 后者没做好不该阻塞前者 —— 先让点击能用，选中态视觉另行处理。
+    ///
+    /// # 为什么倒序找
+    ///
+    /// `visible_quads()` 的顺序是「后画者在上」。重叠时玩家点到的是上面那个，
+    /// 所以要**倒着**找第一个命中的。
+    fn hit_test_button(&self, x: f32, y: f32) -> Option<usize> {
+        let plan = plan_frame(&self.scene.rat, self.tick, &self.scene.table);
+        let quads: Vec<_> = plan.visible_quads().collect();
+        for quad in quads.into_iter().rev() {
+            let d = quad.dest;
+            let (x0, y0) = (d.x as f32, d.y as f32);
+            let (x1, y1) = (x0 + d.w as f32, y0 + d.h as f32);
+            if x < x0 || x >= x1 || y < y0 || y >= y1 {
+                continue;
+            }
+            // 无 `buttonID` 的背景/特效层挡住时不能阻止点到它下面的按钮，
+            // 所以继续往下找，而不是直接 return None。
+            let Some(obj) = self.scene.rat.objects().get(quad.source_object) else {
+                continue;
+            };
+            // 按 `button_id` 反查 `buttons` 里的下标（`buttons` 已按 id 升序，
+            // 但 id 不一定连续，所以必须查而不是减一）
+            if let Some(idx) = self.buttons.iter().position(|(id, _, _)| *id == obj.button_id) {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    /// 点击 → 选中并执行那个按钮。
+    ///
+    /// 「点一下就执行」而不是「点一下只选中、再点一下才执行」：
+    /// 原版菜单是单条消息 `0x4845` 直接带 `buttonID`（`sub_412D60`），
+    /// **点到即选**，没有「先选中再确认」这一步。鼠标点按钮的直觉也是这个。
+    fn click_button(&mut self, x: f32, y: f32) {
+        let Some(idx) = self.hit_test_button(x, y) else {
+            // 点空白处什么都不做 —— 原版点空白不会执行当前选中项。
+            // （`adv/menu.rs` 里记过：早先无条件当确认，连点三下读了三次档。）
+            println!("点击 ({x:.0}, {y:.0}) —— 没有命中任何按钮，忽略");
+            return;
+        };
+        let Some((button_id, _, label)) = self.buttons.get(idx).cloned() else {
+            return;
+        };
+        // 点击也要把选中项移过去：否则点完「设置」之后按方向键，
+        // 会从**原来**的选中位置开始动，而不是从刚点的那个开始。
+        self.selected = idx;
+        println!("点击 ({x:.0}, {y:.0}) → 命中 buttonID {button_id} · {label}");
+        self.confirm();
+    }
+
     pub(super) fn handle(&mut self, event: InputEvent, renderer: &mut Renderer) -> Vec<SpriteDraw> {
         // 先按墙钟把 tick 推到「此刻」，再处理事件
         self.resample_tick();
@@ -540,7 +612,17 @@ impl SceneState {
                 // 但这一刻要重算画面，所以照常返回绘制列表
             }
             InputEvent::Click { x, y } => {
-                println!("点击 ({x:.0}, {y:.0}) —— 鼠标命中测试待实现（选中态视觉未定）");
+                // 用户实测（2026-12）：「主菜单那些按钮也没有反应」——
+                // 之前这里只打一行「待实现」，等于主菜单不可用。
+                //
+                // 现在真的做命中测试并执行。选中态**视觉**仍未做
+                // （`docs/56` 开放项），但「点了有没有反应」与「高亮哪个」
+                // 是两件事，后者没做完不应该让前者也不可用。
+                self.click_button(x, y);
+                // 与 `Confirm` 同样排队换场：这一帧就换掉，不等到下次输入
+                if self.apply_pending(renderer) {
+                    return self.sprites_after_jump();
+                }
             }
             InputEvent::Quit => println!("收到 Quit。"),
         }
