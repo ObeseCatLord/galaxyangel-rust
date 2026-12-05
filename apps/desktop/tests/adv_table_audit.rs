@@ -182,10 +182,12 @@ Record {
     },
     // ===== 数字下标 0..=27：22 个 T32 按钮 + 6 个 TAN =====
     //
-    // 22 个 T32 全部由 `ui_buttons.rs` 的槽位表按**数字下标**读取，
-    // 所以都是 `Loaded`（能加载）或 `Implemented`（A 组已画）。
+    // 22 个 T32 全部由 `ui_buttons.rs` 的槽位表按**数字下标**读取：
+    // - A 组（`id 1..3` 常态、`5..7` 悬停 f 态）：`@1(` 对话框模式已接线出画面；
+    // - B 组（`id 11..13` 常态、`15..17` 悬停 f 态）：`@0(` `TELOP_WIN` 旁白模式已接线出画面；
+    // - `id 9 / 19`（`b` 灰暗禁用态）与 C 组（`id 20..27` Backlog 按钮）保持 `Loaded`（尚未接动画禁用/Backlog）。
     //
-    // A 组（4384/4386）= 对话界面常驻按钮栏，**已接线出画面**。
+    // A 组（4384/4386）= 对话框 `@1(` 按钮栏，常态与悬停 f 态**已接线出画面**。
     Record {
         id: 1,
         name: "pabtn03.t32",
@@ -204,53 +206,53 @@ Record {
     Record {
         id: 5,
         name: "pabtn03f.t32",
-        status: Status::Loaded,
+        status: Status::Implemented,
     },
     Record {
         id: 6,
         name: "pabtn02f.t32",
-        status: Status::Loaded,
+        status: Status::Implemented,
     },
     Record {
         id: 7,
         name: "pabtn01f.t32",
-        status: Status::Loaded,
+        status: Status::Implemented,
     },
     Record {
         id: 9,
         name: "pabtn01b.t32",
         status: Status::Loaded,
     },
-    // B 组（6416/6418）= 第二排按钮。**何时显示未确认**，所以不画。
+    // B 组（6416/6418）= `@0(` `TELOP_WIN` 旁白模式按钮栏，常态与悬停 f 态**已接线出画面**。
     Record {
         id: 11,
         name: "pabtn13.t32",
-        status: Status::Loaded,
+        status: Status::Implemented,
     },
     Record {
         id: 12,
         name: "pabtn12.t32",
-        status: Status::Loaded,
+        status: Status::Implemented,
     },
     Record {
         id: 13,
         name: "pabtn11.t32",
-        status: Status::Loaded,
+        status: Status::Implemented,
     },
     Record {
         id: 15,
         name: "pabtn13f.t32",
-        status: Status::Loaded,
+        status: Status::Implemented,
     },
     Record {
         id: 16,
         name: "pabtn12f.t32",
-        status: Status::Loaded,
+        status: Status::Implemented,
     },
     Record {
         id: 17,
         name: "pabtn11f.t32",
-        status: Status::Loaded,
+        status: Status::Implemented,
     },
     Record {
         id: 19,

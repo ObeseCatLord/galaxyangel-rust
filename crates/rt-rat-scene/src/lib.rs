@@ -87,6 +87,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod buttons;
 mod plan;
 mod table;
 mod text;
@@ -96,6 +97,12 @@ mod plan_tests;
 #[cfg(test)]
 mod tests;
 
+pub use buttons::{
+    button_variant_name, exclusive_winner_index, hit_test_rects, route_click_exclusive,
+    select_button_visual, ButtonCommit, ButtonVisual, ClickTarget, HitKind, RatButtonEntry,
+    RatButtonManager, VisualAvailability, NOTIFY_CLICK_SOUND_1, NOTIFY_CLICK_SOUND_2,
+    NOTIFY_HOVER_SOUND, NOTIFY_MASK,
+};
 pub use plan::{plan_frame, plan_quads, scaled_side};
 pub use table::TextureTable;
 pub use text::{collect_textures, pixel_source};

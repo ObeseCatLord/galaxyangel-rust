@@ -139,6 +139,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use crate::adv_text::GameMode;
 use crate::assets;
 use crate::assets_source::Assets;
 
@@ -670,13 +671,60 @@ impl Visible {
     /// 只有 A 组可见。
     ///
     /// ⚠ 这是**方便接线用的起点**，不是「原版对话界面只有 A 组」的结论：
-    /// A 组有与原版截图吻合的实证（[`talk_win_overlap`]）；B/C 组既没被证实
-    /// 出现过、也没被证伪过。
+    /// A 组有与原版截图吻合的实证（[`talk_win_overlap`]）；B/C 组可见条件见
+    /// [`Self::for_adv`] 与 `docs/93-BC组按钮显示条件逆向.md`。
     pub const TALK_BAR: Self = Self {
         a: true,
         b: false,
         c: false,
     };
+
+    /// 按当前游戏模式与 ADV 状态解析 A/B/C 按钮组可见性。
+    ///
+    /// 依据 `docs/93-BC组按钮显示条件逆向.md` §0, §2.2, §4.2–§4.4（`GA_chs.exe` 机器码实证）：
+    /// - `GameMode::ShipWalk`（Class A `0x0040ED80`）、`Battle`、`Cutscene`：从不创建 A/B/C 按钮栏，恒返回 [`Self::NONE`]；
+    /// - `GameMode::Story`（Class B `0x00422700`）：
+    ///   - `!ui_visible`（`[adv+0xF148] == 0`）：`0x0042B210` 统一隐藏全部按钮，返回 [`Self::NONE`]；
+    ///   - `in_backlog`（`[adv+0x130] == 0x10`）：`0x00425BA0` / `0x00426080` 切至 **C 组**（且 `0x0042B210` 跳过 `[adv+0x25CD]` 判空）；
+    ///   - `!has_active_text`（`[adv+0x25CD] == 0` 且非选项/Backlog）：`0x0042B210` 隐藏，返回 [`Self::NONE`]；
+    ///   - `narration`（`[adv+0x25CC] == 0`，`@0(` `TELOP_WIN`）：`0x00424738` 激活 **B 组**；
+    ///   - 其余（`[adv+0x25CC] != 0`，`@1(` `TALK_WIN`）：`0x00424738` 激活 **A 组**。
+    pub const fn for_adv(
+        mode: GameMode,
+        ui_visible: bool,
+        in_backlog: bool,
+        has_active_text: bool,
+        narration: bool,
+    ) -> Self {
+        match mode {
+            GameMode::Story => {
+                if !ui_visible {
+                    Self::NONE
+                } else if in_backlog {
+                    Self {
+                        a: false,
+                        b: false,
+                        c: true,
+                    }
+                } else if !has_active_text {
+                    Self::NONE
+                } else if narration {
+                    Self {
+                        a: false,
+                        b: true,
+                        c: false,
+                    }
+                } else {
+                    Self {
+                        a: true,
+                        b: false,
+                        c: false,
+                    }
+                }
+            }
+            GameMode::ShipWalk | GameMode::Battle | GameMode::Cutscene => Self::NONE,
+        }
+    }
 
     /// 某组是否可见。
     pub const fn of(self, group: Group) -> bool {
@@ -802,6 +850,25 @@ impl ButtonStates {
             self.reset_group(group);
         }
     }
+
+    /// 根据鼠标位置计算各槽悬停态（`ShowSlot` `0x00402130`）。
+    ///
+    /// 依据 `docs/93-BC组按钮显示条件逆向.md` §3.2：`0x00402130` 在未禁用槽位命中悬停
+    /// （`idx == +0x38`）时切至 `focus f (+0x48)` 贴图，其余槽位保持 `Normal`。
+    pub fn with_hover(
+        set: &ButtonSet,
+        visible: Visible,
+        mouse_pos: Option<(f32, f32)>,
+    ) -> Self {
+        let mut states = Self::all_normal();
+        if let Some((x, y)) = mouse_pos {
+            let plan = ButtonPlan::build(set, &states, visible);
+            if let Some(hit) = hit_test(&plan, x, y) {
+                states.hover(hit.group, hit.icon);
+            }
+        }
+        states
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -869,24 +936,25 @@ pub struct Hit {
 /// # 重叠时谁赢
 ///
 /// `plan.sprites` 已按 `priority` **升序**排好（后者盖前者），
-/// 所以这里**逆序**找：先问最上面那个。三个 A 组按钮实际不重叠，
-/// 但 B/C 组与 A 组的位置关系没查清，输赢顺序至少要跟「看起来在最上面的」
-/// 一致，否则玩家点到的会和他看到的不是同一个。
+/// 这里直接委托给 [`rt_rat_scene::hit_test_rects`]（`CGMan::PtCanClick` 逆绘制序原语），
+/// 先问最上面那个；输赢顺序与画出来的视觉层序完全一致。
 pub fn hit_test(plan: &ButtonPlan<'_>, x: f32, y: f32) -> Option<Hit> {
-    for s in plan.sprites.iter().rev() {
-        let (bx, by) = (s.x as f32, s.y as f32);
-        let (bw, bh) = (s.width as f32, s.height as f32);
-        // 左闭右开：和像素栅格化的习惯一致，避免相邻按钮在边界上双命中。
-        if x >= bx && x < bx + bw && y >= by && y < by + bh {
-            return Some(Hit {
-                group: s.group,
-                icon: s.icon,
-                id: s.id,
-                rect: (s.x, s.y, s.width, s.height),
-            });
-        }
-    }
-    None
+    let targets: Vec<rt_rat_scene::ClickTarget<Hit>> = plan
+        .sprites
+        .iter()
+        .map(|s| {
+            rt_rat_scene::ClickTarget::clickable(
+                rt_rat_scene::Rect::new(s.x, s.y, s.width, s.height),
+                Hit {
+                    group: s.group,
+                    icon: s.icon,
+                    id: s.id,
+                    rect: (s.x, s.y, s.width, s.height),
+                },
+            )
+        })
+        .collect();
+    rt_rat_scene::hit_test_rects(&targets, x, y).copied()
 }
 
 impl<'a> ButtonPlan<'a> {
@@ -2586,5 +2654,204 @@ mod tests {
         let plan = group_a_plan();
         assert!(hit_test(&plan, -100.0, -100.0).is_none());
         assert!(hit_test(&plan, 1e9, 1e9).is_none());
+    }
+
+    // ------------------------------------------------------- M4: B/C 可见性与悬停态
+
+    /// 构造一个不依赖容器文件的合成 `ButtonSet`（几何取实测值），让纯 CPU 单测永远执行。
+    fn synthetic_button_set() -> ButtonSet {
+        let specs: [(u32, &str, i32, i32, u32, u32, u32); 22] = [
+            (1, "pabtn03.t32", 534, 357, 40, 23, 4384),
+            (2, "pabtn02.t32", 574, 360, 23, 23, 4384),
+            (3, "pabtn01.t32", 597, 357, 23, 23, 4384),
+            (5, "pabtn03f.t32", 534, 357, 40, 23, 4386),
+            (6, "pabtn02f.t32", 574, 360, 23, 23, 4386),
+            (7, "pabtn01f.t32", 597, 357, 23, 23, 4386),
+            (9, "pabtn01b.t32", 597, 357, 23, 23, 4384),
+            (11, "pabtn13.t32", 475, 395, 40, 23, 6416),
+            (12, "pabtn12.t32", 515, 389, 23, 23, 6416),
+            (13, "pabtn11.t32", 538, 395, 23, 23, 6416),
+            (15, "pabtn13f.t32", 475, 395, 40, 23, 6418),
+            (16, "pabtn12f.t32", 515, 389, 23, 23, 6418),
+            (17, "pabtn11f.t32", 538, 395, 23, 23, 6418),
+            (19, "pabtn11b.t32", 538, 395, 23, 23, 6416),
+            (20, "pabtn21.t32", 566, 412, 23, 23, 6416),
+            (21, "pabtn23.t32", 566, 342, 23, 23, 6416),
+            (22, "pabtn22.t32", 566, 370, 23, 23, 6416),
+            (23, "pabtn21f.t32", 566, 412, 23, 23, 6418),
+            (24, "pabtn23f.t32", 566, 342, 23, 23, 6418),
+            (25, "pabtn22f.t32", 566, 370, 23, 23, 6418),
+            (26, "pabtn22b.t32", 566, 342, 23, 23, 6416),
+            (27, "pabtn23b.t32", 566, 370, 23, 23, 6416),
+        ];
+        let mut set = ButtonSet::default();
+        for (id, res, pos_x, pos_y, width, height, priority) in specs {
+            set.assets.insert(
+                id,
+                ButtonAsset {
+                    id,
+                    resource: res.to_string(),
+                    header: fmt_image::Header {
+                        kind: fmt_image::ImageKind::T32,
+                        width,
+                        height,
+                        parts: 1,
+                        table_offset: 0x20,
+                        bytes_per_pixel: 4,
+                        color_bits: None,
+                        reserved: 0,
+                        status: 0,
+                        priority,
+                        pos_x,
+                        pos_y,
+                    },
+                },
+            );
+        }
+        set
+    }
+
+    #[test]
+    fn visible_for_adv_story_dialogue_shows_group_a_only() {
+        let v = Visible::for_adv(GameMode::Story, true, false, true, false);
+        assert_eq!(
+            v,
+            Visible {
+                a: true,
+                b: false,
+                c: false,
+            }
+        );
+    }
+
+    #[test]
+    fn visible_for_adv_story_narration_shows_group_b_only() {
+        let v = Visible::for_adv(GameMode::Story, true, false, true, true);
+        assert_eq!(
+            v,
+            Visible {
+                a: false,
+                b: true,
+                c: false,
+            }
+        );
+    }
+
+    #[test]
+    fn visible_for_adv_story_backlog_shows_group_c_even_without_active_text() {
+        for has_active_text in [false, true] {
+            for narration in [false, true] {
+                let v = Visible::for_adv(
+                    GameMode::Story,
+                    true,
+                    true,
+                    has_active_text,
+                    narration,
+                );
+                assert_eq!(
+                    v,
+                    Visible {
+                        a: false,
+                        b: false,
+                        c: true,
+                    },
+                    "Backlog (has_active_text={has_active_text}, narration={narration}) 必须只开 C 组"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn visible_for_adv_story_without_active_text_shows_none() {
+        for narration in [false, true] {
+            assert_eq!(
+                Visible::for_adv(GameMode::Story, true, false, false, narration),
+                Visible::NONE
+            );
+        }
+    }
+
+    #[test]
+    fn visible_for_adv_shipwalk_battle_cutscene_show_none() {
+        for mode in [GameMode::ShipWalk, GameMode::Battle, GameMode::Cutscene] {
+            for ui_visible in [false, true] {
+                for in_backlog in [false, true] {
+                    for has_active_text in [false, true] {
+                        for narration in [false, true] {
+                            assert_eq!(
+                                Visible::for_adv(
+                                    mode,
+                                    ui_visible,
+                                    in_backlog,
+                                    has_active_text,
+                                    narration,
+                                ),
+                                Visible::NONE,
+                                "{mode:?} 模式绝不显示 A/B/C 按钮"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn visible_for_adv_hidden_ui_shows_none() {
+        for in_backlog in [false, true] {
+            for has_active_text in [false, true] {
+                for narration in [false, true] {
+                    assert_eq!(
+                        Visible::for_adv(
+                            GameMode::Story,
+                            false,
+                            in_backlog,
+                            has_active_text,
+                            narration,
+                        ),
+                        Visible::NONE
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn with_hover_sets_focus_on_hit_slot_only_and_leaves_others_normal() {
+        let set = synthetic_button_set();
+
+        // 1) 无鼠标位置或未命中 → 全部 Normal
+        let none_states = ButtonStates::with_hover(&set, Visible::TALK_BAR, None);
+        for icon in group_icons(Group::A) {
+            assert_eq!(none_states.get(Group::A, icon), State::Normal);
+        }
+        let miss_states = ButtonStates::with_hover(&set, Visible::TALK_BAR, Some((10.0, 10.0)));
+        for icon in group_icons(Group::A) {
+            assert_eq!(miss_states.get(Group::A, icon), State::Normal);
+        }
+
+        // 2) A 组悬停 Auto (534..574, 357..380) → 只有 Auto 为 Focus
+        let vis_a = Visible::for_adv(GameMode::Story, true, false, true, false);
+        let a_hover = ButtonStates::with_hover(&set, vis_a, Some((550.0, 368.0)));
+        assert_eq!(a_hover.get(Group::A, Icon::Auto), State::Focus);
+        assert_eq!(a_hover.get(Group::A, Icon::Toggle), State::Normal);
+        assert_eq!(a_hover.get(Group::A, Icon::Close), State::Normal);
+        let plan_a = ButtonPlan::build(&set, &a_hover, vis_a);
+        assert_eq!(plan_a.find(Group::A, Icon::Auto).unwrap().id, 5);
+        assert_eq!(plan_a.find(Group::A, Icon::Close).unwrap().id, 3);
+
+        // 3) B 组悬停 Close (538..561, 395..418) → 只有 B 组 Close 为 Focus (id=17)
+        let vis_b = Visible::for_adv(GameMode::Story, true, false, true, true);
+        let b_hover = ButtonStates::with_hover(&set, vis_b, Some((545.0, 405.0)));
+        assert_eq!(b_hover.get(Group::B, Icon::Close), State::Focus);
+        assert_eq!(b_hover.get(Group::B, Icon::Toggle), State::Normal);
+        assert_eq!(b_hover.get(Group::B, Icon::Auto), State::Normal);
+        let plan_b = ButtonPlan::build(&set, &b_hover, vis_b);
+        assert_eq!(plan_b.find(Group::B, Icon::Close).unwrap().id, 17);
+        assert_eq!(plan_b.find(Group::B, Icon::Auto).unwrap().id, 11);
+
+        // 4) 不可见组即使鼠标落在其坐标上也不得进入 Focus
+        let hidden_hover = ButtonStates::with_hover(&set, Visible::NONE, Some((550.0, 368.0)));
+        assert_eq!(hidden_hover.get(Group::A, Icon::Auto), State::Normal);
     }
 }

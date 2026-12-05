@@ -557,3 +557,99 @@ fn selection_resets_to_zero_after_a_jump() {
     let stale = 4usize;
     assert!(stale >= 2, "沿用旧下标确实会越界 —— 这正是要重置的理由");
 }
+
+#[test]
+fn title_rat_button_manager_hits_buttons_without_gpu() {
+    use rt_rat_scene::{collect_textures, RatButtonManager};
+
+    // 合成带 2 个重叠按钮的 RAT，不依赖外部容器即可验证 title 的 button_id >= 1 过滤与点击行为
+    let mut b = Vec::new();
+    b.extend_from_slice(b"RAT ");
+    b.extend_from_slice(&60u16.to_le_bytes());
+    b.extend_from_slice(&0u16.to_le_bytes());
+    b.extend_from_slice(&10u32.to_le_bytes());
+    b.extend_from_slice(&1u16.to_le_bytes());
+    b.extend_from_slice(&5u16.to_le_bytes());
+    b.extend_from_slice(&0u32.to_le_bytes());
+    b.extend_from_slice(&3u32.to_le_bytes());
+    for (name, id) in [("base.tbm", -1i32), ("btn1.t32", 1), ("btn2.t32", 2)] {
+        let mut rec = [0u8; 32];
+        rec[..name.len()].copy_from_slice(name.as_bytes());
+        b.extend_from_slice(&rec);
+        b.extend_from_slice(&(-1i32).to_le_bytes());
+        b.extend_from_slice(&(-1i32).to_le_bytes());
+        b.extend_from_slice(&0x3000u32.to_le_bytes());
+        b.extend_from_slice(&id.to_le_bytes());
+        b.extend_from_slice(&0i32.to_le_bytes());
+        b.extend_from_slice(&0i32.to_le_bytes());
+    }
+    for (i, (x, y)) in [(0i32, 0i32), (10, 10), (20, 10)].iter().enumerate() {
+        b.extend_from_slice(&(i as u32).to_le_bytes());
+        b.extend_from_slice(&1u32.to_le_bytes());
+        let mut key = [0u8; 40];
+        key[4..8].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        key[20..24].copy_from_slice(&100i32.to_le_bytes());
+        key[24..28].copy_from_slice(&100i32.to_le_bytes());
+        key[32..36].copy_from_slice(&x.to_le_bytes());
+        key[36..40].copy_from_slice(&y.to_le_bytes());
+        b.extend_from_slice(&key);
+    }
+    let rat = fmt_rat::Rat::parse(&b).unwrap();
+    let mut table = TextureTable::new();
+    table.insert("base.tbm", 640, 480);
+    table.insert("btn1.t32", 40, 20);
+    table.insert("btn2.t32", 40, 20);
+    let plan = plan_frame(&rat, 0, &table);
+
+    let mut mgr = RatButtonManager::from_rat_filtered(&rat, |o| o.button_id >= 1);
+    assert_eq!(mgr.enum_button_ids(), vec![1, 2]);
+    // 重叠区 (25, 15) 由后画的 btn2 胜出
+    assert_eq!(
+        mgr.click_at(&plan, &rat, 25.0, 15.0, false)
+            .map(|c| c.button_id),
+        Some(2)
+    );
+    // 只有 btn1 覆盖的 (15, 15) 命中 btn1
+    assert_eq!(
+        mgr.click_at(&plan, &rat, 15.0, 15.0, false)
+            .map(|c| c.button_id),
+        Some(1)
+    );
+    // 空白底图不命中
+    assert_eq!(mgr.click_at(&plan, &rat, 500.0, 400.0, false), None);
+
+    // 真实 ptscr00.rat 回归（若容器可用）
+    if !assets_available() {
+        return;
+    }
+    let assets = Assets::open_default().unwrap();
+    let raw = assets.read_path("ptscr00.rat").unwrap();
+    let real_rat = fmt_rat::Rat::parse(&raw).unwrap();
+    let names = collect_textures(&real_rat);
+    let mut real_table = TextureTable::with_capacity(names.len());
+    for name in &names {
+        let size = assets
+            .read_path(name)
+            .ok()
+            .and_then(|bytes| fmt_image::Header::parse(&bytes).ok())
+            .map(|h| (h.width, h.height))
+            .unwrap_or((0, 0));
+        real_table.insert(name, size.0, size.1);
+    }
+    let real_plan = plan_frame(&real_rat, 59, &real_table);
+    let mut real_mgr = RatButtonManager::from_rat_filtered(&real_rat, |o| o.button_id >= 1);
+    assert_eq!(real_mgr.enum_button_ids(), vec![1, 2, 3, 4, 5]);
+    for quad in real_plan.visible_quads() {
+        let obj = &real_rat.objects()[quad.source_object];
+        if obj.button_id >= 1 {
+            let cx = quad.dest.x as f32 + quad.dest.w as f32 / 2.0;
+            let cy = quad.dest.y as f32 + quad.dest.h as f32 / 2.0;
+            assert_eq!(
+                real_mgr
+                    .click_at(&real_plan, &real_rat, cx, cy, false)
+                    .map(|c| c.button_id),
+                Some(obj.button_id)
+            );
+        }
+    }
+}

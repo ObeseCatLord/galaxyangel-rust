@@ -712,6 +712,7 @@ pub(crate) fn windowed_adv(script: Option<&str>, mode: GameMode) -> ExitCode {
 
             let mut scene = AdvScene {
                 layout,
+                game_mode: mode,
                 ui_visible: true,
                 auto_mode: false,
                 wheel_last_dir: None,
@@ -1009,6 +1010,12 @@ fn exit_target_hint(n: u8) -> &'static str {
 /// 要共享同一份可变状态，拆成散装变量没法放进同一个 `RefCell`。
 struct AdvScene {
     layout: ui_layout::UiLayout,
+    /// 当前游戏模式（由 `--mode` / `windowed_adv` 传入）。
+    ///
+    /// 依据 `docs/93-BC组按钮显示条件逆向.md` §2.2：`ShipWalk`（Class A `0x0040ED80`）
+    /// 与 `Battle` / `Cutscene` 从不创建 A/B/C 按钮栏，只有 `Story`（Class B `0x00422700`）
+    /// 才按对白/旁白/Backlog 状态显隐对应按钮组。
+    game_mode: GameMode,
     /// UI 窗口（对话框/头像框/名条…）当前是否可见。
     ///
     /// # 语义来源（机器码 `0x423C1F`）
@@ -1497,7 +1504,47 @@ fn narration_window_visibility(narration: bool) -> [(&'static str, bool); 3] {
     ]
 }
 
+/// 由 `AdvScene` 运行时字段解析当前 A/B/C 按钮组可见性（`docs/93-BC组按钮显示条件逆向.md`）。
+fn adv_button_visibility(
+    mode: GameMode,
+    ui_visible: bool,
+    finished: bool,
+    has_lines: bool,
+    has_choice: bool,
+    dialogue_kind: &str,
+) -> ui_buttons::Visible {
+    // `0x0042B210` 在选项态（`[adv+0x130] == 6`）跳过 `[adv+0x25CD]`；
+    // 在常规对白/旁白态则仅当存在活动文本块且脚本未结束时显示按钮。
+    let has_active_text = (!finished && has_lines) || has_choice;
+    let narration = dialogue_kind == "0";
+    // Backlog（`[adv+0x130] == 0x10`）尚未实现（P2），`in_backlog` 恒为 `false`。
+    ui_buttons::Visible::for_adv(mode, ui_visible, false, has_active_text, narration)
+}
+
 impl AdvScene {
+    /// 当前帧应显示的 A/B/C 按钮组（渲染、点击、热点共用同一判据）。
+    fn button_visibility(&self) -> ui_buttons::Visible {
+        let st = self.driver.state();
+        adv_button_visibility(
+            self.game_mode,
+            self.ui_visible,
+            st.finished,
+            !st.lines.is_empty(),
+            self.choice.is_some(),
+            &st.dialogue_kind,
+        )
+    }
+
+    /// 当前帧各按钮槽的视觉状态（`ShowSlot` `0x00402130` 悬停切 `f` 态）。
+    fn button_states(&self, visible: ui_buttons::Visible) -> ui_buttons::ButtonStates {
+        if self.menu.is_open() {
+            return ui_buttons::ButtonStates::all_normal();
+        }
+        let Some(set) = self.buttons.as_ref() else {
+            return ui_buttons::ButtonStates::all_normal();
+        };
+        ui_buttons::ButtonStates::with_hover(set, visible, self.mouse_pos)
+    }
     /// 台词换了：重新量一遍每行字数，并把打字机复位到这一页的第 0 行。
     ///
     /// # 为什么不靠 `Typewriter::sync_page` 自动判换页
@@ -2034,70 +2081,24 @@ impl AdvScene {
 
     /// 点击 `(x, y)`：命中按钮就执行动作并返回 `true`（**不要**再推进台词）。
     ///
-    /// # 🔴 与原版的证据冲突 —— 必须一起读
+    /// # M1 机器码实证（`docs/92-CGMan按钮系统逆向.md` §4.3）
     ///
-    /// `docs/80-A组按钮点击语义.md` 用三层机器码论证：
-    /// **原版点 ADV 的 A 组按钮 = 推进台词**，因为
-    /// ① `.t32` 头没有 `buttonID`、ADV 从不调 `EnableRatButton`；
-    /// ② ADV 的 `+0x48` 槽是 `ret 0xc` 空实现，不消费任何按钮类消息；
-    /// ③ `0x411060` 用 `cmp <被点中对象>, [adv+0x1254]`（BG 对象）判等，
-    ///    不相等就 `jne` 直接返回 —— 只有点中 BG 本身才推进。
+    /// ADV 对话框 `.t32` 按钮（`Adv.tbl` A/B/C 组）**并不注册到 `CGRatBtnMgr`，也不走 `0x48AB`**，
+    /// 而是使用独立按钮控件路径（控件状态块含 `[btn+4/8/0xC/0x10]` 四态贴图槽与 `0x88` 级对象布局，
+    /// 所属 `ADV_BtnGrp` 项宽 `0x548`）：
+    /// 1. 每帧由 `0x0042D1F0` 调用 `CGMan::PtCanClick`（`0x62088A00`）按逆绘制序获取最上层命中 `CGObj*`；
+    /// 2. `0x0042C050` / `0x0042C0A0` / `0x0042C150` 匹配 `[btn+4]` / `[btn+8]` 决定悬停与点击触发，
+    ///    经 `CGMan::Show` 直接显隐状态贴图，从而绕过 `0x411060` 的 BG `0x48AB` 通道；
+    /// 3. 本实现由 `ui_buttons::hit_test` 委托给 `rt_rat_scene::hit_test_rects`（同一 `CGMan::PtCanClick`
+    ///    逆绘制序原语），从而与标题/菜单的 `.rat` 按钮统一命中语义。
     ///
-    /// 按那份证据，**我们现在的实现是「照原版做」的**，
-    /// 加命中测试反而是引入原版没有的行为。
-    ///
-    /// # 那为什么还是加了
-    ///
-    /// 用户实测反馈是**更高阶的证据**：「点按钮没反应」被报为缺陷。
-    /// 两种可能：
-    /// * (a) 原版其实有按钮动作，`docs/80` 的第三层论证有漏洞；
-    /// * (b) 原版确实没动作，但玩家**期望**有（Auto/✕ 的图标在暗示可点）。
-    ///
-    /// 无论哪种，让图标可点都是更好的产品行为，且**不破坏任何已有玩法**
-    /// （点空白仍然推进，见 `hit_test_misses_gaps_and_far_areas`）。
-    /// 所以按用户反馈做，但在此**明确标注这是对 `docs/80` 的偏离**，
-    /// 而不是假装它证明了原版。
-    ///
-    /// # 🔴 2026-12 用户实机实测：上面那个「两种可能」有答案了 —— 是 (a)
-    ///
-    /// 用户逐字反馈（玩过原版后）：
-    ///
-    /// > 「**自动是能点的**，x，和右键一样是优来隐藏对话框的决热和空格是同一个」
-    ///
-    /// 解读（无歧义）：
-    /// * **Auto 按钮原版能点**，点了会切换自动模式；
-    /// * **✕ 按钮 = 隐藏对话框**，与**空格**同一个功能；
-    /// * **右键 = 隐藏对话框**，也是同一个功能。
-    ///
-    /// ⇒ **`docs/80` §0「【确】原版点 A 组按钮 = 推进台词」以及 §5.1
-    /// 「点按钮落到推进台词 —— 不要改」这两条结论是错的。**
-    ///
-    /// ## 证据强度对比（为什么以实测为准）
-    ///
-    /// | 来源 | 内容 | 强度 |
-    /// | --- | --- | --- |
-    /// | `docs/80` | 三层机器码论证「按钮抢不到事件」 | 静态逆向，**可能漏通道** |
-    /// | 用户实测 | 原版 Auto 能点、✕ = 空格 = 隐藏对话框 | **直接观察行为** |
-    ///
-    /// `docs/80` 最可能的漏洞：它论证的是「A 组按钮**抢不到** `0x48AB` 那条
-    /// 消息通道」（BG 全屏对象先命中，`0x411060` 用 `cmp [adv+0x1254]` 判等）。
-    /// 但**如果引擎的按钮命中走的是另一条通道**（不产生 `0x48AB` 消息，
-    /// 而是直接回调/按 `buttonID` 查表），这套论证就完全用不上 ——
-    /// 「没走那条通道」不等于「没有别的通道」。
-    /// 这正是 `docs/01` 说的「负面证据不能当结论」。
-    ///
-    /// ## 待复核（不是本移植的活，留给逆向）
-    ///
-    /// * `sub_434B00` 命中测试的对象表顺序，BG 是否真的排最前；
-    /// * A 组 `.t32` 是否真的没有 `buttonID`（`docs/80` §1.3 断言「无」）；
-    /// * ✕ / Auto 的点击是否走 `0x48AB` 之外的第 4 类消息。
-    ///
-    /// 这一条**推翻的是文档结论，不是代码行为** —— 所以我们照实测改，
-    /// 并在此把推翻过程记下来，避免后来人又拿着 `docs/80` 把它改回去。
+    /// * **Auto 按钮（A/B 组）**：切换自动模式（与键盘 `A` 共用 `toggle_auto`）；
+    /// * **✕ 按钮（A/B 组）**：切换 UI 显隐（与空格 `ToggleUi` / 右键 `0x423E30` 同功能）；
+    /// * **↕（A/B 组）与 C 组**：Backlog 未实现，明确打日志不静默吞掉。
     fn handle_button_click(&mut self, x: f32, y: f32) -> bool {
-        // 命中区来自**当前这一帧真正画出来的**按钮布局。
-        // 用 `all_normal()`：三态的位置与尺寸完全一致（只有贴图不同），
-        // 所以常态布局就是命中区布局（与 [`Self::cursor_hot_rects`] 同一理由）。
+        // 命中区与可见性来自 `self.button_visibility()`（包含 `ui_visible` / `game_mode` / `@0(` vs `@1(`）：
+        // UI 隐藏或 ShipWalk 模式下 `visible == NONE`，按钮不可点、绝不拦截画面点击。
+        let visible = self.button_visibility();
         let Some(set) = self.buttons.as_ref() else {
             if std::env::var_os("GA_BTN_DEBUG").is_some() {
                 println!("  [按钮调试] 点击 ({x:.0},{y:.0})：ButtonSet 未加载，无法命中");
@@ -2105,7 +2106,7 @@ impl AdvScene {
             return false;
         };
         let states = ui_buttons::ButtonStates::all_normal();
-        let plan = ui_buttons::ButtonPlan::build(set, &states, ui_buttons::Visible::TALK_BAR);
+        let plan = ui_buttons::ButtonPlan::build(set, &states, visible);
         // 诊断开关：`GA_BTN_DEBUG=1` 时打印点到了哪、以及所有可点矩形。
         // 平时关闭（玩家路径零开销）；排查「点了没反应」时这是唯一线索 ——
         // 否则「没命中」和「命中了但动作没实现」在日志里长得一模一样。
@@ -2137,46 +2138,22 @@ impl AdvScene {
 
         use ui_buttons::{Group, Icon};
         match (hit.group, hit.icon) {
-            // Auto 药丸 → 切换自动播页，与键盘 `A` 走**同一条**路径。
-            //
-            // 证据：**用户实机实测**（2026-12）：「自动是能点的」。
-            // 这条推翻了 `docs/80` §0 的「原版点 A 组按钮 = 推进台词」，
-            // 详见本函数文档的「用户实机实测」一节。
-            (Group::A, Icon::Auto) => {
+            // Auto 药丸（A/B 组 `slot 1`，`0x00424EB9`）→ 切换自动播页，与键盘 `A` 走同一条路径。
+            (Group::A | Group::B, Icon::Auto) => {
                 self.toggle_auto();
             }
-            // ✕ → **切换 UI 显隐**（隐藏/显示对话框）。
-            //
-            // # 证据：用户实机实测（2026-12）
-            //
-            // 用户原话：「x，和右键一样是……隐藏对话框的……和空格是同一个」
-            // ⇒ ✕ = 右键 = **空格** = 隐藏对话框。
-            //
-            // 所以这里直接复用 `ToggleUi` 的效果（`self.ui_visible` 取反），
-            // **不另写一套显隐逻辑** —— 同一个功能只能有一个开关，
-            // 否则「用空格藏起来、用 ✕ 显示」这种半开状态迟早出 bug。
-            //
-            // # 之前为什么会写成「进菜单」
-            //
-            // 第一版不知道语义，写的是「进菜单」并标了
-            // 「暂定行为，无原版证据」。**正因为标了暂定，这次改起来没有包袱** ——
-            // 如果当初写死成「进菜单」还配了测试，现在就得连测试一起推翻。
-            // 教训：不确定的语义宁可只打日志，也不要编一个看得见的行为。
-            (Group::A, Icon::Close) => {
+            // ✕（A/B 组 `slot 3`，`0x00424E8B`）→ 切换 UI 显隐（与空格/右键同功能）。
+            (Group::A | Group::B, Icon::Close) => {
                 self.ui_visible = !self.ui_visible;
                 println!(
                     "  [按钮] ✕ → 切换 UI 显隐（用户实测：与空格/右键同功能）→ UI {}",
                     if self.ui_visible { "显示" } else { "隐藏" }
                 );
             }
-            // 其余（A 组 ↕、B/C 组全部）：**不做任何动作**，只打日志。
-            //
-            // `↕` 的语义在 `docs/56` 里本身就没确认（「自动/跳过？」），
-            // B/C 组的显示时机同样未确认（`docs/56` 开放项 #1）。
-            // 按 `docs/01` 规则：不确定的不要猜，但要**让玩家看得见我们收到了**。
+            // A/B 组 ↕（Backlog 入口 `0x00424EA8`）与 C 组：Backlog 尚未实现（P2），仅打日志。
             _ => {
                 println!(
-                    "  [按钮] {} 组 {:?} 的点击动作**未实现**（语义未确认，见 docs/56）",
+                    "  [按钮] {} 组 {:?} 的点击动作**未实现**（Backlog 尚未实现，见 docs/93-BC组按钮显示条件逆向.md）",
                     hit.group.label(),
                     hit.icon
                 );
@@ -3360,31 +3337,25 @@ impl AdvScene {
     /// 所以判断逻辑收进 [`face::FaceLayer`]（纯数据、可单测）：
     /// 它回答「请求谁」与「实际画谁」，本函数只负责按答案
     /// 「画 / 不画 / 去加载」，贴图句柄 `face_tex` 跨隐藏保留供复用。
-    /// 画 `Adv.tbl` 里的按钮栏（A 组：`Auto` / `↕` / `✕`）。
+    /// 画 `Adv.tbl` 里的按钮栏（按 `docs/93-BC组按钮显示条件逆向.md` 显示 A/B 组，悬停切 `f` 态）。
     ///
     /// # 数据来源全部是表，没有一处硬编码
     ///
-    /// * 文件名 ← `Adv.tbl` 的 `ADV` 段 `id=1/2/3`（[`ui_buttons::ButtonSet`]）
+    /// * 文件名 ← `Adv.tbl` 的 `ADV` 段（[`ui_buttons::ButtonSet`]）
     /// * 位置与尺寸 ← 每张贴图自己 T32 头里的 `pos_x/pos_y/width/height`
-    /// * 层序 ← T32 头的 `priority`（4384，f 态 4386）
+    /// * 层序 ← T32 头的 `priority`（A 组 4384/4386，B 组 6416/6418）
     ///
-    /// 用户的原话是「资源必须还用原来那些只是更换启动器」——
-    /// 文件名一旦散落在代码里，就无法保证用的是原版资源。
+    /// # 显隐与悬停态（M4 接线）
     ///
-    /// # 现在只画常态
-    ///
-    /// `ButtonStates::all_normal()`。**没有悬停/按下/闪烁的实现** ——
-    /// `f`（品红）与 `b`（低对比）的确切触发条件还在逆向（`task-63`）。
-    /// 宁可画常态，也不猜一个假的交互反馈。
-    ///
-    /// 状态机的入口是 [`ui_buttons::ButtonStates::set`]，接线只需把
-    /// 「鼠标位置 → 哪个槽」算出来喂进去，渲染路径不用改。
+    /// * 显隐走 [`Self::button_visibility`]（Story `@1(`→A、`@0(`→B、`ShipWalk`→无）；
+    /// * 状态走 [`Self::button_states`]（`ShowSlot` `0x00402130` 悬停时切 `State::Focus` `f` 图）。
     fn push_buttons(&mut self, sprites: &mut Vec<SpriteDraw>, renderer: &mut Renderer) {
+        let visible = self.button_visibility();
+        let states = self.button_states(visible);
         let Some(set) = self.buttons.as_ref() else {
             return;
         };
-        let states = ui_buttons::ButtonStates::all_normal();
-        let plan = ui_buttons::ButtonPlan::build(set, &states, ui_buttons::Visible::TALK_BAR);
+        let plan = ui_buttons::ButtonPlan::build(set, &states, visible);
 
         // 先把这一帧要用的 `(resource, x, y)` 收集出来 ——
         // `plan` 借着 `self.buttons`，而下面上传要可变借 `self.button_tex`
@@ -3449,9 +3420,10 @@ impl AdvScene {
         // 用 `all_normal()` 而不是真实状态：本函数问的是「这个槽在不在屏幕上、
         // 占哪块」，而三态的**位置与尺寸完全一致**（只是贴图不同），
         // 所以常态布局就是命中区布局。
+        let visible = self.button_visibility();
         if let Some(set) = self.buttons.as_ref() {
             let states = ui_buttons::ButtonStates::all_normal();
-            let plan = ui_buttons::ButtonPlan::build(set, &states, ui_buttons::Visible::TALK_BAR);
+            let plan = ui_buttons::ButtonPlan::build(set, &states, visible);
             for s in &plan.sprites {
                 rects.push(cursor::HotRect::new(
                     s.x as f32,
@@ -5040,6 +5012,79 @@ mod narration_window_tests {
                 *n, talk[i].1,
                 "{k} 在旁白和普通对白下取值相同（都是 {n}）—— \
                  这等于该窗口的显隐不受版式影响，那这个函数就没有意义"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod button_visibility_tests {
+    use super::adv_button_visibility;
+    use super::ui_buttons::Visible;
+    use crate::adv_text::GameMode;
+
+    #[test]
+    fn story_dialogue_shows_a_and_narration_shows_b() {
+        assert_eq!(
+            adv_button_visibility(GameMode::Story, true, false, true, false, "1"),
+            Visible {
+                a: true,
+                b: false,
+                c: false,
+            }
+        );
+        assert_eq!(
+            adv_button_visibility(GameMode::Story, true, false, true, false, "0"),
+            Visible {
+                a: false,
+                b: true,
+                c: false,
+            }
+        );
+    }
+
+    #[test]
+    fn choice_keeps_buttons_visible_even_if_lines_empty() {
+        assert_eq!(
+            adv_button_visibility(GameMode::Story, true, false, false, true, "1"),
+            Visible {
+                a: true,
+                b: false,
+                c: false,
+            }
+        );
+        assert_eq!(
+            adv_button_visibility(GameMode::Story, true, false, false, true, "0"),
+            Visible {
+                a: false,
+                b: true,
+                c: false,
+            }
+        );
+    }
+
+    #[test]
+    fn initial_fade_or_finished_or_hidden_ui_or_shipwalk_hides_buttons() {
+        // 初始淡变无文字
+        assert_eq!(
+            adv_button_visibility(GameMode::Story, true, false, false, false, ""),
+            Visible::NONE
+        );
+        // 脚本结束且无选项
+        assert_eq!(
+            adv_button_visibility(GameMode::Story, true, true, true, false, "1"),
+            Visible::NONE
+        );
+        // 玩家隐藏 UI
+        assert_eq!(
+            adv_button_visibility(GameMode::Story, false, false, true, false, "1"),
+            Visible::NONE
+        );
+        // 舰内游走：无论 @0( 还是 @1( 均不显示 A/B/C 按钮
+        for kind in ["0", "1"] {
+            assert_eq!(
+                adv_button_visibility(GameMode::ShipWalk, true, false, true, false, kind),
+                Visible::NONE
             );
         }
     }

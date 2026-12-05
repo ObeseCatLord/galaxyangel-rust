@@ -131,7 +131,7 @@
 //! [`docs/31-输入映射.md`]: ../../../../../../docs/31-输入映射.md
 
 use rt_gfx::{InputEvent, Renderer, SpriteDraw};
-use rt_rat_scene::{collect_textures, plan_frame, TextureTable};
+use rt_rat_scene::{collect_textures, plan_frame, RatButtonManager, TextureTable};
 
 use crate::assets_source::Assets;
 use crate::modes::router;
@@ -249,6 +249,8 @@ struct MenuScene {
     /// 毫秒累加余数 —— 与 `.rat` 的 `CGRatObj +0xA8` 同一套算法
     /// （[`super::rat_layer::RatScene`] 的注释里有机器码出处）。
     remainder_ms: u32,
+    /// 统一 `.rat` 按钮状态机（M1/M2：菜单场景启用独占模式 `SetRatExclusiveMode(true)`）。
+    button_mgr: RatButtonManager,
 }
 
 impl MenuScene {
@@ -287,15 +289,15 @@ impl MenuScene {
         out
     }
 
-    /// 屏幕点 `(x, y)` 命中了哪个按钮 → 它的 `buttonID`。
+    /// 屏幕点 `(x, y)` 命中了哪个按钮 → 它的 `buttonID`（经 `RatButtonManager` / `CGMan::PtCanClick`）。
     ///
     /// # 这是原版的行为，不是自创的
     ///
     /// 原版菜单收到的消息 `0x4845` 就是「某个对象被点选」，
     /// `wParam` **直接就是那个对象的 `buttonID`**（`sub_412D60`：`mov [esi+0x18], eax`）。
     /// 也就是说**命中测试在引擎层就做完了**，场景只负责拿 `buttonID` 去查表。
-    /// 这里把引擎那一步补上：用这一帧真实的目标矩形（`plan_frame` 的 `dest`）
-    /// 去框选，再经 `source_object` 反查 `.rat` 里的 `buttonID`。
+    /// 这里委托给 `rt_rat_scene::RatButtonManager`：用这一帧真实的目标矩形（`plan_frame` 的 `dest`）
+    /// 做逆绘制序 `CGMan::PtCanClick` 命中测试，再反查 `.rat` 里的 `buttonID`。
     ///
     /// # 为什么不「点哪里都算确定」
     ///
@@ -307,28 +309,24 @@ impl MenuScene {
     ///
     /// 用**当前这一帧**（`self.tick`），不是最终定格帧 —— 玩家点的是他此刻
     /// 看到的东西。入场动画期间按钮还在伸缩，这时点中的区域本来就该跟着变。
+    #[cfg(test)]
     fn hit_test(&self, x: f32, y: f32) -> Option<i32> {
         let plan = plan_frame(&self.rat, self.tick, &self.table);
-        // 先收集再倒序：`visible_quads()` 只保证是 `Iterator`，不保证可反向。
-        // 后画的在上面，重叠时应该点到上面那个，所以要倒着找。
-        let quads: Vec<_> = plan.visible_quads().collect();
-        for quad in quads.into_iter().rev() {
-            let d = quad.dest;
-            let (x0, y0) = (d.x as f32, d.y as f32);
-            let (x1, y1) = (x0 + d.w as f32, y0 + d.h as f32);
-            if x < x0 || x >= x1 || y < y0 || y >= y1 {
-                continue;
-            }
-            let Some(obj) = self.rat.objects().get(quad.source_object) else {
-                continue;
-            };
-            // 没有 buttonID 的对象（`pqbase.t32`、`pqeff00.prm`）挡住也不该
-            // 阻止点到它下面的按钮，所以继续往下找，而不是直接返回 None。
-            if action_for_button(obj.button_id).is_some() {
-                return Some(obj.button_id);
-            }
-        }
-        None
+        self.button_mgr.hit_test(&plan, &self.rat, x, y)
+    }
+
+    /// 指针移动：经 `RatButtonManager::on_mouse_move` 更新焦点按钮。
+    fn on_pointer_move(&mut self, x: f32, y: f32) -> Option<i32> {
+        let plan = plan_frame(&self.rat, self.tick, &self.table);
+        self.button_mgr.on_mouse_move(&plan, &self.rat, x, y, false)
+    }
+
+    /// 鼠标点击：经 `RatButtonManager::click_at`（down + move + up）提交命中的按钮 ID。
+    fn click(&mut self, x: f32, y: f32) -> Option<i32> {
+        let plan = plan_frame(&self.rat, self.tick, &self.table);
+        self.button_mgr
+            .click_at(&plan, &self.rat, x, y, false)
+            .map(|c| c.button_id)
     }
 }
 
@@ -539,11 +537,18 @@ impl Menu {
             }
             // 键盘确认：执行当前选中项。
             InputEvent::Confirm => self.confirm(),
+            // 指针移动：同步给菜单按钮管理器更新悬停焦点（不穿透到 ADV）。
+            InputEvent::PointerMove { x, y } => {
+                if let Some(scene) = self.scene.as_mut() {
+                    scene.on_pointer_move(x, y);
+                }
+                MenuEvent::Ignored
+            }
             // 鼠标点击：**必须命中按钮**才执行，点空白处什么也不做。
             //
             // 原版同理：`sub_412D60` 收到的是「哪个对象被点了」，
             // 引擎已经做完命中测试，点背景不会发 `0x4845`。
-            InputEvent::Click { x, y } => match self.scene.as_ref().and_then(|s| s.hit_test(x, y)) {
+            InputEvent::Click { x, y } => match self.scene.as_mut().and_then(|s| s.click(x, y)) {
                 Some(id) => {
                     // 点中的按钮顺便成为选中项（下次按回车从这里继续）
                     if let Some(idx) = self.buttons.iter().position(|(b, _)| *b == id) {
@@ -690,6 +695,11 @@ fn load_menu(
     buttons.sort_by_key(|(id, _)| *id);
     buttons.dedup_by_key(|(id, _)| *id);
 
+    let mut button_mgr =
+        RatButtonManager::from_rat_filtered(&rat, |o| action_for_button(o.button_id).is_some());
+    button_mgr.set_exclusive_mode(true);
+    button_mgr.set_focus();
+
     let scene = MenuScene {
         rest: rest_tick(&rat, &table),
         ms_per_frame: rat.millis_per_frame().unwrap_or(16).max(1),
@@ -698,6 +708,7 @@ fn load_menu(
         rat,
         table,
         ids,
+        button_mgr,
     };
     Ok((scene, buttons))
 }
@@ -846,6 +857,10 @@ mod tests {
             table.insert(name, size.0, size.1);
         }
         let ids = names.iter().map(|_| None).collect();
+        let mut button_mgr =
+            RatButtonManager::from_rat_filtered(&rat, |o| action_for_button(o.button_id).is_some());
+        button_mgr.set_exclusive_mode(true);
+        button_mgr.set_focus();
         MenuScene {
             rat,
             table,
@@ -854,6 +869,7 @@ mod tests {
             rest,
             tick: rest,
             remainder_ms: 0,
+            button_mgr,
         }
     }
 
@@ -1048,5 +1064,33 @@ mod tests {
         // 那一帧必须真的画得出东西
         let plan = plan_frame(&rat, rest, &table);
         assert!(plan.visible_quads().count() >= 5, "定格帧至少要有 5 个可见四边形");
+    }
+
+    #[test]
+    fn menu_scene_uses_exclusive_rat_button_manager_for_move_and_click() {
+        let Some(assets) = real_assets() else {
+            return;
+        };
+        let mut scene = scene_without_gpu(&assets, 10);
+        assert!(
+            scene.button_mgr.is_exclusive(),
+            "M1/M2：菜单 RAT 必须开启独占模式"
+        );
+        assert!(scene.button_mgr.has_exclusive_focus());
+        assert_eq!(scene.button_mgr.enum_button_ids(), vec![91, 92, 93, 94, 95]);
+
+        // 找到 Close (95) 的中心点
+        let plan = plan_frame(&scene.rat, scene.tick, &scene.table);
+        let close_quad = plan
+            .visible_quads()
+            .find(|q| scene.rat.objects()[q.source_object].button_id == 95)
+            .expect("95 关闭按钮必须可见");
+        let cx = close_quad.dest.x as f32 + close_quad.dest.w as f32 / 2.0;
+        let cy = close_quad.dest.y as f32 + close_quad.dest.h as f32 / 2.0;
+
+        assert_eq!(scene.on_pointer_move(cx, cy), Some(95));
+        assert_eq!(scene.click(cx, cy), Some(95));
+        assert_eq!(scene.on_pointer_move(0.0, 0.0), None);
+        assert_eq!(scene.click(0.0, 0.0), None);
     }
 }
