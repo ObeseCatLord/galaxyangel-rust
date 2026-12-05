@@ -922,6 +922,34 @@ fn tick_countdown(left_ms: f32, dt_secs: f32) -> (f32, bool) {
     }
 }
 
+/// `\Exit(n)` 的 `n` 对应的目标 director，用一句人话说明。
+///
+/// # 为什么这个函数在表现层又写了一遍
+///
+/// `adv_driver::exit_n_meaning` 是**私有**的（驱动层的内部诊断字符串），
+/// 而驱动层不该为了打日志把它提升成 `pub` —— 那会扩大公开面。
+///
+/// 但两处都需要这张表，所以判断依据统一为「`docs/81` §5.26.2 的
+/// `n → director type` 映射」，只是措辞不同：
+///
+/// | 调用方 | 关心什么 | 措辞 |
+/// |---|---|---|
+/// | 驱动层 | 这条指令自己该怎么处理 | 「切到 w101」「未实现」 |
+/// | 表现层 | 玩家该看到什么 | 「该回标题」「该播过场」 |
+///
+/// ⚠ 表只有 5 项且**数据里只用 `{1,2,4,5}`**（`n=3` 是代码有、数据无的死分支），
+/// 改动这张表时两处都要改。若哪天第三条调用方出现，才值得抽成公共模块。
+fn exit_target_hint(n: u8) -> &'static str {
+    match n {
+        1 => "该去 map（director 5）—— 本移植没有 map 场景",
+        2 => "该去 slg（director 2）—— 本移植没有 slg 场景",
+        3 => "该去 adv（director 1）—— 代码默认分支，数据里 0 次",
+        4 => "该回标题（director 8）—— 本移植未接标题跳转",
+        5 => "该播过场后进下一章（director 6 / eyecatch）",
+        _ => "超出 1..=5，原版走 default 分支（director 1）",
+    }
+}
+
 /// ADV 场景的运行时状态：UI 布局 + 驱动 + 打字机。
 ///
 /// 放在一个结构体里，是因为 `on_ready` / `on_input` / `on_frame` 三个闭包
@@ -1808,9 +1836,82 @@ impl AdvScene {
                     self.pending_page = true;
                     return;
                 }
+                // ★ `\Exit(n)`：脚本要求「换一套画面层重建」。
+                //
+                // # 这个分支不加会怎样（我先读了 L1811-1816 才决定插在哪）
+                //
+                // `Advance` 在本函数里是**逐变体 `if let` 链**，没匹配到的
+                // 变体会**静默落空**，一路走到下面的兜底：
+                //
+                // ```text
+                // self.pending_page = true;
+                // self.begin_page();          ← ★ 用**同一份** state.lines 重开打字机
+                // if !matches!(adv, NextLine) { println!("  {adv:?}"); }
+                // ```
+                //
+                // 于是 `Exit` 到达时：`begin_page()` 把打字机复位到当前页第 0 行，
+                // 而 `Exit` 并不改 `state.lines` ⇒ **玩家看到当前这句台词重打一遍**。
+                // 比「画面不动」更糟：它看起来像游戏卡了一下又活过来，但剧情没前进。
+                //
+                // # 为什么用 `if let` + 递归而不重构整个 match
+                //
+                // 逐变体 `if let` 链是**已知设计缺陷**（见本函数末尾的 TODO）。
+                // 现在重构成 `match` 是大改动（4 个分支各有自己的 `return` 语义，
+                // 且 `Choices` 还会递归调 `advance()`）。本轮先按既有形状接住，
+                // 把缺陷记在 TODO 里，不趁机做大重构。
+                //
+                // # 为什么递归 `self.advance()` 而不是 `return`
+                //
+                // `\Exit` **不终止脚本**（`docs/78` §4；驱动层已按此实现）。
+                // 它后面通常还有内容（全库 21/107 处如此，`gadat001#150`
+                // 是整段片尾），所以必须继续问驱动要下一屏 —— 否则那些内容又丢了。
+                //
+                // ⚠ 本层**不做**视觉切换（黑屏 / eyecatch 图）。那是另一个任务。
+                // 这里只保证「不静默」：说清楚发生了什么，然后继续推进。
+                if let adv_driver::Advance::Exit { n } = adv {
+                    println!("  [章节] \\Exit({n}) → {}", exit_target_hint(n));
+                    if n == 5 {
+                        // 场景已由驱动层切好（读 `w101` → 查 id.tbl → 换脚本）。
+                        println!(
+                            "  [章节] 驱动层已切到下一场景；\
+                             本层不画过场（eyecatch），剧情直接往下演"
+                        );
+                    } else {
+                        println!(
+                            "  [章节] 该 director 类型本层未实现，\
+                             脚本继续按 ADV 演下去（效果缺失，不卡）"
+                        );
+                    }
+                    self.advance();
+                    return;
+                }
+                // ★ `\movie(n)`：开场 OP / 过场影片。
+                //
+                // 与 `Exit` 同理会落到兜底翻页。这里显式接住并**明说跳过** ——
+                // 「少了一段动画」和「这里有个 bug」在日志里必须能分辨。
+                if let adv_driver::Advance::Movie { n } = adv {
+                    println!("  [影片] \\movie({n}) → 跳过（本移植不实现 MPEG 解码）");
+                    self.advance();
+                    return;
+                }
                 self.pending_page = true;
                 // 立刻生效，避免「按了之后这一帧还画着旧页」
                 self.begin_page();
+                // 走到这里只剩 `NextLine`。
+                //
+                // 下面这个 `matches!` 是**兜底里的兜底**：它只打一行 debug，
+                // 不改变行为。⚠ 它同时也是「漏接变体」的探测器 ——
+                // 将来若又加了新变体而没在上面显式接住，会在日志里看到
+                // `  Exit { .. }` 这种 Debug 输出，而不是什么都没有。
+                //
+                // TODO（设计缺陷，不是本轮范围）：本函数用逐变体 `if let` 链，
+                // **每加一个 `Advance` 变体都会漏一次**。`Exit` / `Movie`
+                // 就是这么漏掉的 —— 驱动层报了事件，窗口层静默落空，
+                // 玩家看到的是「莫名其妙多翻一页」。
+                //
+                // 正确形状是 `match adv { ... }` 穷举，让编译器在加变体时**挡住**。
+                // 但改造要处理 4 个分支各自的 `return` + `Choices` 的递归调用，
+                // 不是能顺手做的事，故记录在此。
                 if !matches!(adv, adv_driver::Advance::NextLine) {
                     println!("  {adv:?}");
                 }
@@ -3259,6 +3360,125 @@ mod busy_tests {
         assert!(
             !(transition_pending || fade_running),
             "T2 两者都结束后应当允许停机"
+        );
+    }
+}
+
+#[cfg(test)]
+mod exit_movie_visibility_tests {
+    //! `Advance::Exit` / `Advance::Movie` 在**表现层**必须被看见。
+    //!
+    //! # 这个模块是为了一个**真实发生过的缺陷**而加的
+    //!
+    //! `AdvScene::advance()` 用的是逐变体 `if let` 链：
+    //!
+    //! ```text
+    //! if let Advance::Transition { ms } = adv { ... return; }
+    //! if let Advance::Wait { ms } = adv { ... return; }
+    //! if let Advance::Choices(o) = &adv { ... return; }
+    //! // ↓ 没匹配到的变体全部静默落到这里
+    //! self.pending_page = true;
+    //! self.begin_page();
+    //! ```
+    //!
+    //! 加 `Exit` / `Movie` 变体时，驱动层把事件报出来了，
+    //! 但这一层**没有任何 `if let` 接住它们** ⇒ 落进兜底 ⇒
+    //! `begin_page()` 用**同一份** `state.lines` 重开打字机。
+    //!
+    //! 玩家看到的是：**当前这句台词重打一遍**。
+    //! 比「画面不动」更有欺骗性 —— 看起来像卡了一下又活过来，但剧情没前进。
+    //!
+    //! # 这个模块能测什么、不能测什么
+    //!
+    //! `AdvScene` 需要窗口（`Renderer` / 字体 / `.rat` 资源）才能构造，
+    //! 单元测试里造不出来。所以**不能**直接断言「日志被打出来了」。
+    //!
+    //! 能测的是两件**结构**性质：
+    //!
+    //! 1. [`exit_target_hint`] 对 5 个合法值都给得出人话（不是空串）
+    //! 2. 源码里**确实存在**接住这两个变体的分支 —— 防止将来被删掉
+    //!
+    //! 第 2 条用 `include_str!` 读自己的源码。这看起来不常规，但它挡的是
+    //! 一个**具体且已发生过**的退化：有人重构 `advance()` 时把分支删了，
+    //! 而所有其他测试仍然绿（因为它们不碰窗口层）。
+
+    use super::exit_target_hint;
+
+    /// 5 个合法 `n` 都必须给出非空的、可读的说明。
+    ///
+    /// `n` 是 director 类型选择子（`docs/81` §5.26.2）。
+    /// 数据里只用 `{1,2,4,5}`，但代码支持 `1..=5`（`n=3` 是死分支），
+    /// 所以 5 个都要有翻译 —— 否则日志里会出现空字符串，
+    /// 那和「静默」没区别。
+    #[test]
+    fn every_n_has_a_human_readable_hint() {
+        for n in 1u8..=5 {
+            let h = exit_target_hint(n);
+            assert!(!h.is_empty(), "n={n} 必须有说明，否则日志等于静默");
+            assert!(
+                h.contains("director") || h.contains("本章") || h.contains("数据"),
+                "n={n} 的说明必须点出目标/原因，实际: {h}"
+            );
+        }
+    }
+
+    /// 超出 `1..=5` 的值也要有说明，不能 panic、不能空串。
+    ///
+    /// 原版 `0x42364C` 的 `cmp eax,4 / ja` 走 default 分支（type 1）。
+    /// 数据里不出现，但损坏存档可能给任意值 —— 不能因此崩。
+    #[test]
+    fn out_of_range_n_still_explains_itself() {
+        for n in [0u8, 6, 100, 255] {
+            let h = exit_target_hint(n);
+            assert!(!h.is_empty(), "n={n} 越界也必须给说明，不能空串");
+        }
+    }
+
+    /// ★ **结构护栏**：`advance()` 必须仍然显式接住 `Exit` / `Movie`。
+    ///
+    /// # 为什么读自己的源码
+    ///
+    /// 这两个分支的价值在于「**不被静默吞掉**」。而它们被吞掉时，
+    /// 所有其他测试**照样全绿** —— 因为没有任何测试能构造出 `AdvScene`
+    /// （需要真实窗口资源）。也就是说：删掉这两段，CI 不会变红。
+    ///
+    /// 那正是这个缺陷第一次出现的方式（`Exit` 加进 `Advance` 后，
+    /// `adv_driver` 的测试全绿，窗口层却静默落空）。
+    ///
+    /// 所以这里用最直接的办法：**断言源码里有这两个 `if let`**。
+    /// 它不优雅，但它挡的是一次真实发生过的退化，而且成本为零。
+    ///
+    /// ⚠ 如果有人把 `if let` 重构成 `match`（那是**更好**的形状，
+    /// 见 `advance()` 末尾的 TODO），这条测试会失败 —— 那时应当
+    /// 改成检查 `match` 分支（如 `Advance::Exit { n } =>`），
+    /// **而不是直接删掉这条测试**。
+    #[test]
+    fn advance_still_handles_exit_and_movie_explicitly() {
+        let src = include_str!("mod.rs");
+        // 只检查 `advance()` 函数体那一段，避免误匹配到本测试自己的字符串。
+        let start = src
+            .find("fn advance(&mut self)")
+            .expect("找不到 `fn advance(&mut self)` —— 函数被改名了？");
+        let body = &src[start..];
+        let end = body.find("/// 当前该画的所有精灵").unwrap_or(body.len());
+        let body = &body[..end];
+
+        assert!(
+            body.contains("Advance::Exit"),
+            "`advance()` 里没有接住 `Advance::Exit` —— \
+             它会落进兜底翻页分支，玩家看到台词重打一遍（静默失败）。\n\
+             若已重构成 `match`，请把这条测试改成检查 match 分支，不要删。"
+        );
+        assert!(
+            body.contains("Advance::Movie"),
+            "`advance()` 里没有接住 `Advance::Movie` —— \
+             开场 OP 会被当成一页对白（静默失败）。"
+        );
+        // 两个分支都必须「继续推进」而不是把事件当成一屏内容。
+        assert!(
+            body.matches("self.advance();").count() >= 2,
+            "`Exit` / `Movie` 都必须递归调 `self.advance()` 继续推进 —— \
+             它们不终止脚本（`docs/78` §4），原地 return 会把后续内容丢掉"
         );
     }
 }
