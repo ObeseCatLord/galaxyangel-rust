@@ -562,6 +562,26 @@ pub(crate) fn windowed_adv(script: Option<&str>, mode: GameMode) -> ExitCode {
     // （见 `rt_gfx::AnimateHandle` 的文档），所以句柄必须先取出来再 move 进闭包。
     let app = App::new("GA — ADV 实景", (SCREEN_WIDTH, SCREEN_HEIGHT));
     let anim = app.animate_handle();
+    // ★ `\Exit(4)`（回标题）的出口。
+    //
+    // # 为什么走 `ExitHandle` 而不是 `std::process::exit`
+    //
+    // 此刻可能已经 `begin_frame()` 还没 `end_frame()`（这个请求往往是从
+    // `advance()` 里发出的，而它在帧中间跑）。中途退会在**不完整的帧**上走，
+    // 而且会跳过音频线程的收尾。
+    //
+    // `rt_gfx::ExitHandle` 的语义是「置位，由事件循环在帧末干净地退」——
+    // 与 `modes::title` 的「退出」按钮用的是同一条路径（那边踩过一次坑：
+    // 只置状态不调 `request_exit`，窗口根本不关）。
+    //
+    // # 为什么不在 `main.rs` 里做「重启自身为 --title」
+    //
+    // 那是 A′ 子进程重启动那套 technical debt（`main.rs` 已记录）。
+    // `EventLoop` 不能再造，所以本进程内**不做**真正的场景切换，
+    // 只做「干净退出 + 说清楚为什么退」。玩家看到进程正常结束，
+    // 而不是「通关后卡在 ADV 画面里只能手动关窗」。
+    let exiter = app.exit_handle();
+    let exit_for_scene = exiter.clone();
 
     let app = app
         // ⚠ **Esc 在 ADV 里是游戏内功能键，不是退出键。**
@@ -735,6 +755,7 @@ pub(crate) fn windowed_adv(script: Option<&str>, mode: GameMode) -> ExitCode {
                 transition_left: 0.0,
                 transition_pending: false,
                 wait_left: 0.0,
+                exit_handle: exit_for_scene.clone(),
             };
             scene.begin_page();
             let sprites = scene.sprites(renderer);
@@ -1281,6 +1302,31 @@ struct AdvScene {
     /// 每帧重置会让 60 fps 下永远减不完，表现为「卡住」——
     /// 与 `transition_left` 同一个坑，测试里钉住了。
     wait_left: f32,
+    /// `\Exit(4)`（回标题）的干净退出句柄。
+    ///
+    /// # 为什么放在 `AdvScene` 里而不是让宿主闭包自己判
+    ///
+    /// 判据是 `driver.state().should_return_to_title()` —— 只有拿到
+    /// `driver` 的地方（也就是 `AdvScene` 内部）才能问它。
+    /// 宿主闭包 `on_frame` 里虽然能拿到 `&mut AdvScene`，但要它去读
+    /// `scene.driver.state()` 就得把 `driver` 字段变 `pub`（扩大公开面），
+    /// 而它本来只是本模块的私事。
+    ///
+    /// ⇒ **让 `AdvScene` 自己发起请求**，宿主不知道「回标题」这个概念。
+    ///
+    /// # 为什么存句柄而不是存一个 bool 给宿主读
+    ///
+    /// 存 bool 的话，宿主每帧都要判、而且「谁负责调 `request_exit`」会
+    /// 散落在两个地方。存句柄则是**一次性**的：`AdvScene` 看到就发，
+    /// 事件循环帧末收尾，不需要第二次判断。
+    ///
+    /// `rt_gfx::ExitHandle::request_exit` 是幂等的（内部 `AtomicBool::store`），
+    /// 所以即便重复请求也无害。
+    ///
+    /// ⚠ 路径是 `rt_gfx::window::ExitHandle`，不是 `rt_gfx::ExitHandle` ——
+    /// 后者不存在，`lib.rs` 只重导出了 `App` / `FrameFn` / `InputFn` /
+    /// `SetupFn` / `SpriteDraw`，漏了 `ExitHandle`。不要顺着 `App` 的位置猜。
+    exit_handle: rt_gfx::window::ExitHandle,
 }
 
 /// 选项框的运行期状态：版式 + 选项原文 + 光标。
@@ -1876,6 +1922,33 @@ impl AdvScene {
                             "  [章节] 驱动层已切到下一场景；\
                              本层不画过场（eyecatch），剧情直接往下演"
                         );
+                    } else if n == 4 {
+                        // ★ `\Exit(4)` → director 8（title）：回标题。
+                        //
+                        // # 做到哪一步、为什么不再往前
+                        //
+                        // ✅ 请求**干净退出**（帧末由事件循环收尾）
+                        // ✅ 明确告诉玩家为什么退出（不是崩溃）
+                        // ❌ 不真的切到标题画面
+                        //
+                        // 最后一条是硬限制：`EventLoop` 不能再造，
+                        // 所以「当前进程内换场景」做不到；而「重启自身为
+                        // `--title`」是 `main.rs` 里已记录的技术债（A′ 方案），
+                        // 不在本层偷偷做。
+                        //
+                        // 效果对比：不改之前，玩家看完片尾会被**留在 ADV 画面里**，
+                        // 进程不退出、画面不再推进，只能手动关窗 ——
+                        // 表现为「通关了但游戏没反应」。
+                        //
+                        // ⚠ 请求发出后仍**继续推进**（不 `return`）：
+                        // `\Exit` 不终止脚本，它后面可能还有收尾台词
+                        // （全库 21/107 处如此）。交给事件循环在帧末退，
+                        // 这一帧该演的内容照常演完。
+                        println!(
+                            "  [章节] 请求回到标题 —— 本移植不实现场景切换，\
+                             改为干净退出（进程正常结束，不是崩溃）"
+                        );
+                        self.exit_handle.request_exit();
                     } else {
                         println!(
                             "  [章节] 该 director 类型本层未实现，\
@@ -1885,6 +1958,10 @@ impl AdvScene {
                     self.advance();
                     return;
                 }
+                // ★ `\movie(n)`：开场 OP / 过场影片。
+                //
+                // 与 `Exit` 同理会落到兜底翻页。这里显式接住并**明说跳过** ——
+                // 「少了一段动画」和「这里有个 bug」在日志里必须能分辨。
                 // ★ `\movie(n)`：开场 OP / 过场影片。
                 //
                 // 与 `Exit` 同理会落到兜底翻页。这里显式接住并**明说跳过** ——
@@ -3480,5 +3557,201 @@ mod exit_movie_visibility_tests {
             "`Exit` / `Movie` 都必须递归调 `self.advance()` 继续推进 —— \
              它们不终止脚本（`docs/78` §4），原地 return 会把后续内容丢掉"
         );
+    }
+}
+
+#[cfg(test)]
+mod advance_variant_coverage_tests {
+    //! ★ **加 `Advance` 变体时的自动红灯。**
+    //!
+    //! # 这个模块解决的是什么
+    //!
+    //! `AdvScene::advance()` 用**逐变体 `if let` 链**，不是穷举 `match`：
+    //!
+    //! ```text
+    //! if let Advance::Transition { ms } = adv { ... return; }
+    //! if let Advance::Wait { ms } = adv { ... return; }
+    //! if let Advance::Choices(o) = &adv { ... return; }
+    //! if let Advance::Exit { n } = adv { ... return; }   // 2026-12 补
+    //! if let Advance::Movie { n } = adv { ... return; }  // 2026-12 补
+    //! // ↓ 其余全部静默落到这里
+    //! self.pending_page = true;
+    //! self.begin_page();
+    //! ```
+    //!
+    //! **每加一个变体，就会漏一次** —— 编译器**不报错**。
+    //! `Exit` / `Movie` 已经这么漏过一次：驱动层报了事件，窗口层静默落空，
+    //! 玩家看到「莫名其妙多翻一页」，而 `Exit` 事件在用户视角完全消失。
+    //!
+    //! # 为什么不用 `match` 一次性治好
+    //!
+    //! 改造要处理 4 个分支各自的 `return` 语义 + `Choices` 的递归调用，
+    //! 是一次真实重构，不在诊断轮的范围内。而且**改造完成后本模块依然有用**：
+    //! 那时它验的是「`match` 的分支数与枚举变体数一致」。
+    //!
+    //! 所以在重构之前，用一条测试把「漏接」变成**构建失败**，而不是靠人记得。
+
+    /// 从驱动层源码里解析出 `Advance` 的**全部变体名**。
+    ///
+    /// # 为什么解析源码而不是手写清单
+    ///
+    /// 手写清单会烂：加了变体却忘了改清单，测试照样绿 —— 那正是
+    /// 「`if let` 链漏掉变体」的同一个毛病的另一种形态（**重复的真相**）。
+    ///
+    /// 从 `pub enum Advance` 块里正则抓 `    Name` 开头的行，
+    /// 是唯一「加变体就自动跟着变」的办法。
+    fn advance_variants() -> Vec<String> {
+        let src = include_str!("../../adv_driver.rs");
+        let start = src
+            .find("pub enum Advance")
+            .expect("找不到 `pub enum Advance` —— 枚举被改名了？");
+        let body = &src[start..];
+        // 枚举体到第一个顶格 `}` 为止。
+        let end = body.find("\n}").expect("找不到 `Advance` 的结束花括号");
+        let body = &body[..end];
+
+        let mut out = Vec::new();
+        for line in body.lines() {
+            // 变体行形如 `    NextLine,` / `    Choices(Vec<String>),` /
+            // `    Transition { ms: u32 },` —— 缩进 4 空格，首字符大写。
+            let t = line.trim_start();
+            if !line.starts_with("    ") || line.starts_with("     ") {
+                continue;
+            }
+            let Some(first) = t.chars().next() else {
+                continue;
+            };
+            if !first.is_ascii_uppercase() {
+                continue;
+            }
+            // 取到第一个非标识符字符为止。
+            let name: String = t
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if !name.is_empty() {
+                out.push(name);
+            }
+        }
+        out
+    }
+
+    /// `advance()` 的函数体（用于检查哪些变体被显式接住）。
+    fn advance_body() -> &'static str {
+        let src = include_str!("mod.rs");
+        let start = src
+            .find("fn advance(&mut self)")
+            .expect("找不到 `fn advance(&mut self)` —— 函数被改名了？");
+        let body = &src[start..];
+        let end = body.find("/// 当前该画的所有精灵").unwrap_or(body.len());
+        &body[..end]
+    }
+
+    /// 解析器自检：必须真的找到全部 8 个变体。
+    ///
+    /// 如果这条红了，说明**解析器本身**坏了（不是变体漏接）。
+    /// 没有这条，解析器返回空列表时下面那条测试会「看起来全绿」。
+    #[test]
+    fn parser_finds_all_known_variants() {
+        let v = advance_variants();
+        assert!(
+            v.len() >= 8,
+            "解析器只找到 {} 个变体，至少应有 8 个（NextLine/Choices/Transition/\
+             Wait/End/Exit/Movie/Stalled）。解析器坏了，不是变体少了。实际: {v:?}",
+            v.len()
+        );
+        for must in [
+            "NextLine",
+            "Choices",
+            "Transition",
+            "Wait",
+            "End",
+            "Exit",
+            "Movie",
+            "Stalled",
+        ] {
+            assert!(
+                v.iter().any(|x| x == must),
+                "解析器没找到已知变体 `{must}` —— 解析器坏了。实际: {v:?}"
+            );
+        }
+    }
+
+    /// ★ 每个变体名都必须在 `advance()` 里**至少出现一次**。
+    ///
+    /// 这条就是「下次加变体时自动红」的机制：
+    ///
+    /// 1. 有人给 `Advance` 加了 `Foo`
+    /// 2. `advance_variants()` 自动抓到 `Foo`（因为读的是源码）
+    /// 3. `advance()` 里没有 `Foo` ⇒ **本测试失败**
+    /// 4. 失败信息直接告诉他要加什么
+    ///
+    /// # 已知的两个未接住变体：`End` / `Stalled`
+    ///
+    /// 它们**现在确实没被显式接住**，会落进兜底 `begin_page()`。
+    /// 后果分别是：
+    ///
+    /// * `End`：脚本演完后 `begin_page()` 用**同一份** `state.lines`
+    ///   重开打字机 ⇒ 最后一句台词反复重打
+    /// * `Stalled`：同理，但 `Stalled` 还带着 `why` 诊断信息，被完全丢弃
+    ///
+    /// 这是**已知缺口**，不是本测试要掩盖的东西 —— 所以下面用
+    /// `KNOWN_UNHANDLED` 显式列出它们。**这个清单只允许变短。**
+    ///
+    /// 我选择「显式列出已知问题」而不是「把测试写松」：
+    /// 写松（比如断言 `v.len() == handled.len() + 2`）会在别人加第 3 个
+    /// 未处理变体时**照样绿**。列清单则每加一个都得来这里签名。
+    const KNOWN_UNHANDLED: &[&str] = &["End", "Stalled"];
+
+    #[test]
+    fn every_variant_is_handled_or_explicitly_known_unhandled() {
+        let body = advance_body();
+        let variants = advance_variants();
+        assert!(!variants.is_empty(), "解析器没找到变体");
+
+        let mut missing = Vec::new();
+        for v in &variants {
+            // `Advance::Foo` 出现在函数体里就算接住了。
+            let handled = body.contains(&format!("Advance::{v}"));
+            let known = KNOWN_UNHANDLED.contains(&v.as_str());
+            if !handled && !known {
+                missing.push(v.clone());
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "\n\n`Advance` 有 {} 个变体没在 `advance()` 里接住，也不在已知缺口清单里：\n  {}\n\n\
+             后果：它们会静默落进兜底分支 ——\n\
+             `  self.pending_page = true; self.begin_page();`\n\
+             ⇒ 用同一份 `state.lines` 重开打字机 ⇒ 玩家看到当前台词重打一遍。\n\n\
+             修法二选一：\n\
+             1. 在 `advance()` 里加 `if let Advance::{v} = adv {{ ... }}`\n\
+             2. 如果确实要延后处理，把变体名加进 `KNOWN_UNHANDLED` 并写清疏漏后果\n\n\
+             （`Exit` / `Movie` 就是这么漏过一次的：驱动层报了事件，窗口层静默落空。）",
+            missing.len(),
+            missing.join(", "),
+            v = missing.first().map(String::as_str).unwrap_or("Foo"),
+        );
+    }
+
+    /// `KNOWN_UNHANDLED` 只能变短 —— 已经接住的变体必须从清单里删掉。
+    ///
+    /// 没有这条，清单会变成第二个谎言：有人补上了 `End` 的处理，
+    /// 却忘了把 `End` 从清单里删掉，于是清单永远显示「还有 2 个没处理」，
+    /// 而实际已经处理了 —— 下一个看代码的人会去重复修一个不存在的问题。
+    ///
+    /// 这正是「状态被设置」与「状态被消费」必须分开断言的老教训：
+    /// **「还在清单里」不等于「真的没处理」。**
+    #[test]
+    fn known_unhandled_list_is_not_stale() {
+        let body = advance_body();
+        for v in KNOWN_UNHANDLED {
+            assert!(
+                !body.contains(&format!("Advance::{v}")),
+                "`{v}` 已经在 `advance()` 里被接住了，\
+                 但还留在 `KNOWN_UNHANDLED` 清单里。\n\
+                 请把它从清单删掉 —— 否则清单会长期显示一个不存在的缺口。"
+            );
+        }
     }
 }
