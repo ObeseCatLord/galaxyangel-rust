@@ -1690,6 +1690,19 @@ impl AdvScene {
         //
         // 原版此刻 ADV 场景已经被拆掉了（`sub_4290F0` 写四元组换场景），
         // 所以任何穿透都是无意义的 —— 菜单里按回车不该把台词也推进一页。
+        //
+        // ⚠ **但 `PointerMove` 必须先摘出来**（2026-12 用户实测「开菜单后鼠标不能动」）。
+        //
+        // `PointerMove` 不是「给某一层的输入」，它是**指针位置的观测值** ——
+        // `self.mouse_pos` 被 `push_cursor` 用来决定自绘指针画在哪。
+        // 菜单开着时把 `PointerMove` 一起交给菜单并 `return`，会让
+        // `mouse_pos` 冻结在开菜单那一刻，于是指针**永久停住不动**。
+        //
+        // 而且菜单本身**也需要**指针位置（它有 hover / 命中测试）。
+        // 所以正确做法是：先无条件更新 `mouse_pos`，再决定把事件交给谁。
+        if let InputEvent::PointerMove { x, y } = event {
+            self.mouse_pos = Some((x, y));
+        }
         if self.menu.is_open() {
             let outcome = self.menu.handle(event);
             self.menu_open = self.menu.is_open();
@@ -1797,11 +1810,16 @@ impl AdvScene {
             // 查清之后改这一行即可恢复。
             //
             // 追踪项：`right-button` 代理正在逆向 `+0x1E70` 的写入条件。
-            InputEvent::PointerMove { x, y } => {
-                self.mouse_pos = Some((x, y));
+            InputEvent::PointerMove { .. } => {
+                // `mouse_pos` 已在 `handle()` 开头**无条件**更新过了
+                // （菜单开着时也要更新，否则指针会永久停住 —— 见那里的注释）。
+                //
+                // 这里只做「悬停态」这一层：它属于 ADV 自己的语义，
+                // 菜单开着时不该被 ADV 改。
+                //
                 // 🔴 冻结中：恒 `false` = 永远普通态，与原版观察一致。
                 //
-                // 证据查清后，把下面这行换回：
+                // 证据查清后，把下面这行换成：
                 //     let hover = cursor::hits((x, y), &self.cursor_hot_rects());
                 let hover = false;
                 let _ = &self.cursor_hot_rects(); // 保留调用，防止函数变成死代码告警
@@ -2048,11 +2066,29 @@ impl AdvScene {
         // 用 `all_normal()`：三态的位置与尺寸完全一致（只有贴图不同），
         // 所以常态布局就是命中区布局（与 [`Self::cursor_hot_rects`] 同一理由）。
         let Some(set) = self.buttons.as_ref() else {
+            if std::env::var_os("GA_BTN_DEBUG").is_some() {
+                println!("  [按钮调试] 点击 ({x:.0},{y:.0})：ButtonSet 未加载，无法命中");
+            }
             return false;
         };
         let states = ui_buttons::ButtonStates::all_normal();
         let plan = ui_buttons::ButtonPlan::build(set, &states, ui_buttons::Visible::TALK_BAR);
+        // 诊断开关：`GA_BTN_DEBUG=1` 时打印点到了哪、以及所有可点矩形。
+        // 平时关闭（玩家路径零开销）；排查「点了没反应」时这是唯一线索 ——
+        // 否则「没命中」和「命中了但动作没实现」在日志里长得一模一样。
+        if std::env::var_os("GA_BTN_DEBUG").is_some() {
+            println!("  [按钮调试] 点击 ({x:.0},{y:.0})，可点矩形：");
+            for s in &plan.sprites {
+                println!(
+                    "      {:?}/{:?}  x={} y={} w={} h={}",
+                    s.group, s.icon, s.x, s.y, s.width, s.height
+                );
+            }
+        }
         let Some(hit) = ui_buttons::hit_test(&plan, x, y) else {
+            if std::env::var_os("GA_BTN_DEBUG").is_some() {
+                println!("  [按钮调试] 未命中任何按钮 → 当作「点画面空白，推进」");
+            }
             return false;
         };
 
