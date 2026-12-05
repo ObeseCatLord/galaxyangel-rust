@@ -468,6 +468,37 @@ pub struct AdvDriver {
     state: AdvState,
     /// 已经消费掉多少条"副作用"动作（Bgm/Se/Face 等），用于统计。
     pub side_effects: usize,
+    /// 落进 `Action::Other` 且**我们没实现**的指令计数（按指令名分组）。
+    ///
+    /// # 为什么必须单独统计
+    ///
+    /// [`Self::side_effects`] 把「已实现」和「静默丢弃」混在同一个数里：
+    ///
+    /// ```text
+    /// Action::Wait      => side_effects += 1;   // 实现了，停等真的发生
+    /// Action::Other     => side_effects += 1;   // 只有 \Rat* 实现了，其余丢弃
+    /// ```
+    ///
+    /// 于是 `--sweep` 报「310/317 跑完（97.8%）」时，**看不出还有多少指令
+    /// 根本没产生任何效果**。`\gcut` / `\gfade` / `\sestatechg` 这些
+    /// 出现上千次的指令全都走 `NotOurs` 这条静默路径。
+    ///
+    /// # 哪些**不**计入
+    ///
+    /// `\RatShow` / `\RatClear` / `\RatWait` 已被 [`RatCommand`] 消化，
+    /// 属于**已实现**，不计入。
+    ///
+    /// `\SceneChg` 也**不**计入 —— 它有专用的 [`Action::SceneChg`] 变体
+    /// （见 `advance()` 里的分支），根本不走 `Action::Other`。
+    /// 早先是靠 `if name == "SCENECHG"` 字符串判断的，那段已经删了。
+    ///
+    /// # 为什么用 `BTreeMap` 而不是 `HashMap`
+    ///
+    /// 报告要按指令名稳定排序输出。`HashMap` 的迭代顺序每次运行都不同，
+    /// 会让两次 `--sweep` 的输出无法逐行 diff。排序留在这里有利也有弊：
+    /// 按名字排好序能直接喂给人看，但**按次数降序**才是真正有用的视图
+    /// （见 `sweep.rs` 里那节汇总），所以那边会再排一次。
+    pub unimplemented: std::collections::BTreeMap<String, usize>,
     /// ADV 音频通道（`None` = 静音模式，不碰声卡）。
     ///
     /// # 为什么是 `Option` 而不是「总是有」
@@ -586,6 +617,7 @@ impl AdvDriver {
             vm: Vm::new(script),
             state: AdvState::default(),
             side_effects: 0,
+            unimplemented: std::collections::BTreeMap::new(),
             audio: None,
             pending_blocking: None,
             scenario,
@@ -1057,10 +1089,26 @@ impl AdvDriver {
                     // `NotOurs`（不是这三条）是**正常**结果，静默放行 ——
                     // 这里每条 `Other` 都会过一遍，把 NotOurs 当错误上报
                     // 会瞬间刷屏。
+                    //
+                    // 但「静默」不等于「不记录」：`NotOurs` 正是「这条指令
+                    // 我们**没实现**」的唯一信号，丢进日志会刷屏，丢进
+                    // [`Self::unimplemented`] 则正好变成一张「还差什么」的清单。
+                    // 它**不计入** `side_effects` 之外的任何既有指标，
+                    // 所以老的统计口径一个数都不会变。
                     if let Action::Other { name, args } = &action {
                         match RatCommand::from_other(name, args) {
                             Ok(cmd) => self.state.rat_commands.push(cmd),
-                            Err(RatParseError::NotOurs) => {}
+                            Err(RatParseError::NotOurs) => {
+                                // 名字在 `rt-vm` 侧已经规范化成大写
+                                // （`vm.rs:898` 的 `to_ascii_uppercase`），
+                                // 这里再 `to_uppercase` 是纯防御：万一将来
+                                // 有别的入口给出小写名字，也不会在清单里
+                                // 分裂成两条。
+                                *self
+                                    .unimplemented
+                                    .entry(name.to_uppercase())
+                                    .or_default() += 1;
+                            }
                             // 参数个数/类型不对：数据层问题，必须让人看见
                             Err(e) => eprintln!("  \\{name} 参数解析失败：{e}"),
                         }
@@ -1227,6 +1275,21 @@ impl AdvDriver {
     /// 所以调用方按 `advance()` 次数数是**低估**的。要精确统计就看这个。
     pub fn jumps(&self) -> &[String] {
         &self.jumps
+    }
+
+    /// 当前停在哪个场景（`脚本名#场景键`，例如 `0110#IDS0101`）。
+    ///
+    /// # 为什么需要它（诊断用，只读）
+    ///
+    /// `jump_to_script` 打印的是**意图**（`[跳转] → IDS2100`），不是**结果**：
+    /// 它先 `add_script` 再 `vm.start(target)`，而 `start` 失败时会回滚 ——
+    /// 那时日志里仍然有一行「→ IDS2100」，但 VM 根本没动。
+    ///
+    /// 只看意图会得出错误结论（「跳过去了」），所以诊断需要读实际位置。
+    ///
+    /// 返回 `None` 表示还没 `start` 过任何场景。
+    pub fn current_scene(&self) -> Option<String> {
+        self.vm.current_scene_key().map(|k| k.qualified())
     }
 
     /// 最近一次 `\Exit(n)` 的 `n`（`None` = 还没遇到过）。
@@ -2138,6 +2201,92 @@ mod tests {
         let adv = d.advance().expect("应能推进");
         assert!(matches!(adv, Advance::NextLine), "got {adv:?}");
         assert_eq!(d.side_effects, 1);
+    }
+
+    /// **未实现指令要单独计数，且不能改变 `side_effects` 的口径。**
+    ///
+    /// # 用 `\TimeAdd` 当样本，不是 `\gCut`
+    ///
+    /// 任务书里举的例子是 `\gcut` / `\gfade` / `\sestatechg`，但那三个
+    /// **都不是** `Action::Other` —— `rt-vm` 已经给它们专用变体
+    /// （`Action::GCut` / `Action::GFade` / `Action::SeStateChg`，
+    /// 见 `crates/rt-vm/src/vm.rs` 的 match），它们根本不走 `NotOurs`。
+    ///
+    /// 真正落进 `Action::Other` 的是「在 `KNOWN_COMMANDS` 里、但没有专用动作」
+    /// 的那 23 条：`TimeAdd` / `BMove` / `CalcForm` / `SelNum` / `SelStart` /
+    /// `FontColor` / `FontSize` / `Movie` / `SaveLabel` / `GetRand` / `RandJump` /
+    /// `Speaker` / `ItemWin` / `TimeSet` / `ICatch` / `ParamWin` / `TimeCheck` /
+    /// `RatShow` / `RatWait` / `RatClear` / `Chapter` / `FontClear` / `SaveEnable`。
+    /// 其中 `RatShow` / `RatWait` / `RatClear` 已被 `RatCommand` 消化，
+    /// 剩下 20 条是真正「记下来但没效果」的。
+    ///
+    /// # 这条防的是什么
+    ///
+    /// 以前这 20 条被记成一次 `side_effects`，于是 `--sweep` 报
+    /// 「跑完 97.8%」时，看不出还有多少指令是空转的。
+    ///
+    /// 这里同时钉两件事：
+    ///
+    /// 1. `unimplemented` 真的记到了 `TIMEADD`，次数是 1；
+    /// 2. **`side_effects` 仍然是 1** —— 加统计不许改动老指标。
+    ///    这一条最容易出错：把 `NotOurs` 分支改成 `continue` 之类，
+    ///    就会让 `side_effects` 静默变小，而 `--sweep` 的历史数字
+    ///    与所有基于它的比较全部失真。
+    #[test]
+    fn unimplemented_other_is_counted_without_changing_side_effects() {
+        let src = "IDS0001:{\n\\TimeAdd(1)\n@1(\n  台词\n@@)\n}/";
+        let script = scn_parser::parse(src).expect("应能解析");
+        let mut d = AdvDriver::new(script);
+        d.start_first().expect("应能启动");
+        d.advance().expect("应能推进");
+        assert_eq!(
+            d.unimplemented.get("TIMEADD").copied(),
+            Some(1),
+            "\\TimeAdd 没有专用动作，必须记进 unimplemented：{:?}",
+            d.unimplemented
+        );
+        assert_eq!(
+            d.side_effects, 1,
+            "加统计不许改变 side_effects 的既有口径"
+        );
+    }
+
+    /// `\RatShow` 是**已实现**的（被 `RatCommand` 消化），**不许**计进 `unimplemented`。
+    ///
+    /// 这条和上一条是一对：只测「未实现的被记下来」会漏掉
+    /// 「把已实现的也误记成未实现」—— 那会让清单虚高，
+    /// 让人误判「连 Rat 层都没做」。
+    #[test]
+    fn implemented_rat_commands_are_not_counted_as_unimplemented() {
+        let src = "IDS0001:{\n\\RatShow(0,1,2)\n@1(\n  台词\n@@)\n}/";
+        let script = scn_parser::parse(src).expect("应能解析");
+        let mut d = AdvDriver::new(script);
+        d.start_first().expect("应能启动");
+        d.advance().expect("应能推进");
+        assert!(
+            d.unimplemented.is_empty(),
+            "\\RatShow 已实现，不该出现在未实现清单里：{:?}",
+            d.unimplemented
+        );
+        assert_eq!(d.side_effects, 1, "\\RatShow 仍要计入副作用");
+        assert_eq!(
+            d.state().rat_commands.len(),
+            1,
+            "\\RatShow 应被 RatCommand 消化"
+        );
+    }
+
+    /// 同一条未实现指令出现两次，要累加到 2（不是覆盖，也不是记成两条）。
+    #[test]
+    fn unimplemented_counts_accumulate() {
+        let src = "IDS0001:{\n\\TimeAdd(1)\n\\TimeAdd(2)\n@1(\n  台词\n@@)\n}/";
+        let script = scn_parser::parse(src).expect("应能解析");
+        let mut d = AdvDriver::new(script);
+        d.start_first().expect("应能启动");
+        d.advance().expect("应能推进");
+        assert_eq!(d.unimplemented.get("TIMEADD").copied(), Some(2));
+        assert_eq!(d.unimplemented.len(), 1, "同名指令只占一条");
+        assert_eq!(d.side_effects, 2);
     }
 
     /// **真接线**：`enable_audio` 之后，`\Bgm` 必须真的起一路播放。

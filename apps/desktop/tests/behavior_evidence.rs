@@ -846,35 +846,96 @@ pub const BEHAVIORS: &[Behavior] = &[
     //     docs/26-标题菜单.md 全文 261 行对按键 / 鼠标 / 选择**一个字都没有**。
     // =====================================================================
     Behavior {
-        location: "apps/desktop/src/modes/title/state.rs:412",
+        location: "apps/desktop/src/modes/title/state.rs:504",
         what: "标题：Up / Left → 选中项上移",
         evidence: Evidence::Unverified {
             reason: "docs/26-标题菜单.md 全文 261 行对按键、鼠标、选择一个字都没有（方向键/回车/点击/鼠标/选择 全部 0 命中）。标题模式的输入处理在整个 docs/ 里没有证据，这一条是照 ADV 的习惯平移过来的。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/title/state.rs:413",
+        location: "apps/desktop/src/modes/title/state.rs:505",
         what: "标题：Down / Right → 选中项下移",
         evidence: Evidence::Unverified {
             reason: "同 title/state.rs:360：docs/26-标题菜单.md 没有任何按键证据。方向键在标题菜单里是否可用、上下与左右是否等价，都还没有查过，目前只是跟着 ADV 的写法走。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/title/state.rs:414",
+        location: "apps/desktop/src/modes/title/state.rs:506",
         what: "标题：Wheel → 选中项上下移动",
         evidence: Evidence::Unverified {
             reason: "docs/26-标题菜单.md 没有任何鼠标证据，滚轮更没提。这一条是在 ADV 侧确认滚轮被消费（docs/39:1103）之后顺手平移到标题模式的，标题模式本身没有对应证据。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/title/state.rs:418",
+        location: "apps/desktop/src/modes/title/state.rs:510",
         what: "标题：Confirm → 确认选中项",
         evidence: Evidence::Unverified {
             reason: "docs/26-标题菜单.md 里没有「回车」二字，确认键在标题菜单里落到哪个按钮没有逆向证据。目前实现是按按钮顺序执行，属于移植侧推断，连「标题菜单有没有键盘操作」都还没确认。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/title/state.rs:299",
+        location: "apps/desktop/src/modes/debug/router.rs:57",
+        what: "appendix 路由的两级间址**可被独立验证**：`--debug router appendix` → `pxscr02.rat`（4680 字节）",
+        // ── 这条登记的是「原版行为的可验证性」，不是「我们有个调试命令」 ──
+        //
+        // 台账的语义是「原版行为对照表」。收一条自己的调试命令进这份表，
+        // 是在污染基准 —— 除非它验证的是**原版**的决策结果。
+        // 这一条正是后者：
+        //
+        //   原版行为：`ALBUM:ENTRY` = "999" → id=999 的条目 = "SELECT"
+        //             → `SELECT.BASE` = "pxscr02.rat"
+        //             （三级数据事实，见 `docs/85:518-523`，独立复算过）
+        //   验证点：  `--debug router appendix` 打印出的就是这个结果，
+        //             而且**带解压后真实字节数**（`docs/85:815`）
+        //
+        // ⇒ 命令是实现，但它输出的**是原版的答案**。
+        // 所以这条钉的是「这个原版答案在我们这里可被独立复核到」，
+        // 而不是「我们新加了一个工具」。
+        //
+        // # 为什么必须带「字节数」而不能只有路径
+        //
+        // 只打印路径的话，「规则写对了」和「规则错了但资源恰好不存在」
+        // 在日志上是**同一个字符串**。加上真实解压大小，
+        // 「路径存在但规则指错文件」才变成可判定的。
+        // 这是 `docs/01` 第 11 条（假绿比红更危险）在诊断输出上的应用。
+        evidence: Evidence::Resource {
+            doc: "85-新游戏与存档载入路径.md",
+            line: 815,
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/title/state.rs:160",
+        what: "标题：buttonID 1 → `ConfirmAction::NewGame`（切模式，不是换场）",
+        // ── 证据为什么是 `Resource` 而不是 `MachineCode` ─────────────
+        //
+        // 「按钮 1 = 新游戏」这件事，`docs/85` 里**没有机器码证据**，
+        // 全部是**数据 + 实测**两路：
+        //
+        //   数据：`ptbtn00.t32` 的 `buttonID` 实测是 1（`docs/85` §6 与
+        //         `state.rs:23` 的注释都记了 `ptbtn00..04` 的 buttonID 是 1..5）
+        //   实测：`docs/85:778` 的端到端日志「回车 → 选中 buttonID 1 · 新游戏」
+        //
+        // 我试过自己从数据里独立验证 `ptbtn00.rat` 的 buttonID，
+        // 结果 **5 个贴图包（30/31/32/41/42）里都没有这个文件** ——
+        // 它不在 `.rat` 里，所以 `probe_rat.py` 查不到。
+        // **⇒ 我无法独立复核这个数字，只能采信 `docs/85` 的实测记录。**
+        //
+        // 所以这里用 `Resource`（数据表里本来就有它），
+        // **不是** `MachineCode` —— 我没有地址可以填，
+        // 硬填一个不相关的地址就是造假证据。
+        //
+        // 机制侧的真证据在 `docs/85` §1.1：type 11(`new`) 与 type 1(`adv`)
+        // **共用同一个 ctor** `0x42B620`、同样分配 `0x127B0`，
+        // 区别只有进入前重置 `[save+0x90]` 的 28 字节（`docs/85:494-499`）。
+        // 那条能证明「new 和 adv 是同一个东西」，但**不能**证明
+        // 「标题菜单的按钮 1 对应 type 11」—— 中间那一步只有数据。
+        evidence: Evidence::Resource {
+            doc: "85-新游戏与存档载入路径.md",
+            line: 778,
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/title/state.rs:378",
         what: "标题：选中「退出」按钮（buttonID 5）→ 置 `exit_requested` 标志，**不在这里退进程**",
         // 这一条是 `7b664ec` 新接的线。证据很具体：
         // 按钮 5 走 `dialog` 场景（`docs/36:443`：四元组 `{4,3,1,1}`，目标
@@ -887,7 +948,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/title/mod.rs:210",
+        location: "apps/desktop/src/modes/title/mod.rs:278",
         what: "标题：「退出」确认之后由宿主读 `take_exit_request()` → `request_exit()` 关窗（帧末执行）",
         // ⚠ 未验证：原版按钮 5 之后**确实有退出路径**（`docs/36:807` 的
         // `0x00000001` 那一位叫「退出请求」，`0x41B0F9` 置位、`0x41A9B6` 检查），
@@ -898,63 +959,63 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/title/state.rs:425",
+        location: "apps/desktop/src/modes/title/state.rs:517",
         what: "标题：Cancel 分支存在，但 Esc 通常先被 `exit_on_escape` 变成退出",
         evidence: Evidence::Unverified {
             reason: "docs/31:371 只说「Esc = 退出游戏」在标题/根菜单那一层成立，同一份文档 584-585 行承认根层 sub_412290 之后做什么没跟完。所以「Esc 在标题直接退出」只在很粗的粒度上成立，Cancel 分支实际上几乎走不到。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/title/state.rs:430",
+        location: "apps/desktop/src/modes/title/state.rs:522",
         what: "标题：ToggleUi → 只打印「本模式无 UI 层可切」",
         evidence: Evidence::Unverified {
             reason: "docs/26-标题菜单.md 没有空格键的任何记载，也没有说明标题模式有没有可切换的 UI 层。目前打一行日志了事，属于占位实现：既不是原版行为，也没有证据说原版这里什么都不做。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/title/state.rs:433",
+        location: "apps/desktop/src/modes/title/state.rs:525",
         what: "标题：ToggleAuto → 只打印「本模式无对白，忽略」",
         evidence: Evidence::Unverified {
             reason: "自动播页是 ADV 专有的东西（docs/31:158 的 0x423BD9 位于 ADV 的键处理函数里），它不在标题模式生效是可推的；但「按 A 在标题菜单里到底有没有反应」没有被逆向过，所以只算合理推断而非证据。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/title/state.rs:434",
+        location: "apps/desktop/src/modes/title/state.rs:526",
         what: "标题：SkipHeld → 只打印「快进 按住 / 松开」",
         evidence: Evidence::Unverified {
             reason: "Ctrl 快进的证据（docs/31:160、196 的 GetAsyncKeyState(17)）全部来自 ADV 的键处理函数 0x4239D0，标题菜单是否也读 Ctrl 没有查过。这里打印一行日志既不是实现也不是证据。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/title/state.rs:437",
+        location: "apps/desktop/src/modes/title/state.rs:529",
         what: "标题：BacklogPrev / BacklogNext → **挪用**成选中项上下移动",
         evidence: Evidence::Unverified {
             reason: "state.rs:386 自己写着「本模式无 backlog，改成移动选择」。PageUp/PageDown 在标题模式的原版行为没有任何文档记载（docs/31:149 的证据只覆盖 ADV 的 backlog），把翻页键挪用成选择键是移植侧改造。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/title/state.rs:439",
+        location: "apps/desktop/src/modes/title/state.rs:531",
         what: "标题：上面那条挪用里判断方向（BacklogPrev = -1，其余 +1）",
         evidence: Evidence::Unverified {
             reason: "同 title/state.rs:385：把 PageUp 当「上」、PageDown 当「下」是移植侧的约定，仓库里没有任何文档说过标题菜单的翻页键语义，也没说原版标题菜单认不认这两个键。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/title/state.rs:446",
+        location: "apps/desktop/src/modes/title/state.rs:538",
         what: "标题：PointerMove → 什么都不做（不做命中测试）",
         evidence: Evidence::Unverified {
             reason: "docs/26-标题菜单.md 没有任何鼠标证据。docs/63 §4.8 只证了 ADV 里指针恒普通态，没有覆盖标题菜单。所以标题菜单该不该有鼠标交互目前两边都是空白：既没查原版，也没实现。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/title/state.rs:450",
+        location: "apps/desktop/src/modes/title/state.rs:542",
         what: "标题：Click → 只打印「鼠标命中测试待实现」",
         evidence: Evidence::Unverified {
             reason: "docs/26-标题菜单.md 没有鼠标点击的任何证据，代码这边也只是打印占位。所以「标题菜单能不能用鼠标点」目前两边都是空白：既不知道原版怎样，也没实现，玩家点了只会看到一行日志。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/title/state.rs:453",
+        location: "apps/desktop/src/modes/title/state.rs:545",
         what: "标题：Quit → 只打印「收到 Quit」",
         evidence: Evidence::Unverified {
             reason: "Quit 事件在标题模式只被打印、不真正退出，而退出实际由 window.rs 的 exit_on_escape 完成。两者谁该负责退出没有文档规定，原版在根菜单的退出路径（docs/31:585 的 sub_412290 之后）也没逆向出来。",
@@ -1260,7 +1321,7 @@ pub const DOC_CONFLICTS: &[DocConflict] = &[DocConflict {
 /// 所以再加一道：**HEAD 变了，台账就必须由人确认一次**。确认的动作就是
 /// 把 `LEDGER_BASELINE_COMMIT` 改成新 commit —— 改动本身出现在 diff 里，
 /// 审阅的人一眼就能看到「哦，他核对过了」。
-pub const LEDGER_BASELINE_COMMIT: &str = "adfb912";
+pub const LEDGER_BASELINE_COMMIT: &str = "2047105";
 
 /// 仓库根目录（`apps/desktop` 往上两级）。
 fn repo_root() -> PathBuf {
@@ -1488,6 +1549,11 @@ const EXTRA_BEHAVIOR_MARKERS: &[&str] = &[
     // ---- 2026-12（`e45ba1f`）新增 ----
     // 跨文件跳转的观测落点。它不是「输入家族」形态，但决定玩家走哪条剧情线。
     "jumps.push",         // adv_driver（`\>` 目标按序入账）
+    // ---- 2026-12（`2047105`）新增 ----
+    // 下面两条都是「新游戏链路」的决策点：不是输入家族形态，
+    // 但决定玩家点「新游戏」之后进哪、以及能不能查证。
+    "TITLE_BUTTON_NEW",   // title/state（buttonID 1 → 切模式）
+    "fn run(kind: SceneKind)",  // debug/router（场景路由诊断输出）
 ];
 
 /// 一处扫描命中。

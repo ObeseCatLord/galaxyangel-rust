@@ -62,6 +62,7 @@
 //! * 全局显示开关（`--fullscreen` / `--logical-size`，由 `cli.rs` 统一解析）
 //! * `--adv` 等游戏入口（不是调试功能，不在这里）
 
+mod advrun;
 mod dump_window;
 mod headless;
 mod interactive;
@@ -134,6 +135,21 @@ pub(crate) const SUBCOMMANDS: &[Subcommand] = &[
             "  与 --debug route 的区别：那个按按钮号问，这个按场景名问（能查没有按钮的关卡）",
             "  状态行会给出解压后字节数 —— 有大小才算「规则指的文件真的在」",
             "  例：--debug router load / --debug router appendix / --debug router title",
+        ],
+    },
+    Subcommand {
+        name: "advrun",
+        aliases: &[],
+        args: "SCRIPT [--max-steps N] [--verbose]",
+        lines: &[
+            "不开窗、不渲染、不碰 GPU，只跑 ADV 的 VM：看脚本能不能连续推进",
+            "  每步打印 Advance 变体名 + 时长/选项数，末尾给跳转链与结论",
+            "  --max-steps N  步数上限（默认 200）",
+            "  --verbose      打印每屏对白文本 + 说话人（默认只统计屏数，看不出内容）",
+            "  检测「原地打转」：同一种变体连续 60 次即报警",
+            "  例：--debug advrun 0000.scn --verbose / --debug advrun 0110 --max-steps 500",
+            "  ⚠ 日志里的 step 是【整条跳转链】的，起始脚本可能一句对白都没有",
+            "  ⚠ 本命令不修任何东西：它只报告卡在哪，怎么修是人的决定",
         ],
     },
     Subcommand {
@@ -219,6 +235,15 @@ pub(crate) enum DebugCmd {
     ///
     /// 两者的分工见 [`router`] 的模块文档。
     Router(crate::modes::router::SceneKind),
+    /// `--debug advrun SCRIPT [--max-steps N]`：无窗跑 VM，诊断能否连续推进。
+    ///
+    /// 见 [`advrun`] 的模块文档（为什么不需要 GPU、为什么不修任何东西）。
+    AdvRun {
+        script: String,
+        max_steps: Option<usize>,
+        verbose: bool,
+        list_scenes: bool,
+    },
     /// `--debug windows`（旧 `--ui`）。
     Windows {
         hide: Vec<String>,
@@ -266,7 +291,8 @@ impl DebugCmd {
         match name.as_str() {
             "title" => title::parse(rest),
             "route" => route::parse(rest),
-        "router" => router::parse(rest),
+            "router" => router::parse(rest),
+            "advrun" => advrun::parse(rest),
             // `ui` 是 `windows` 的别名：两种写法在任务书里都出现过，
             // 它们指向**同一个**实现（不是两份），所以维护上仍是一处。
             "windows" | "ui" => windows::parse(rest),
@@ -289,6 +315,12 @@ pub(crate) fn run(cmd: DebugCmd) -> ExitCode {
         DebugCmd::Title { scene, tick, play } => title::run(scene, tick, play),
         DebugCmd::Route(button) => route::run(button),
         DebugCmd::Router(kind) => router::run(kind),
+        DebugCmd::AdvRun {
+            script,
+            max_steps,
+            verbose,
+            list_scenes,
+        } => advrun::run(&script, max_steps, verbose, list_scenes),
         DebugCmd::Windows { hide, order } => windows::run(&hide, order),
         DebugCmd::Headless { ui, order } => headless::run(ui, order),
         DebugCmd::Interactive { hide, order } => interactive::run(&hide, order),

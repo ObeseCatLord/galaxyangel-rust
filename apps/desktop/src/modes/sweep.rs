@@ -160,6 +160,17 @@ struct Report {
     /// sweep 不等这些时间，但要如实记下来 —— 「这个脚本要求玩家等 12 秒」
     /// 是脚本节奏的客观属性，和 sweep 有没有真等无关。
     wait_ms_total: u64,
+    /// 这个脚本里落进 `Action::Other` 且**我们没实现**的指令及次数。
+    ///
+    /// # 为什么一个字都不许丢
+    ///
+    /// 「跑完」不等于「有效果」。`\gcut`(1026) / `\gfade`(608) /
+    /// `\sestatechg`(1467) 这些指令走的是 `NotOurs` 静默路径，
+    /// 脚本照样能推进到 `End`，但玩家看不到任何画面变化。
+    ///
+    /// 保留**逐脚本**的明细（而不是只留全局汇总），是为了能回答
+    /// 「哪些脚本最缺效果」—— 汇总只能告诉你「总共少了多少」。
+    unimplemented: std::collections::BTreeMap<String, usize>,
     detail: String,
 }
 
@@ -177,6 +188,7 @@ fn run_script(name: &str, pak: u32, script: scn_parser::Script) -> Report {
         transitions: 0,
         waits: 0,
         wait_ms_total: 0,
+        unimplemented: std::collections::BTreeMap::new(),
         detail: String::new(),
     };
 
@@ -296,6 +308,11 @@ fn run_script(name: &str, pak: u32, script: scn_parser::Script) -> Report {
         report.detail = format!("推进 {MAX_ADVANCE} 次仍未结束");
     }
     report.side_effects = driver.side_effects;
+    // 把「没实现的指令」搬进报告。
+    //
+    // 用 `std::mem::take` 而不是 clone：`driver` 到这里就没用了，
+    // 而且这份 map 可能几百条 —— 扫 317 个脚本时白拷一遍没必要。
+    report.unimplemented = std::mem::take(&mut driver.unimplemented);
     report
 }
 
@@ -393,6 +410,7 @@ pub fn sweep(limit: Option<usize>, verbose: bool) -> std::process::ExitCode {
                     transitions: 0,
                     waits: 0,
                     wait_ms_total: 0,
+                    unimplemented: std::collections::BTreeMap::new(),
                     detail: format!("解析失败: {e}"),
                 });
                 continue;
@@ -400,8 +418,12 @@ pub fn sweep(limit: Option<usize>, verbose: bool) -> std::process::ExitCode {
         };
         let r = run_script(name, *pak, script);
         if verbose {
+            // 「未实现」这一列单独放在最后：它的值域是「0 或一个正整数」，
+            // 把它塞进已有的 `{:5}` 列里会改动老输出行的对齐，
+            // 让历史日志的 diff 全部失效。追加一列只影响新日志。
+            let gap: usize = r.unimplemented.values().sum();
             println!(
-                "  {:24} pak{:3}  {:6}  场景{:3}  对白{:6}  选项{:3}  副作用{:5}  {}",
+                "  {:24} pak{:3}  {:6}  场景{:3}  对白{:6}  选项{:3}  副作用{:5}  未实现{:5}  {}",
                 r.name,
                 r.pak,
                 r.outcome.label(),
@@ -409,6 +431,7 @@ pub fn sweep(limit: Option<usize>, verbose: bool) -> std::process::ExitCode {
                 r.lines,
                 r.choices,
                 r.side_effects,
+                gap,
                 r.detail
             );
         }
@@ -458,6 +481,72 @@ pub fn sweep(limit: Option<usize>, verbose: bool) -> std::process::ExitCode {
     println!("  场景总数        {total_scenes}");
     println!("  有对白的脚本    {with_dialog}");
     println!("  累计对白屏数    {total_lines}");
+
+    // ------------------------------------------------------------------
+    // 未实现指令
+    //
+    // # 为什么这一节是「判断还差什么」的唯一可靠指标
+    //
+    // 上面那张汇总表（跑完 97.8%）**证明不了指令有效果**。`\gcut` 这类
+    // 指令走 `Action::Other` 的 `NotOurs` 静默路径：脚本照常推进到 `End`，
+    // 但画面上什么都没发生。所以「跑完」这个数字对这 12 条指令是**瞎的**。
+    //
+    // 与其读文档猜「还差哪些」，不如直接数：扫一遍全库，哪条指令被丢弃
+    // 了多少次，一跑就知道。这是本节的**全部目的**。
+    //
+    // # 为什么不判失败
+    //
+    // 有 12 条指令全库 0 次使用 —— 它们永远不可能有实现，也不该有。
+    // 把 `Other` 当缺陷会让 CI 永远红，从而让人开始无视它。
+    // **只报告，不判失败。**
+    // ------------------------------------------------------------------
+    let mut unimplemented_total: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
+    for r in &reports {
+        for (cmd, n) in &r.unimplemented {
+            *unimplemented_total.entry(cmd.clone()).or_default() += n;
+        }
+    }
+    let unimplemented_all: usize = unimplemented_total.values().sum();
+    let scripts_with_gap = reports
+        .iter()
+        .filter(|r| !r.unimplemented.is_empty())
+        .count();
+    let total_side_effects: usize = reports.iter().map(|r| r.side_effects).sum();
+
+    if !unimplemented_total.is_empty() {
+        // 按次数降序，次数相同按名字升序（保证输出可复现，
+        // 不然同次数的两条每次运行顺序都可能不同）。
+        let mut rows: Vec<(&String, &usize)> = unimplemented_total.iter().collect();
+        rows.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+
+        println!();
+        println!("=== 未实现指令（落进 Other 且无实现）===");
+        println!("  指令名            次数");
+        for (cmd, n) in &rows {
+            println!("  {cmd:<16} {n:6}");
+        }
+        println!("  ---");
+        println!(
+            "  合计             {unimplemented_all:6} 次（占全部副作用 {:.1}%）",
+            100.0 * unimplemented_all as f64 / total_side_effects.max(1) as f64
+        );
+        // 把分母直接打出来，而不只是给个百分比。
+        //
+        // 理由：`side_effects` 是这次改动**唯一不许碰**的老指标
+        // （改动前 27857，改动后必须还是 27857）。只印百分比的话，
+        // 分母一变百分比就会跟着漂，而读者无从判断是分子还是分母动了。
+        // 印出绝对值，任何一次 `--sweep` 都能直接和旧日志逐字对比。
+        println!("  全部副作用       {total_side_effects:6} 次（口径未变，可与旧输出直接对比）");
+        println!(
+            "  涉及脚本         {scripts_with_gap:6} 个（占 {:.1}%）—— 这些脚本「跑完」但效果有缺失",
+            100.0 * scripts_with_gap as f64 / total.max(1) as f64
+        );
+        println!(
+            "  注：只报告不判失败。有指令全库 0 次使用，永远不可能有实现，",
+        );
+        println!("      把 Other 当缺陷会让 CI 永远红，从而失去意义。");
+    }
 
     // 只有**真缺陷**才让 `--sweep` 失败。
     //

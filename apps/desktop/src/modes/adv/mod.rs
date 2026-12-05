@@ -166,7 +166,7 @@ use crate::ui_layout::{self, DrawOrder};
 ///
 /// 名字表是 Xbox 版附带的第三方资源（`.gitignore` 掉的），不是每台机器
 /// 都有。没有名字表时 hash 仍然可用，所以两个入口都要留。
-fn load_script_by_name(name: &str) -> Result<scn_parser::Script, String> {
+pub(crate) fn load_script_by_name(name: &str) -> Result<scn_parser::Script, String> {
     // 接受 `7080` / `7080.scn` / `scenario\7080.scn` 三种写法：
     // 用户不会记得 `list.txt` 里到底带不带目录前缀。
     let candidates = {
