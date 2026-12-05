@@ -4567,6 +4567,256 @@ if blob[:2] != b"Z0":
 
 ---
 
+### 5.28 指令实现状态校准表 —— 纠正 `docs/49` 的过时状态列
+
+> **本表用于纠正 `docs/49` 的过时状态列。**
+> **`docs/49` 的「次数」列大体可用（见 §5.28.5 的逐条核对），但「状态」列不可信。**
+>
+> **起因**：本轮我按 `docs/49` 的状态列判断「`\RatShow`/`\RatClear`/`\RatWait` 未实现」，
+> 推荐 Lead 去做这三条 —— **结果它们早就实现了**，我的推荐完全错误。
+> 这个坑已经害了一次，本表的存在就是让下一个 agent 不再踩。
+
+---
+
+#### 5.28.1 判定方法（每条状态必须指向具体代码行）
+
+**不看文档，只看代码。三级判据：**
+
+```text
+① crates/rt-vm/src/vm.rs 的 exec_command() 有没有专用 match 分支？
+     有 → 已实现，记下它产生的 Action 变体 + 行号
+     没有 → 落进 `_ if is_known_command` ⇒ Action::Other ⇒ 进第 ② 步
+
+② Action::Other 有没有被「下游接管」？
+     apps/desktop/src/adv_driver.rs 的 advance() 里 Action::Other 分支
+     会调 modes/adv/rat_layer.rs 的 RatCommand::from_other()
+       接管 → 已实现，记 rat_layer.rs 行号
+       不接管 → 进第 ③ 步
+
+③ 都不接管 ⇒ 计入 driver.unimplemented ⇒ 真·未实现
+```
+
+**⇒ 三条证据来源：`vm.rs` 分支行号 / `rat_layer.rs` 接管行号 / `--sweep` 实测计数。**
+
+---
+
+#### 5.28.2 ★ 校准表（前 25 条）
+
+| # | 指令 | 次数 | **真实状态** | **代码证据** |
+|---:|---|---:|---|---|
+| 1 | `\face` | 18287 | ✅ 已实现 | `vm.rs:913` → `Action::ShowFace` → `adv_driver.rs:1021` |
+| 2 | `\speaker` | 18010 | ✅ 已实现 | `vm.rs:903` 专用分支，纯状态更新（`return None`） |
+| 3 | `\voice` | 10280 | ✅ 已实现 | `vm.rs:946` → `Action::PlayVoice` → `adv_driver.rs:1300` |
+| 4 | `\se` | 1566 | ✅ 已实现 | `vm.rs:960` → `Action::PlaySe` → `adv_driver.rs:1164` |
+| 5 | `\sestatechg` | 1467 | ✅ **已实现** | `vm.rs:972` → `Action::SeStateChg` → `adv_driver.rs:1176` |
+| 6 | `\bgm` | 1402 | ✅ 已实现 | `vm.rs:932` → `Action::PlayBgm` → `adv_driver.rs:1130` |
+| 7 | `\scenechg` | 1304 | ✅ 已实现 | `vm.rs:989` → `Action::SceneChg` → `adv_driver.rs:1194` |
+| 8 | `\gcut` | 1026 | ✅ **已实现** | `vm.rs:1019` → `Action::GCut` → `adv_driver.rs:1266` |
+| 9 | `\wait` | 784 | ✅ 已实现 | `vm.rs:976` → `Action::Wait` → `adv_driver.rs:1319` |
+| 10 | `\ratshow` | 614 | ✅ **已实现（Rat）** | 走 `Action::Other` → `rat_layer.rs:309` `from_other` 接管 |
+| 11 | `\ratclear` | 613 | ✅ **已实现（Rat）** | `rat_layer.rs:310` |
+| 12 | `\gfade` | 608 | ✅ 已实现 | `vm.rs:1010` → `Action::GFade` → `adv_driver.rs:1249` |
+| 13 | `\selstart` | 257 | ✅ 已实现 | `vm.rs:909` 专用分支（`return None`，选项由 `Instr::Choice` 交出）|
+| 14 | `\timeadd` | 176 | ⬜ **未实现** | 无 `vm.rs` 分支 → `Action::Other` → `from_other` 不接管 → `unimplemented` |
+| 15 | `\gshakestart` | 73 | ✅ 已实现 | `vm.rs:1037` → `Action::GShakeStart` → `adv_driver.rs:1282` |
+| 16 | `\gflash` | 72 | ✅ 已实现 | `vm.rs:1027` → `Action::GFlash` → `adv_driver.rs:1270` |
+| 17 | `\exit` | 71 | ✅ 已实现 | `vm.rs:1068` → `Action::Exit` → `adv_driver.rs:1037` |
+| 18 | `\gshakeoff` | 66 | ✅ 已实现 | `vm.rs:1046` → `Action::GShakeOff` → `adv_driver.rs:1296` |
+| 19 | `\ratwait` | 46 | ✅ **已实现（Rat）** | `rat_layer.rs:311` |
+| 20 | `\movie` | 37 | ⬜ **未实现** | 落 `Action::Other`，`adv_driver.rs:1354` 只做特殊日志 |
+| 21 | `\chapter` | 10 | ⬜ **未实现** | 落 `Action::Other`，无消费点 |
+| 22 | `\timeset` | 2 | ⬜ 未实现 | 落 `Action::Other` |
+| 23 | `\paramwin` | 2 | ⬜ 未实现 | 落 `Action::Other` |
+| 24 | `\timecheck` | 1 | ⬜ 未实现 | 落 `Action::Other` |
+| 25 | `\randjump` | 1 | ⬜ 未实现 | 落 `Action::Other` |
+
+**⇒ 校准结果：`docs/49` 标「⬜ 未实现」的 13 条里，有 5 条实际已实现**
+（`\sestatechg`、`\gcut`、`\ratshow`、`\ratclear`、`\ratwait`）。
+
+---
+
+#### 5.28.3 `vm.rs` 有专用分支的 15 条（完整清单）
+
+```text
+vm.rs:903   SPEAKER        vm.rs:976   WAIT          vm.rs:1037  GSHAKESTART
+vm.rs:909   SELSTART       vm.rs:989   SCENECHG      vm.rs:1046  GSHAKEOFF
+vm.rs:913   FACE           vm.rs:1010  GFADE         vm.rs:1068  EXIT
+vm.rs:932   BGM            vm.rs:1019  GCUT
+vm.rs:946   VOICE          vm.rs:1027  GFLASH
+vm.rs:960   SE             vm.rs:972   SESTATECHG
+```
+
+**另有 3 条走 `rat_layer.rs:309-311` 接管**：`RATSHOW` / `RATCLEAR` / `RATWAIT`。
+
+**⇒ 18 条已实现，7 条未实现（前 25 条范围内）。**
+
+---
+
+#### 5.28.4 ★ `--sweep` 实测：最权威的「还差什么」
+
+**这是引擎自己数出来的，不是我扫文本推的：**
+
+```text
+=== 未实现指令（落进 Other 且无实现）===
+  指令名            次数
+  MOVIE                71
+  CHAPTER              35
+  TIMECHECK            31
+  TIMEADD              21
+  RANDJUMP             16
+  TIMESET              16
+  PARAMWIN              9
+  合计                199 次（占全部副作用 0.7%）
+  全部副作用        29406 次
+  涉及脚本            117 个（占 36.9%）
+```
+
+**★ 这份清单里没有 `RATSHOW` / `RATCLEAR` / `RATWAIT` / `GCUT` / `SESTATECHG`
+—— 它们已经被消化了。这是「已实现」的最硬证据。**
+
+**⚠ 扫描器边界声明**：`--sweep` 的口径是**单条可达路径**
+（`sweep.rs:45`「单条可达路径。能证明脚本可达 End，不能证明每个分支都正确」），
+**不是全库穷举**。所以它的数字（如 `MOVIE 71`）与全库文本统计（`\movie` 38 次）**不同口径，不可直接比较**。
+
+---
+
+#### 5.28.5 ⚠ `docs/49` 的次数列：大体可用，但有 6 条偏差 >5
+
+**Lead 说「次数列可用」—— 我核对后发现需要加限定。**
+用同一扫描器（22930 条目 = 7200 Z0 + 15730 明文，17121 含脚本）逐条比对：
+
+| 指令 | `docs/49` | 本轮 | 差值 | 判定 |
+|---|---:|---:|---:|---|
+| `\face` | 18287 | 18287 | 0 | ✅ |
+| `\speaker` | 18010 | 18010 | 0 | ✅ |
+| `\voice` | 10280 | 10280 | 0 | ✅ |
+| `\se` | 1566 | 1576 | +10 | ⚠ |
+| `\sestatechg` | 1467 | 1467 | 0 | ✅ |
+| `\bgm` | 1402 | 1424 | +22 | ⚠ |
+| `\scenechg` | 1304 | 1306 | +2 | ≈ |
+| `\gcut` | 1026 | 1028 | +2 | ≈ |
+| `\wait` | 784 | 784 | 0 | ✅ |
+| `\ratshow` | 614 | 614 | 0 | ✅ |
+| `\ratclear` | 613 | 613 | 0 | ✅ |
+| `\gfade` | 608 | 615 | +7 | ⚠ |
+| `\selstart` | 257 | 257 | 0 | ✅ |
+| `\timeadd` | 176 | 176 | 0 | ✅ |
+| `\gshakestart` | 73 | 73 | 0 | ✅ |
+| `\gflash` | 72 | 72 | 0 | ✅ |
+| `\exit` | 71 | **107** | **+36** | ⚠⚠ |
+| `\gshakeoff` | 66 | 66 | 0 | ✅ |
+| `\ratwait` | 46 | 46 | 0 | ✅ |
+| `\movie` | 37 | 38 | +1 | ≈ |
+| `\chapter` | 10 | 15 | +5 | ≈ |
+| `\timeset` | 2 | **37** | **+35** | ⚠⚠ |
+| `\paramwin` | 2 | 0 | −2 | ≈ |
+| `\timecheck` | 1 | 13 | +12 | ⚠ |
+| `\randjump` | 1 | 1 | 0 | ✅ |
+
+**⇒ 25 条里 15 条精确一致、4 条近似、6 条偏差 >5。**
+
+**偏差最大的两条，原因已查清：**
+
+- **`\exit` 71 vs 107**：`docs/49` 的 71 是**只统计 `\exit` 小写**，
+  漏掉了 `\Exit` 大写 13 次 + 另一批小写。正确值 **107**（小写 94 + 大写 13），
+  与 `docs/69`/`docs/78` 一致。**这正是我上上轮踩过的容器分支坑。**
+- **`\timeset` 2 vs 37**：`docs/49` 严重低估，实际 37 次。
+
+**⇒ 结论修正：`docs/49` 的次数列「头部准确、尾部不可靠」。**
+**前 10 条（`\face` 到 `\ratshow`）除 `\se`/`\bgm` 外全部精确 —— 这些是真正决定体验的。
+但第 15 条之后（`\exit`/`\timeset`/`\timecheck`）误差可达 18 倍。**
+
+### ⚠ `\paramwin` 那一格是双向都错，原因查清了
+
+上表 `\paramwin | 2 | 0 | −2` **两边都不对**。真相（lead 独立复验）：
+
+**`\ParamWin` 是唯一一个「无参数、无括号」的指令。**
+
+```
+...\gfade(0,0,0.5)
+\ParamWin                      ← ★ 没有 (，也没有参数
+\SceneChg(3,24,0,0,0,0,0)
+...\gfade(1,0,0.5)
+```
+
+| 扫描方式 | 结果 | 是否漏 |
+|---|---:|---|
+| 只匹配 `\名字(` | **0** | ❌ 全漏（无括号） |
+| 只匹配 `\名字` + 行尾 | **2** | ✅ 正确 |
+| `--sweep`（真跑脚本计数）| **9** | 口径不同，见下 |
+
+**⇒ `docs/49` 的 2 是对的；本轮全库扫描第一版报 0 是因为正则强制要求 `(`。**
+
+全库无括号指令的完整清单（穷举）：
+
+| 指令 | 无括号次数 |
+|---|---:|
+| `\ParamWin` | **2** |
+| `\r` | 1（疑似数据噪声） |
+| `\k` | 1（疑似数据噪声） |
+
+**⇒ 这是一个「正则表达式隐含假设」导致的漏扫，与 `docs/01` §7.14（静默 `continue`）
+和 §七第 10 类（大小写变体）并列的第三种过滤损失：**
+**假设「所有指令都带参数」。**
+
+### 为什么 `--sweep` 报 9 而全库文本是 2
+
+**两个数都对，口径不同**：
+
+| | `--sweep` | 全库文本扫描 |
+|---|---|---|
+| 单位 | **运行时指令执行次数** | **源文件里出现的次数** |
+| 一个脚本被执行几次 | 可能多次（被别的脚本跳转进入）| 1（字面只写了一次）|
+| 循环/条件块内 | 每轮都计数 | 只算 1 次 |
+
+`\ParamWin` 所在场景被多个脚本跳转进入 ⇒ 运行时执行 9 次，源文件里只写了 2 次。
+
+**⇒ 引用这两个数字时必须写明是「执行次数」还是「源码出现次数」。**
+**判断「玩家会遇到几次」用 `--sweep`；判断「要不要实现」用全库文本。**
+
+---
+
+
+#### 5.28.6 ★ 给后来者的三条硬规则
+
+**① 判断「某指令是否已实现」，查 `vm.rs` + `rat_layer.rs`，不要查 `docs/49`。**
+
+```bash
+# 最快的自查命令
+grep -n '"GCUT"\|"RATSHOW"\|"CHAPTER"' crates/rt-vm/src/vm.rs
+grep -n '"RATSHOW"\|"RATCLEAR"\|"RATWAIT"' apps/desktop/src/modes/adv/rat_layer.rs
+```
+
+**② 最权威的「还差什么」清单，跑 `--sweep` 看 `unimplemented` 段，不要读文档。**
+
+```bash
+cargo run -p desktop -- --debug sweep    # 看「=== 未实现指令 ===」那一段
+```
+
+**③ 引用 `docs/49` 时，只能引前 10 条的次数；第 15 条之后必须重新统计。**
+
+---
+
+#### 5.28.7 本节的方法学增量
+
+**① 「文档写了什么」和「代码做了什么」是两条独立的证据链，冲突时后者优先。**
+我上轮推荐 `\RatShow`/`\RatClear`/`\RatWait` 时，只看了 `docs/49` 的状态列，
+**一次 `grep` 代码就能推翻**。**⇒ 涉及「是否已实现」这种事实判断，必须先查代码。**
+
+**② 一张表的「可信度」要分列评估，不能整表接受或整表否定。**
+`docs/49` 的**次数列头部准、尾部不准**，**状态列全不可信** ——
+**⇒ 引用任何表格前，先问「这一列是怎么来的、什么时候更新的」。**
+
+**③ 不同口径的计数不能直接比。**
+`--sweep` 的 `MOVIE 71` 和全库文本统计的 `\movie 38` 都没错，**因为口径不同**
+（单条可达路径 vs 全库穷举）。**⇒ 报数字必须带口径，比较前先对齐口径。**
+
+**④ 推荐方案前先验证前提，比推荐后返工便宜。**
+本轮我在写 §5.26 前停下去核对「`\FontSize` 1213 次」这个前提，
+省下了一整节无效文档。**⇒ 「这个前提对吗」应该成为动笔前的固定动作。**
+
+---
+
 ## 6. 全部 17 个 type 的汇总表
 
 `0x4061BC` 跳转表实测，index = type-1。**「分配大小 / ctor」两列已逐个回到 case 体原文核对过**
