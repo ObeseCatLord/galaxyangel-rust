@@ -273,7 +273,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:622",
+        location: "crates/rt-gfx/src/input.rs:681",
         what: "鼠标左键按下 → 进入 `Click` 分支（先取光标位置与视口坐标）",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
@@ -282,7 +282,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:627",
+        location: "crates/rt-gfx/src/input.rs:686",
         what: "鼠标左键 -> InputEvent::Click{x,y}（落在黑边上不产生事件）",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
@@ -291,21 +291,17 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:631",
-        what: "鼠标右键 → **空操作**（`None`，不产生任何 InputEvent）",
-        // 这条曾经是 `MouseButton::Right => Some(InputEvent::Cancel)` —— 编造的。
-        // 用户指出后被 `docs/63` 的机器码推翻，代码已改成 `None`。
-        // 现在它是**有证据的**，而且下面 `right_click_must_not_be_cancel` 会守住它。
-        //
-        // 证据强度在 `docs/65`~`docs/71` 这三轮里被反复加固过，最终结论：
-        // 右键在 `CD3DFrame` 链路的内层槽是 `ret 0xC` 空桩
-        // （`docs/67` 查的是 `0x4126F0`；`docs/71` 复核发现那是个**死 vtable**，
-        //  活的 `0x4D45EC` 的 `+0x60` 是 `0x42BA20`，同样是 `ret 0xC`）。
-        // 两轮结论一致 ⇒ 右键空实现在机器码层面是**强的**，不是「没查到」。
+        location: "crates/rt-gfx/src/input.rs:695",
+        what: "鼠标右键按下 → InputEvent::ToggleUi（切换 UI 显隐，与空格同调 0x42B010；原版 ADV 右键抬起走 0x423E30）",
+        // 这条曾经是 `MouseButton::Right => Some(InputEvent::Cancel)`（编造），
+        // 随后一度改成 `None`（`docs/63` §2.5 只追了 `0x423D10` 单链而漏追 `CGMan::OnRButtonDown`）。
+        // 用户实机实测 + `docs/92` §3.2 / `docs/93` §4.3 复核确认：
+        // ADV 右键抬起经 `0x404A10 -> 0x42BAA0 -> 0x423E30` 调用 `0x42B010` 切换 UI 显隐
+        // （与空格 / ✕ 按钮同功能，绝非 `Cancel`/Esc）。下面 `right_click_must_not_be_cancel` 仍守住不产出 Cancel。
         evidence: Evidence::MachineCode {
-            doc: "71-空格键复核.md",
-            line: 417,
-            addr: "0x42BA20",
+            doc: "92-CGMan按钮系统逆向.md",
+            line: 281,
+            addr: "0x423E30",
         },
     },
 
@@ -519,8 +515,17 @@ pub const BEHAVIORS: &[Behavior] = &[
     // 三、ADV 模式（`apps/desktop/src/modes/adv/mod.rs`）
     // =====================================================================
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:1540",
-        what: "ADV：Confirm / 左键 Click → 跳过打字机或推进一页",
+        location: "apps/desktop/src/modes/adv/mod.rs:1830",
+        what: "ADV：左键 Click → 先过 `handle_button_click` 按钮命中测试，未命中再推进一页",
+        evidence: Evidence::MachineCode {
+            doc: "92-CGMan按钮系统逆向.md",
+            line: 319,
+            addr: "0x0042D244",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/adv/mod.rs:1836",
+        what: "ADV：Confirm → 跳过打字机或推进一页",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
             line: 146,
@@ -528,7 +533,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:1569",
+        location: "apps/desktop/src/modes/adv/mod.rs:1840",
         what: "ADV：ToggleAuto → 翻转 `auto_mode`",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
@@ -537,25 +542,23 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:1582",
-        what: "ADV：ToggleUi → 翻转 `ui_visible`（控制我们自己这层的 UI 窗口 / 按钮栏是否绘制）",
-        // 这条曾经标成 `MachineCode`，引的是 `docs/31:148` 的 `0x423A47`。
-        // **2026-12 复核后降级**：`0x423A47` 证明的是「空格在二级 VK 表里
-        // → `0x423A01` → `0x42B010`」，而 `0x42B010` 只证明**翻转 `[0xF148]` 这个字节**
-        // （`docs/70:163`）。`[0xF148]` 对应屏幕上什么元素，是 `docs/70:216` 的 U1。
-        evidence: Evidence::Unverified {
-            reason: "原版空格只证明「调 0x42B010 翻转 [0xF148] 字节」（docs/70:163），而 [0xF148] 是屏幕上的哪个元素仍是 docs/70 的 U1 —— 复核文档列了 24 处读点，作者明确写「未逐条复验」。我们的 ui_visible 只控制本移植这层的窗口与按钮栏，是不是原版那层 UI 没有证据；原版还要求 [+0x130] ∈ {5,6,7,8} 才响应（docs/70:74、docs/71:428），我们完全没有这个门控。",
+        location: "apps/desktop/src/modes/adv/mod.rs:1844",
+        what: "ADV：ToggleUi → 翻转 `ui_visible`（同步隐藏/恢复文本框与 A/B/C 按钮栏，对应 `[adv+0xF148]` / `sub_42B010`）",
+        evidence: Evidence::MachineCode {
+            doc: "93-BC组按钮显示条件逆向.md",
+            line: 197,
+            addr: "sub_42B010",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:1466",
+        location: "apps/desktop/src/modes/adv/mod.rs:1730",
         what: "ADV：`transition_pending` 期间继续逐帧（过渡刚排队、`fade_running()` 还是 false 的那一帧）",
         evidence: Evidence::Unverified {
             reason: "原版没有「逐帧开关」这个概念：帧循环是 SDK 内部固定帧率的独立驱动（docs/39 §3.2 那 45 个 CD3DFrame 回调），不需要谁来「打开」。`transition_pending` 是移植侧为了在需求驱动的事件循环里不漏帧而引入的判据，属于 docs/01 §3.0 事故 7 的同一形状（「状态存在」≠「过程进行中」），没有也不可能有原版机器码。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:1478",
+        location: "apps/desktop/src/modes/adv/mod.rs:1741",
         what: "ADV：`\\Wait(t)` 停等期间脚本暂停 —— 用 `tick` 的 dt 累减 `wait_left`（原版是 `GetTickCount()+秒×1000` 的截止时刻）",
         // 证据支持的是「停顿按**毫秒时长**计时」，不是「必须用 dt 累减」。
         // 两者语义等价（都是「到点才继续」），但实现机制不同，见 `what` 里的括注。
@@ -566,7 +569,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:1557",
+        location: "apps/desktop/src/modes/adv/mod.rs:2037",
         what: "ADV：`\\Wait(t)` 停等期间**不吃回车**（玩家按键不跳过停顿）",
         // 这是**移植侧取舍**，不是复刻。原版只证明了 Ctrl 能加速（docs/64:674
         // 「完全不设截止时刻，直接返回 2 → 状态码 0 → 本帧照常推进」），
@@ -576,11 +579,11 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:1914",
+        location: "apps/desktop/src/modes/adv/mod.rs:2365",
         what: "ADV：驱动层报 `Advance::Wait{ms}` → 置 `wait_left` 后**直接 return**，不设 `pending_page`（画面停在这一屏）",
         // 引的是 `docs/04` 的指令总表那一行（`\\Wait` / `\\wait` 共 644 + 140 次，
         // 语义「等待」）—— 它证明的是**这条指令就是停顿**。
-        // 时长语义（`GetTickCount() + 秒×1000`）记在上面 `1359` 那条里，
+        // 时长语义（`GetTickCount() + 秒×1000`）记在上面 `1741` 那条里，
         // 两条合起来才是完整的「停多久 + 停在哪一屏」。
         //
         // 「不设 `pending_page`」是移植侧的结构选择：原版没有 `pending_page`
@@ -592,21 +595,28 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:1837",
+        location: "apps/desktop/src/modes/adv/mod.rs:2288",
         what: "ADV：`busy()` 决定「下一轮还要不要逐帧」—— 任一时间驱动状态在跑就得继续",
         evidence: Evidence::Unverified {
             reason: "`busy()` 是移植侧**发明**的判据函数，原版没有对应物：原版帧循环恒跑，不存在「这一帧该不该醒」的问题。它只在「事件循环可以从 Poll 改成 Wait」这个前提成立时才有意义，而那个前提本身就是性能改动的产物。函数文档自己承认这是一份手写 OR 清单、「加第 7 个时间驱动状态时又是一次会不会卡死的赌博」，而这份清单没有任何原版行为可以验证。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:798",
+        location: "apps/desktop/src/modes/adv/mod.rs:805",
         what: "ADV：每帧末尾 `anim.set(scene.busy())` —— 静止画面关掉逐帧重绘（`rt_gfx::AnimateHandle`）",
         evidence: Evidence::Unverified {
             reason: "原版帧循环是 SDK 内部固定帧率独立运行的（docs/39 §3.2 的 45 个 CD3DFrame 回调），不存在「关掉逐帧」这个开关。`docs/70` 能证明的只是「按键分派只在有消息时走到 `0x4239CF`」，并没有把帧循环本身改成事件驱动 —— 两者不是一个东西，不能拿来给这条当证据。这是纯移植侧的性能机制。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:1631",
+        location: "apps/desktop/src/modes/adv/mod.rs:1783",
+        what: "ADV：PointerMove（外层提前更新 `mouse_pos`，确保菜单开着时自绘指针不冻结）",
+        evidence: Evidence::Unverified {
+            reason: "原版菜单态会销毁 ADV 场景并切入独立菜单场景，各自驱动光标；本移植把菜单盖在 AdvScene 上一层，必须在 menu.handle 消费事件前先记录 mouse_pos 防止自绘指针冻结，属于移植侧窗口适配。",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/adv/mod.rs:1893",
         what: "ADV：PointerMove → 只更新指针位置；悬停换图已冻结（`hover` 恒 false）",
         // `docs/63` §4.8 把这条钉死了：原版 ADV 里指针恒为普通态。
         evidence: Evidence::MachineCode {
@@ -616,7 +626,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:1665",
+        location: "apps/desktop/src/modes/adv/mod.rs:1932",
         what: "ADV：Cancel → 进入 `handle_cancel` 四级级联",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
@@ -625,7 +635,21 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:1674",
+        location: "apps/desktop/src/modes/adv/mod.rs:1946",
+        what: "ADV：Wheel → 仅按方向节流打印「无 backlog / 未实现」（不推进台词）",
+        evidence: Evidence::Unverified {
+            reason: "原版 ADV 在状态 5/6/8 下滚轮会调用 sub_425BA0 打开或滚动 Backlog（docs/93:247、docs/39:1103 0x004048A0）；本移植尚未实现 Backlog（[adv+0x130]==0x10），此处仅做节流日志提示未实现而不推进台词。",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/adv/mod.rs:1955",
+        what: "ADV：BacklogPrev / BacklogNext → 仅打印「backlog 未实现」（不推进台词）",
+        evidence: Evidence::Unverified {
+            reason: "原版 PgUp/PgDn 在 ADV 下进入或翻页 Backlog 场景态（docs/93:260 sub_425BA0、docs/31:149 0x423A4D 与 sub_425A70）；本移植尚未实现 Backlog（[adv+0x130]==0x10），当前显式打印未实现日志。",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/adv/mod.rs:1970",
         what: "ADV：Esc ① —— backlog 开着就关掉（**我们 backlog 未实现**，这一级恒不命中）",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
@@ -634,7 +658,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:1683",
+        location: "apps/desktop/src/modes/adv/mod.rs:1979",
         what: "ADV：Esc ② —— UI 关着时先打开 UI，然后 return",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
@@ -643,7 +667,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:1689",
+        location: "apps/desktop/src/modes/adv/mod.rs:1985",
         what: "ADV：Esc ③ —— 自动播页开着时关掉它，然后 return",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
@@ -652,7 +676,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:1714",
+        location: "apps/desktop/src/modes/adv/mod.rs:2010",
         what: "ADV：Esc ④ —— 其余情况置「请求去菜单」，进菜单态",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
@@ -662,10 +686,9 @@ pub const BEHAVIORS: &[Behavior] = &[
     },
     Behavior {
         // 锚在**真正执行**的那两行（`menu_open = true` / `request_open()`），
-        // 不是锚在解释偏差的注释上：`mod.rs` 的注释在 1424-1442，但那几行
-        // 剥掉注释之后是空的，锚过去就成了「指向一个不存在的代码行为」。
-        // 偏差本身正是「这两行**没有**任何前置 if」，所以锚在这里才是准的。
-        location: "apps/desktop/src/modes/adv/mod.rs:1715",
+        // 不是锚在解释偏差的注释上：偏差本身正是「这两行**没有**任何前置 if」，
+        // 所以锚在这里才是准的。
+        location: "apps/desktop/src/modes/adv/mod.rs:2011",
         what: "ADV：Esc ④ 缺少原版前置条件 `state ∈ {5,6}` 且 `[eax+0x34] == 3`",
         // 已知行为差异，如实登记为「未验证」而不是装作做到了。
         evidence: Evidence::Unverified {
@@ -673,7 +696,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:1731",
+        location: "apps/desktop/src/modes/adv/mod.rs:2182",
         what: "ADV 选项框：Up → 光标上移（到顶回绕到末项）",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
@@ -682,7 +705,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:1740",
+        location: "apps/desktop/src/modes/adv/mod.rs:2191",
         what: "ADV 选项框：Down → 光标下移（到底回绕到首项）",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
@@ -691,7 +714,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:1749",
+        location: "apps/desktop/src/modes/adv/mod.rs:2200",
         what: "ADV 选项框：Confirm → 先落到第一项，再按一次才真正选定",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
@@ -700,12 +723,21 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:2272",
-        what: "ADV：`push_buttons` 把 A 组三个按钮画到屏幕上",
+        location: "apps/desktop/src/modes/adv/mod.rs:1521",
+        what: "ADV：`button_visibility` 按 Story `@1(`→A / `@0(`→B / `ShipWalk`→无 与 `ui_visible` 解析按钮栏显隐",
         evidence: Evidence::MachineCode {
-            doc: "56-ADV按钮系统.md",
-            line: 39,
-            addr: "4384",
+            doc: "93-BC组按钮显示条件逆向.md",
+            line: 186,
+            addr: "sub_42B210",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/adv/mod.rs:3352",
+        what: "ADV：`push_buttons` 按 `button_visibility` 与 `button_states` 绘制 A/B 组按钮（含悬停 `f` 态）",
+        evidence: Evidence::MachineCode {
+            doc: "93-BC组按钮显示条件逆向.md",
+            line: 186,
+            addr: "sub_42B210",
         },
     },
     Behavior {
@@ -764,7 +796,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:2918",
+        location: "apps/desktop/src/modes/adv/mod.rs:3415",
         what: "ADV：`cursor_hot_rects` 的悬停热区（自绘指针命中范围）",
         evidence: Evidence::Unverified {
             reason: "mod.rs 里这段自己写明「移植侧的推断，不是逆向结论」，其中选项框整块热区更直接写了「依据是手感取舍，不是逆向」。docs/63 §4.8 又证了原版 ADV 指针恒普通态，所以热区做得再准也没有对应的原版表现。",
@@ -775,7 +807,7 @@ pub const BEHAVIORS: &[Behavior] = &[
     // 四、ADV 菜单（`apps/desktop/src/modes/adv/menu.rs`）
     // =====================================================================
     Behavior {
-        location: "apps/desktop/src/modes/adv/menu.rs:528",
+        location: "apps/desktop/src/modes/adv/menu.rs:526",
         what: "菜单：Up / Left / BacklogPrev → 选中项上移",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
@@ -784,7 +816,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/menu.rs:532",
+        location: "apps/desktop/src/modes/adv/menu.rs:530",
         what: "菜单：Down / Right / BacklogNext → 选中项下移",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
@@ -793,14 +825,14 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/menu.rs:536",
+        location: "apps/desktop/src/modes/adv/menu.rs:534",
         what: "菜单：Wheel → 选中项上下移动",
         evidence: Evidence::Unverified {
             reason: "滚轮在原版确实被消费（docs/39:1103 的 0x004048A0），但「在菜单里滚轮 = 移动选中项」这一步没有任何文档把两者绑起来。docs/31:448 的菜单键位表只列了 Tab/Shift+Tab/Enter/Esc/方向，没提滚轮，所以这一步是移植侧补的。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/menu.rs:541",
+        location: "apps/desktop/src/modes/adv/menu.rs:539",
         what: "菜单：Confirm → 执行当前选中项",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
@@ -809,16 +841,25 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/menu.rs:546",
-        what: "菜单：Click → **必须命中按钮**才执行，点空白处什么也不做",
+        location: "apps/desktop/src/modes/adv/menu.rs:541",
+        what: "菜单：PointerMove → 委托 `RatButtonManager::on_mouse_move`（独占模式下 `PtCanClick` 逆序更新焦点）",
         evidence: Evidence::MachineCode {
-            doc: "36-菜单跳转.md",
-            line: 172,
-            addr: "0x4845",
+            doc: "92-CGMan按钮系统逆向.md",
+            line: 191,
+            addr: "0x6208AD50",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/menu.rs:557",
+        location: "apps/desktop/src/modes/adv/menu.rs:551",
+        what: "菜单：Click → 委托 `RatButtonManager::click_at`（独占模式 + `PtCanClick` 逆序命中 `91..95`）执行，点空白处忽略",
+        evidence: Evidence::MachineCode {
+            doc: "92-CGMan按钮系统逆向.md",
+            line: 302,
+            addr: "0x48AB",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/adv/menu.rs:562",
         what: "菜单：Esc → 关闭菜单",
         // 代码注释引用 `sub_412D20`，而这个符号在整个 docs/ 里 0 命中
         // （见 `doc_references_are_traceable`）。
@@ -834,10 +875,10 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/menu.rs:573",
+        location: "apps/desktop/src/modes/adv/menu.rs:578",
         what: "菜单：`select` 越界时**回绕**（首尾相接）",
         evidence: Evidence::Unverified {
-            reason: "menu.rs:570-572 自己在注释里写「越界是否回绕没有直接证据」，然后按手感做了回绕。docs/31:412-417 的 sub_410AF0 反汇编只证明方向键调用 sub_402670/sub_4026E0，没有交代列表末端的行为。",
+            reason: "menu.rs:575-577 自己在注释里写「越界是否回绕没有直接证据」，然后按手感做了回绕。docs/31:412-417 的 sub_410AF0 反汇编只证明方向键调用 sub_402670/sub_4026E0，没有交代列表末端的行为。",
         },
     },
 
@@ -846,28 +887,28 @@ pub const BEHAVIORS: &[Behavior] = &[
     //     docs/26-标题菜单.md 全文 261 行对按键 / 鼠标 / 选择**一个字都没有**。
     // =====================================================================
     Behavior {
-        location: "apps/desktop/src/modes/title/state.rs:504",
+        location: "apps/desktop/src/modes/title/state.rs:543",
         what: "标题：Up / Left → 选中项上移",
         evidence: Evidence::Unverified {
             reason: "docs/26-标题菜单.md 全文 261 行对按键、鼠标、选择一个字都没有（方向键/回车/点击/鼠标/选择 全部 0 命中）。标题模式的输入处理在整个 docs/ 里没有证据，这一条是照 ADV 的习惯平移过来的。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/title/state.rs:505",
+        location: "apps/desktop/src/modes/title/state.rs:544",
         what: "标题：Down / Right → 选中项下移",
         evidence: Evidence::Unverified {
             reason: "同 title/state.rs:360：docs/26-标题菜单.md 没有任何按键证据。方向键在标题菜单里是否可用、上下与左右是否等价，都还没有查过，目前只是跟着 ADV 的写法走。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/title/state.rs:506",
+        location: "apps/desktop/src/modes/title/state.rs:545",
         what: "标题：Wheel → 选中项上下移动",
         evidence: Evidence::Unverified {
             reason: "docs/26-标题菜单.md 没有任何鼠标证据，滚轮更没提。这一条是在 ADV 侧确认滚轮被消费（docs/39:1103）之后顺手平移到标题模式的，标题模式本身没有对应证据。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/title/state.rs:510",
+        location: "apps/desktop/src/modes/title/state.rs:549",
         what: "标题：Confirm → 确认选中项",
         evidence: Evidence::Unverified {
             reason: "docs/26-标题菜单.md 里没有「回车」二字，确认键在标题菜单里落到哪个按钮没有逆向证据。目前实现是按按钮顺序执行，属于移植侧推断，连「标题菜单有没有键盘操作」都还没确认。",
@@ -904,7 +945,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/title/state.rs:160",
+        location: "apps/desktop/src/modes/title/state.rs:162",
         what: "标题：buttonID 1 → `ConfirmAction::NewGame`（切模式，不是换场）",
         // ── 证据为什么是 `Resource` 而不是 `MachineCode` ─────────────
         //
@@ -935,7 +976,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/title/state.rs:378",
+        location: "apps/desktop/src/modes/title/state.rs:383",
         what: "标题：选中「退出」按钮（buttonID 5）→ 置 `exit_requested` 标志，**不在这里退进程**",
         // 这一条是 `7b664ec` 新接的线。证据很具体：
         // 按钮 5 走 `dialog` 场景（`docs/36:443`：四元组 `{4,3,1,1}`，目标
@@ -959,63 +1000,67 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/title/state.rs:517",
+        location: "apps/desktop/src/modes/title/state.rs:556",
         what: "标题：Cancel 分支存在，但 Esc 通常先被 `exit_on_escape` 变成退出",
         evidence: Evidence::Unverified {
             reason: "docs/31:371 只说「Esc = 退出游戏」在标题/根菜单那一层成立，同一份文档 584-585 行承认根层 sub_412290 之后做什么没跟完。所以「Esc 在标题直接退出」只在很粗的粒度上成立，Cancel 分支实际上几乎走不到。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/title/state.rs:522",
+        location: "apps/desktop/src/modes/title/state.rs:561",
         what: "标题：ToggleUi → 只打印「本模式无 UI 层可切」",
         evidence: Evidence::Unverified {
             reason: "docs/26-标题菜单.md 没有空格键的任何记载，也没有说明标题模式有没有可切换的 UI 层。目前打一行日志了事，属于占位实现：既不是原版行为，也没有证据说原版这里什么都不做。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/title/state.rs:525",
+        location: "apps/desktop/src/modes/title/state.rs:564",
         what: "标题：ToggleAuto → 只打印「本模式无对白，忽略」",
         evidence: Evidence::Unverified {
             reason: "自动播页是 ADV 专有的东西（docs/31:158 的 0x423BD9 位于 ADV 的键处理函数里），它不在标题模式生效是可推的；但「按 A 在标题菜单里到底有没有反应」没有被逆向过，所以只算合理推断而非证据。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/title/state.rs:526",
+        location: "apps/desktop/src/modes/title/state.rs:565",
         what: "标题：SkipHeld → 只打印「快进 按住 / 松开」",
         evidence: Evidence::Unverified {
             reason: "Ctrl 快进的证据（docs/31:160、196 的 GetAsyncKeyState(17)）全部来自 ADV 的键处理函数 0x4239D0，标题菜单是否也读 Ctrl 没有查过。这里打印一行日志既不是实现也不是证据。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/title/state.rs:529",
+        location: "apps/desktop/src/modes/title/state.rs:568",
         what: "标题：BacklogPrev / BacklogNext → **挪用**成选中项上下移动",
         evidence: Evidence::Unverified {
-            reason: "state.rs:386 自己写着「本模式无 backlog，改成移动选择」。PageUp/PageDown 在标题模式的原版行为没有任何文档记载（docs/31:149 的证据只覆盖 ADV 的 backlog），把翻页键挪用成选择键是移植侧改造。",
+            reason: "state.rs:569 自己写着「本模式无 backlog，改成移动选择」。PageUp/PageDown 在标题模式的原版行为没有任何文档记载（docs/31:149 的证据只覆盖 ADV 的 backlog），把翻页键挪用成选择键是移植侧改造。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/title/state.rs:531",
+        location: "apps/desktop/src/modes/title/state.rs:570",
         what: "标题：上面那条挪用里判断方向（BacklogPrev = -1，其余 +1）",
         evidence: Evidence::Unverified {
-            reason: "同 title/state.rs:385：把 PageUp 当「上」、PageDown 当「下」是移植侧的约定，仓库里没有任何文档说过标题菜单的翻页键语义，也没说原版标题菜单认不认这两个键。",
+            reason: "同 title/state.rs:568：把 PageUp 当「上」、PageDown 当「下」是移植侧的约定，仓库里没有任何文档说过标题菜单的翻页键语义，也没说原版标题菜单认不认这两个键。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/title/state.rs:538",
-        what: "标题：PointerMove → 什么都不做（不做命中测试）",
-        evidence: Evidence::Unverified {
-            reason: "docs/26-标题菜单.md 没有任何鼠标证据。docs/63 §4.8 只证了 ADV 里指针恒普通态，没有覆盖标题菜单。所以标题菜单该不该有鼠标交互目前两边都是空白：既没查原版，也没实现。",
+        location: "apps/desktop/src/modes/title/state.rs:577",
+        what: "标题：PointerMove → 委托 `RatButtonManager::on_mouse_move` 更新悬停焦点（保持 `hover_visual = false` 常态渲染）",
+        evidence: Evidence::MachineCode {
+            doc: "92-CGMan按钮系统逆向.md",
+            line: 191,
+            addr: "0x6208AD50",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/title/state.rs:542",
-        what: "标题：Click → 只打印「鼠标命中测试待实现」",
-        evidence: Evidence::Unverified {
-            reason: "docs/26-标题菜单.md 没有鼠标点击的任何证据，代码这边也只是打印占位。所以「标题菜单能不能用鼠标点」目前两边都是空白：既不知道原版怎样，也没实现，玩家点了只会看到一行日志。",
+        location: "apps/desktop/src/modes/title/state.rs:583",
+        what: "标题：Click → 委托 `RatButtonManager::click_at`（`PtCanClick` 逆序命中 `buttonID 1..5`）并执行对应动作",
+        evidence: Evidence::MachineCode {
+            doc: "92-CGMan按钮系统逆向.md",
+            line: 301,
+            addr: "0x48AB",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/title/state.rs:545",
+        location: "apps/desktop/src/modes/title/state.rs:596",
         what: "标题：Quit → 只打印「收到 Quit」",
         evidence: Evidence::Unverified {
             reason: "Quit 事件在标题模式只被打印、不真正退出，而退出实际由 window.rs 的 exit_on_escape 完成。两者谁该负责退出没有文档规定，原版在根菜单的退出路径（docs/31:585 的 sub_412290 之后）也没逆向出来。",
@@ -1194,46 +1239,33 @@ pub const PAGE_KEY_EDGE_SITES: &[Behavior] = &[
         },
     },
 ];
-/// A 组按钮的**点击 → 动作**映射：全部未验证。
-///
-/// # ⚠ 这三条的 `location` 是「**本该有实现但还没有**」的位置
-///
-/// 台账的 `location` 通常指向**已有的代码**。这三条是例外，必须写清楚，
-/// 否则会被人当成「指向错了」而随手删掉。
-///
-/// 事实（`git show b5ec309:apps/desktop/src/modes/adv/mod.rs` 可复现）：
-///
-/// - `modes/adv/mod.rs` 里**没有任何 A 组按钮的点击命中判定** ——
-///   `grep 'pabtn'` 只命中文档注释，没有分派代码。
-/// - 唯一的输入入口是 `mod.rs:1540` 的
-///   `InputEvent::Confirm | InputEvent::Click { .. }`，
-///   它对**任何坐标**都走同一条「推进台词」路径。
-///
-/// ⇒ **点 A 组按钮现在等于点画面任意位置 = 推进台词。**
-///   这不是「实现了但没证据」，而是「**根本还没实现**」。
-///
-/// 所以 `location` 指向 `mod.rs:1540`（唯一相关的输入分派点），
-/// 而不是瞎指一个 `}`。`what` 里如实写「未实现」，不写「点击 → 切自动播页」。
+/// A 组按钮的**点击 → 动作**映射（M1/M2/M3/M4 已同步）：
+/// - `Auto` (`pabtn03`) 与 `✕` (`pabtn01`) 已由 `docs/92` §4.3 / `docs/93` §4.3 机器码及真机实测确认并接线；
+/// - `↕` (`pabtn02`) 命中拦截已接线，但 Backlog (`[adv+0x130] == 0x10`) 动作尚未实现（诚实标 `Unverified`）。
 pub const ADV_A_GROUP_CLICK_ACTIONS: &[Behavior] = &[
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:1540",
-        what: "ADV：A 组 `Auto` 按钮（pabtn03）点击 —— **尚未实现**，当前落到「推进台词」",
-        evidence: Evidence::Unverified {
-            reason: "docs/56:39 只证明了 pabtn03 这张 40x23 的图在 (534,357)、priority 4384、属于 A 组 Auto 常态，但从没证明「点它会切自动播页」。更要紧的是：代码里**没有按钮命中的判定**——mod.rs:1540 的 `InputEvent::Confirm | InputEvent::Click{..}` 对任何坐标都走「推进台词」，所以点这个按钮的当前效果与点空白处完全相同。docs/56 全篇没有从按钮点击到动作的调用链。",
+        location: "apps/desktop/src/modes/adv/mod.rs:2143",
+        what: "ADV：A 组 `Auto` 按钮（pabtn03）点击 → 命中后调用 `toggle_auto()` 翻转自动标志（与 B 组共用；自动推进计时器仍未接线）",
+        evidence: Evidence::MachineCode {
+            doc: "93-BC组按钮显示条件逆向.md",
+            line: 241,
+            addr: "0x00424EB9",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:1540",
-        what: "ADV：A 组 `↕` 按钮（pabtn02）点击 —— **尚未实现**，当前落到「推进台词」",
+        location: "apps/desktop/src/modes/adv/mod.rs:2158",
+        what: "ADV：A 组 `↕` 按钮（pabtn02）点击 —— 已命中并拦截穿透，但 Backlog 动作**尚未实现**（仅打日志）",
         evidence: Evidence::Unverified {
-            reason: "docs/56:40 只证明 pabtn02 的几何（(574,360) 23x23 priority 4384 A 组 ↕ 常态），点击后执行什么没有证据，代码里也没有命中判定。ADV 里打开 backlog 的已知入口是 PageUp（docs/31:149），都不经过这个按钮。当前点击它等于推进台词。",
+            reason: "docs/93:242（0x00424EA8）与实机观察已证实原版点 ↕ 调用 sub_425BA0 进入 Backlog（[adv+0x130]==0x10），且 docs/92 §4.3 证明 ADV 按钮走独立控件 PtCanClick；但本移植尚未实现 Backlog 场景态，当前命中后仅打印未实现日志而不穿透推进台词。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:1540",
-        what: "ADV：A 组 `✕` 按钮（pabtn01）点击 —— **尚未实现**，当前落到「推进台词」",
-        evidence: Evidence::Unverified {
-            reason: "docs/56:41 只证明 pabtn01 的几何（(597,357) 23x23 priority 4384 A 组 ✕ 常态），点击后做什么没有证据，代码里也没有命中判定。隐藏 UI 的确切入口是 Space（docs/31:148 的 0x423A47，且 docs/71 进一步确认它在 WM_KEYUP），没有文档说这个按钮走同一条路。当前点击它等于推进台词。",
+        location: "apps/desktop/src/modes/adv/mod.rs:2147",
+        what: "ADV：A 组 `✕` 按钮（pabtn01）点击 → 命中后翻转 `ui_visible` 切换 UI 显隐（与空格 / 右键 / B 组同调 `sub_42B010`）",
+        evidence: Evidence::MachineCode {
+            doc: "93-BC组按钮显示条件逆向.md",
+            line: 243,
+            addr: "0x00424E8B",
         },
     },
 ];
@@ -1251,11 +1283,11 @@ pub const ADV_A_GROUP_CLICK_ACTIONS: &[Behavior] = &[
 /// 所以：**必须显式列出并写清为什么它不是行为**，而且
 /// [`non_behavior_sites_are_real`] 会反向确认每一条都真的还能被扫到（防死条目）。
 pub const NON_BEHAVIOR_SITES: &[(&str, &str)] = &[(
-    "apps/desktop/src/modes/adv/mod.rs:1501",
+    "apps/desktop/src/modes/adv/mod.rs:1765",
     "这是输入诊断日志的**过滤名单**（`if !matches!(event, Confirm | Up | Down)` 才打印），\
      作用是避免按住方向键时刷屏，不改变任何行为：被列出的三个事件照常往下面的 match 走。\
-     真正的按键行为在 `mod.rs:1540`（Confirm/Click 推进）与 `mod.rs:1731`/`1740`（选项框方向键 Up/Down），\
-     两条都已单独登记。",
+     真正的按键行为在 `mod.rs:1836`（Confirm 推进）与 `mod.rs:2182`/`2191`（选项框方向键 Up/Down），\
+     三条都已单独登记。",
 )];
 
 // ---------------------------------------------------------------------------
@@ -1321,7 +1353,7 @@ pub const DOC_CONFLICTS: &[DocConflict] = &[DocConflict {
 /// 所以再加一道：**HEAD 变了，台账就必须由人确认一次**。确认的动作就是
 /// 把 `LEDGER_BASELINE_COMMIT` 改成新 commit —— 改动本身出现在 diff 里，
 /// 审阅的人一眼就能看到「哦，他核对过了」。
-pub const LEDGER_BASELINE_COMMIT: &str = "2dae541";
+pub const LEDGER_BASELINE_COMMIT: &str = "e8c4e91";
 
 /// 仓库根目录（`apps/desktop` 往上两级）。
 fn repo_root() -> PathBuf {
@@ -1369,31 +1401,6 @@ fn read_lines(p: &Path) -> Vec<String> {
     s.split('\n')
         .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
         .collect()
-}
-
-/// 递归收集 `*.rs`，排除 `tests/` `benches/` `examples/` `testdata/` 与 `target/`。
-fn collect_rs(root: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(rd) = std::fs::read_dir(root) else {
-        return;
-    };
-    let mut entries: Vec<_> = rd.filter_map(|e| e.ok()).collect();
-    entries.sort_by_key(std::fs::DirEntry::path);
-    for e in entries {
-        let p = e.path();
-        let name = e.file_name();
-        let name = name.to_string_lossy();
-        if p.is_dir() {
-            if matches!(
-                name.as_ref(),
-                "target" | "tests" | "benches" | "examples" | "testdata"
-            ) {
-                continue;
-            }
-            collect_rs(&p, out);
-        } else if name.ends_with(".rs") {
-            out.push(p);
-        }
-    }
 }
 
 /// 参与扫描的源码文件（相对仓库根的 `/` 分隔路径，排序稳定）。
@@ -1554,6 +1561,10 @@ const EXTRA_BEHAVIOR_MARKERS: &[&str] = &[
     // 但决定玩家点「新游戏」之后进哪、以及能不能查证。
     "TITLE_BUTTON_NEW",   // title/state（buttonID 1 → 切模式）
     "fn run(kind: SceneKind)",  // debug/router（场景路由诊断输出）
+    // ---- 2026-12（M1–M4 / e8c4e91）新增 ----
+    "Visible::for_adv",   // adv（A/B 组与 ShipWalk/Story 按钮栏显隐）
+    "toggle_auto",        // adv（A/B 组 Auto 按钮点击）
+    "hit.icon",           // adv（A/B 组 ↕ / C 组未实现点击日志分派）
 ];
 
 /// 一处扫描命中。
@@ -2689,7 +2700,7 @@ fn print_behavior_summary() {
         unverified.len() as f64 / total as f64 * 100.0
     );
     println!(
-        "A 组按钮几何  : {} 张（docs/56 有几何证据；点击→动作全部未验证）",
+        "A 组按钮几何  : {} 张（docs/56 几何 + docs/92/93 点击链路；Auto/✕ 已接线，↕/Backlog 未实现）",
         ADV_A_GROUP_BUTTONS.len()
     );
     println!("文档间冲突    : {} 条", DOC_CONFLICTS.len());
