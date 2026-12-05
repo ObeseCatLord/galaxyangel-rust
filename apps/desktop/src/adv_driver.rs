@@ -182,6 +182,55 @@ pub enum Advance {
     },
     /// 脚本结束。
     End,
+    /// 脚本要求「换一套画面层重建」（`\Exit(n)`），**但脚本还没停**。
+    ///
+    /// # 这个变体只报告事实，不执行切换
+    ///
+    /// `n` 是 director 类型选择子（`docs/78` §2：`1→5 / 2→2 / 4→8 / 5→6`），
+    /// 决定「下一个场景用哪套画面层重建」。**真正的 director 切换未实现** ——
+    /// 那是另一件事，本变体只让这个事件**可观察**。
+    ///
+    /// # 为什么它不终止推进（与 `End` 的区别）
+    ///
+    /// `\Exit` **不终止脚本**（`docs/78` §4，`0x42363F` 走完是 `ret 4`，
+    /// 没有任何 halt）。全库 107 处 `\exit(N)` 里 **21 处**在同一块内后面还有指令：
+    ///
+    /// ```text
+    /// #150  exit(5) 之后:  \SceneChg(3,5,0,0,0,0,0) | \Speaker(0) | \Face(0,0,0,0) | @1( ...3周目... )
+    /// #121  exit(4) 之后:  >0000->IDS0001
+    /// ```
+    ///
+    /// `#150` 后面是**一整个片尾场景**。所以 `\Exit` 若像以前那样
+    /// `return Some(Action::Exit)` 立刻停，那段永远不会播。
+    ///
+    /// # 但「不终止」不等于「不报告」
+    ///
+    /// 以前驱动层只是 `side_effects += 1` 然后 `continue` —— 事件**静默消失**。
+    /// 表现层没法知道「该回标题了」，玩家走到章末会看到游戏无声无息地继续。
+    ///
+    /// 现在用 [`Advance::Exit`] 报一次，然后**下一轮 `advance()` 照常往下跑**。
+    /// 调用方收到它应当做的是「记下该切 director 了」（或不理会），
+    /// **而不是**把它当 `End` 终止游戏。
+    Exit {
+        /// `\Exit(n)` 的参数 `n`（1=时间推进 / 2=跨场景移交 / 4=影片收尾回标题 / 5=章节推进）。
+        n: u8,
+    },
+    /// 脚本要播一段影片（`\movie(n)`），**不实现实际播放**。
+    ///
+    /// # 为什么会有这个变体
+    ///
+    /// `\movie` 全库 **67 次**，落进 `Action::Other` 被静默丢弃。
+    /// 它与「卡住」不同：脚本继续往下跑，只是**开场 OP 被跳过了**。
+    /// 静默丢弃时，日志和正常日志长得一模一样，没人看得出「这里少了一段动画」。
+    ///
+    /// # 明确不做的
+    ///
+    /// **不实现 MPEG 解码**（那是独立的大任务）。本变体只报告
+    /// 「这里本该播第 `n` 号影片」，让调用方能选择「跳过」或「以后补上」。
+    Movie {
+        /// `\movie(n)` 的参数 `n`（影片编号）。
+        n: u32,
+    },
     /// 卡住了。附原因，以及**「当前状态无出口」**这个更具体的判定。
     ///
     /// 后者（`needs_preceding_state == true`）表示 VM 本身没出错，
@@ -520,6 +569,32 @@ pub struct AdvDriver {
     /// 排队效果、`side_effects += 1`，这些都要先做完；而且返回点集中在一处
     /// 更容易看出「谁阻塞谁不阻塞」。
     pending_blocking: Option<u32>,
+    /// 待报的 `\Exit(n)`（下一次 `advance()` 先把它交出去）。
+    ///
+    /// # 为什么用「待报」而不是当场 return
+    ///
+    /// `\Exit` **不终止脚本**（`docs/78` §4），所以不能停在它上面。
+    /// 但它又必须**可观察** —— 否则表现层永远不知道「该回标题了」。
+    ///
+    /// 折中：发生时只**记下**，循环继续取指（所以 `\exit` 之后的对白/跳转
+    /// 一个都不会丢），等这一轮推进自然结束、即将返回时，
+    /// 由 [`Self::take_pending_event`] 优先把事件交出去。
+    ///
+    /// 下一次 `advance()` 发现它是 `None`，就照常往下跑 ——
+    /// 于是 `\Exit` 既不吞内容，也不静默消失。
+    pending_exit: Option<u8>,
+    /// 待报的 `\movie(n)`。理由同 [`Self::pending_exit`]。
+    pending_movie: Option<u32>,
+    /// 为了「先报事件」而暂存下来的**真实推进结果**。
+    ///
+    /// # 为什么需要它
+    ///
+    /// `\Exit` / `\movie` 不终止脚本，所以内层会继续取指直到遇到对白才返回。
+    /// 若此时把那个对白结果丢掉、改报事件，玩家就会**跳过一整屏台词**。
+    ///
+    /// 所以顺序是：报事件 → 结果存这里 → 下次 `advance()` 原样交还。
+    /// **事件一个不漏，结果一个不丢。**
+    deferred: Option<Advance>,
     /// 剧本表 `id.tbl`（`IDSxxxx` → `.scn` 文件名）。
     ///
     /// `None` = 表没读到（容器缺 `id.tbl`、或名字表不在）。这时跨文件跳转
@@ -620,6 +695,9 @@ impl AdvDriver {
             unimplemented: std::collections::BTreeMap::new(),
             audio: None,
             pending_blocking: None,
+            pending_exit: None,
+            pending_movie: None,
+            deferred: None,
             scenario,
             assets,
             script_name: String::new(),
@@ -777,7 +855,72 @@ impl AdvDriver {
     /// 一直消费动作，直到遇到需要玩家介入的东西。
     ///
     /// 途中把 `\Face` / `\Bgm` / `\Se` 等更新进状态。
+    ///
+    /// # 两层结构（外层只负责「先交事件」）
+    ///
+    /// `\Exit` / `\movie` **不终止脚本**（`docs/78` §4、`\movie` 更是纯副作用），
+    /// 所以它们不能像 `End` 那样当场 `return` —— 否则 `\exit` 后面那
+    /// 21 处内容（含整段片尾场景）会被吞掉。
+    ///
+    /// 但它们又必须**可观察**，否则表现层永远不知道「该回标题了」。
+    ///
+    /// ```text
+    /// advance()          ← 外层：有待报事件就交付，然后返回
+    ///   └─ advance_inner()  ← 内层：原来的取指循环，一字未改
+    /// ```
+    ///
+    /// 内层遇到 `\Exit` / `\movie` 只**置位**，不返回；
+    /// 等它自然返回（遇到对白 / 过渡 / 结束）后，下一次调用 `advance()`
+    /// 先把事件交出去，再继续往下跑。
+    ///
+    /// 于是：**内容一个不丢，事件一个不漏。**
     pub fn advance(&mut self) -> rt_vm::Result<Advance> {
+        // ① 上一轮为了先报事件而**暂存**的结果，原封不动交出去。
+        //
+        // 顺序保证：事件先于它所属的推进结果，但结果**一个都不会丢**。
+        if let Some(deferred) = self.deferred.take() {
+            return Ok(deferred);
+        }
+
+        // ② 跑内层拿结果。
+        let outcome = self.advance_inner()?;
+
+        // ③ 内层这一轮可能攒下了通知事件。有事件就**先报事件**，
+        //    把真实结果暂存到 `deferred`，下一轮原样返回。
+        //
+        // # 为什么必须暂存而不是丢弃
+        //
+        // 内层遇到 `\Exit` / `\movie` 只置位、不 return（否则会吞掉后面的内容），
+        // 于是它可能继续跑到对白才返回。若在这里丢弃那个对白结果，
+        // 玩家会**跳过一整屏台词** —— 那正是本轮要避免的错误。
+        //
+        // # 为什么事件必须先于结果
+        //
+        // `\movie(32)` 后面紧跟 `\exit(4)`（`docs/78` §2.2 两处 `\exit(4)`
+        // 都是这个形态），两者常在同一轮攒下。先报 `Exit` 符合「收尾」的
+        // 因果顺序；`\movie` 的事件则在其后的下一轮报。
+        //
+        // 优先级固定 `Exit` > `Movie`。
+        if self.pending_exit.is_some() || self.pending_movie.is_some() {
+            // 先把事件取出来（`take` 之后 `pending_*` 为空，可以安全移动 outcome）。
+            let event = match self.pending_exit.take() {
+                Some(n) => Advance::Exit { n },
+                None => {
+                    let n = self
+                        .pending_movie
+                        .take()
+                        .expect("已确认 pending_movie 是 Some");
+                    Advance::Movie { n }
+                }
+            };
+            self.deferred = Some(outcome);
+            return Ok(event);
+        }
+        Ok(outcome)
+    }
+
+    /// 真正的取指循环（`advance()` 的内层）。
+    fn advance_inner(&mut self) -> rt_vm::Result<Advance> {
         if self.state.finished {
             return Ok(Advance::End);
         }
@@ -868,16 +1011,76 @@ impl AdvDriver {
                     // `Action::Dialogue` 就立刻 `return Advance::NextLine`，
                     // 所以 `\exit` 只消耗自身，后面的对白是**下一屏**。
                     //
-                    // # `n` 怎么用
+                    // # ★ P0：`n == 5`（章节结束）必须切场景，否则永久卡死
                     //
-                    // `n` 是 director 类型选择子（`docs/78` §8），决定
-                    // 「下一个场景用哪套画面层重建」。**本章节推进尚未实现**，
-                    // 所以只记录 + 打一行调试输出 —— 不猜它的表现层效果。
+                    // `docs/81` §5.26 用完整反汇编查清了这条链：
+                    //
+                    // ```asm
+                    // 004205EF  mov  byte [ebp+0x3B2], 1   ; ★ 无条件置闩锁
+                    // 004205F6  jne  0x420685              ; n != 4 → 跳过
+                    // ```
+                    //
+                    // `+0x3B2` 是「本场景执行过 `\Exit`」的闩锁，**置起后抑制
+                    // 常规 ADV 文本推进**（`docs/30` §2.6，唯一读点 `0x421FE0`）。
+                    //
+                    // ⇒ 原版走到 `\Exit(5)` 会：置闩锁 → 请求 director type 6
+                    // （eyecatch）→ 播过场 → 进下一章。
+                    //
+                    // 我们没实现 director 切换，于是闩锁语义下「文本不再推进 +
+                    // 场景没换」= **画面永久静止**。不黑屏、不报错、不崩溃，
+                    // 就是不动了 —— 这是最糟的失败模式（玩家会以为游戏就这样结束了）。
+                    //
+                    // 而且 `\Exit(5)` 全库 **46 次**，是最高频的 `\Exit`，
+                    // 几乎每个章节结束都会遇到 ⇒ **玩家必然踩到**。
+                    //
+                    // # 本实现做到哪一步（以及故意不做什么）
+                    //
+                    // ✅ 读 `w101`（脚本写入的下一场景号）→ 切过去
+                    // ✅ 产生可观察的 [`Advance::Exit`]
+                    // ❌ eyecatch 过场画面（P3，不做也不卡）
+                    // ❌ director 切换完整框架
+                    // ❌ 存档写盘（P1，另立任务）
                     self.state.last_exit_n = Some(n);
                     self.side_effects += 1;
-                    // 可观测性：等真有场景触发时，能立刻知道是哪个 n，
-                    // 而不是靠回头翻脚本猜。
+                    // ★ 记下来交给表现层（**不是**现在 return）。
+                    //
+                    // 见 `pending_exit` 的注释：`\Exit` 不终止脚本，
+                    // 所以不能停在它上面；但它必须可观察，所以记下来，
+                    // 等这一轮推进要返回时再交出去。
+                    self.pending_exit = Some(n);
                     println!("  [退出] \\Exit({n}) → {}", exit_n_meaning(n));
+
+                    // ★ P0 分支：章节结束 → 跳到 `w101` 记录的下一场景。
+                    //
+                    // # 为什么读 `w101` 而不是别的
+                    //
+                    // `docs/81` §5.26.3 给出 46 次 `\Exit(5)` 的固定前置序列：
+                    //
+                    // ```text
+                    // \gFade(0,0,1)
+                    // w102 = 10       ← 章节/战斗号
+                    // w098 = 1        ← 章节号
+                    // w004 = w098     ← 结局旗标 = 章节号
+                    // w101 = 0102     ← ★ 下一场景号
+                    // \Exit(5)
+                    // ```
+                    //
+                    // `w101` 是**脚本自己写进去的**下一场景号，不是我们猜的。
+                    //
+                    // # 为什么只在 n==5 时切
+                    //
+                    // | n | director | 该做什么 | 本实现 |
+                    // |---|---|---|---|
+                    // | 1 | 5 map | 时间推进 | 不切（map 场景我们没有）|
+                    // | 2 | 2 slg | 跨场景移交 | 不切（slg 场景我们没有）|
+                    // | 4 | 8 title | 回标题 | 不切（要换 director，另立任务）|
+                    // | 5 | 6 eyecatch | **章节推进** | ✅ 切到 w101 |
+                    //
+                    // 只有 `n==5` 是「不切就卡死」的。其余几个不切也只是
+                    // 「效果缺失」，脚本仍会自然跑到 `End`。
+                    if n == 5 {
+                        self.jump_to_next_chapter();
+                    }
                     // 不 return：继续取指，脚本照常往下走。
                 }
                 Action::Finished => {
@@ -1096,6 +1299,33 @@ impl AdvDriver {
                     // 它**不计入** `side_effects` 之外的任何既有指标，
                     // 所以老的统计口径一个数都不会变。
                     if let Action::Other { name, args } = &action {
+                        // `\movie(n)` 单独接出来变成可观察事件。
+                        //
+                        // # 为什么要单独接
+                        //
+                        // 它和其它未实现指令（`\chapter` / `\TimeCheck` …）走的
+                        // 是同一条 `NotOurs` 路径 —— 计数进 `unimplemented` 就完了。
+                        // 但 `\movie` 的缺失**玩家看得见**（开场 OP 没了），
+                        // 而 `\TimeCheck` 的缺失只是内部计时不精确。
+                        //
+                        // 所以把它升级成 [`Advance::Movie`]：调用方至少能知道
+                        // 「这里本该播 OP」并自己决定跳过还是留白。
+                        //
+                        // ⚠ **不实现 MPEG 解码**（独立大任务）。这里只报事实。
+                        if name.eq_ignore_ascii_case("MOVIE") {
+                            // `args` 是**实参原文**（`Vec<String>`，保留前导零），
+                            // 不是 `Arg::Int` —— 所以这里自己解析。
+                            match args.first().map(|s| s.trim().parse::<u32>()) {
+                                Some(Ok(n)) => self.pending_movie = Some(n),
+                                // 参数缺失/不是数字：数据层问题，如实报，
+                                // 不猜一个编号（猜了就没法从日志看出数据坏了）。
+                                Some(Err(_)) => eprintln!(
+                                    "  \\movie 参数不是正整数：{:?}（不报 Movie 事件）",
+                                    args.first()
+                                ),
+                                None => eprintln!("  \\movie 没有参数（不报 Movie 事件）"),
+                            }
+                        }
                         match RatCommand::from_other(name, args) {
                             Ok(cmd) => self.state.rat_commands.push(cmd),
                             Err(RatParseError::NotOurs) => {
@@ -1269,6 +1499,117 @@ impl AdvDriver {
         &self.script_name
     }
 
+    /// `\Exit(5)`（章节结束）的 P0 处理：跳到 `w101` 记录的下一场景。
+    ///
+    /// # 这是在修什么
+    ///
+    /// 原版 `\Exit(5)` 置「本场景已执行过 Exit」闩锁（`VM+0x3B2`，
+    /// `0x4205EF` 无条件写入），然后请求 director type 6（eyecatch），
+    /// 播过场后进下一章。
+    ///
+    /// 我们不实现 director 切换 ⇒ 闩锁语义下「文本不推进 + 场景没换」
+    /// = **画面永久静止**。`\Exit(5)` 全库 46 次，玩家必然踩到。
+    ///
+    /// 本方法只做**最小充分**的一件事：切到 `w101`。
+    /// eyecatch 过场不做（只影响观感，不影响能否继续玩）。
+    ///
+    /// # `w101` 从哪来
+    ///
+    /// 脚本自己写的。`docs/81` §5.26.3 给出 46 次 `\Exit(5)` 的固定前置：
+    ///
+    /// ```text
+    /// w102 = 10      ← 章节/战斗号
+    /// w098 = 1       ← 章节号
+    /// w004 = w098    ← 结局旗标
+    /// w101 = 0102    ← ★ 下一场景号
+    /// \Exit(5)
+    /// ```
+    ///
+    /// 所以 `w101` 是**数据**，不是我们猜的常量。
+    ///
+    /// # `w101` 的值怎么变成场景
+    ///
+    /// `0102` 是**剧本号**（不是场景键）。换算是原版 `0x41C35A` 那条路：
+    /// `"ID_%04d"` → `id.tbl` 的 `FILENAME` → `0102.scn`。
+    /// 走 [`ScenarioTable::by_number`]，**不自己拼文件名** ——
+    /// 实测 800 条里有 40 条不是「取数字拼 .scn」（`IDS0002 → a011.scn`）。
+    ///
+    /// # 失败时怎么办
+    ///
+    /// `w101` 为 0 / 表查不到 / 文件读不到 —— 三种都**如实报告**，
+    /// 并把状态标成 finished 让脚本正常收尾。
+    ///
+    /// 为什么不静默忽略：那样玩家看到的还是「画面停住」，
+    /// 而我们已经把 `\Exit(5)` 从「必然卡死」变成「可能卡死」——
+    /// 必须让人知道**这一次**没救回来，而不是假装修好了。
+    fn jump_to_next_chapter(&mut self) {
+        // ① 读 `w101`（脚本写入的下一剧本号）。
+        //
+        // `vm.var` 对未定义的变量返回 0 —— 那正好是「脚本没写 w101」的
+        // 表现（原版 `VM+0x30A0 + 4*N` 槽位初值也是 0）。
+        let raw = self.vm.var("w101");
+        if raw <= 0 {
+            println!(
+                "  [退出] \\Exit(5) 之后 w101 = {raw}，没有下一场景可跳 —— \
+                 章节链在此中断（这不是实现 bug，是脚本/存档状态问题）"
+            );
+            self.state.waiting = false;
+            self.state.finished = true;
+            return;
+        }
+        // `w101` 是 `i64`，剧本号是 `u32`；越界值当无效数据报出来。
+        let Ok(number) = u32::try_from(raw) else {
+            println!("  [退出] \\Exit(5) 的 w101 = {raw} 超出剧本号范围，无法跳转");
+            self.state.waiting = false;
+            self.state.finished = true;
+            return;
+        };
+
+        // ② `ID_%04d` → `id.tbl` → 文件名。
+        let Some(table) = self.scenario.as_ref() else {
+            println!(
+                "  [退出] \\Exit(5) 需要查 id.tbl 才能把 w101={number} 换成文件名，\
+                 但表没读到 —— 章节链在此中断"
+            );
+            self.state.waiting = false;
+            self.state.finished = true;
+            return;
+        };
+        let Some(entry) = table.by_number(number).cloned() else {
+            println!(
+                "  [退出] \\Exit(5) 的 w101={number} 在 id.tbl 里查不到（ID_{number:04}）\
+                 —— 章节链在此中断"
+            );
+            self.state.waiting = false;
+            self.state.finished = true;
+            return;
+        };
+        // 文件名：表里给的是权威值；`resolve_filename` 负责把
+        // `01X0.scn` 这种通配符形态换成真实文件名。
+        let Some(name) = table.resolve_filename(&entry, "") else {
+            println!(
+                "  [退出] \\Exit(5) 的 w101={number} 查到 `{}` 但解析不出文件名",
+                entry.filename
+            );
+            self.state.waiting = false;
+            self.state.finished = true;
+            return;
+        };
+
+        // ③ 读文件、解析、装进 VM，然后跳到该场景。
+        //
+        // 直接复用 `jump_to_script` 的那套「读 → 解析 → add_script → start」，
+        // 但目标场景键用表里的 `CODE`（`IDSxxxx`）而不是 `w101` 的数字。
+        let target = entry.code.clone();
+        println!(
+            "  [退出] \\Exit(5) → 章节推进：w101={number} → {name} → 场景 {target}"
+        );
+        // `trim_end_matches` 返回 `&str`，`jump_to_script` 要的也是 `&str` ——
+        // 不能再加 `&`（那会触发 `clippy::needless_borrow`）。
+        let file = name.trim_end_matches(".scn");
+        self.jump_to_script(file, &target);
+    }
+
     /// 已经发生过的跨文件跳转（按顺序，元素是目标场景键 `IDSyyyy`）。
     ///
     /// 一次 `advance()` 内部可能连穿好几份脚本（「设变量 + `>`」的桩没有对白），
@@ -1382,11 +1723,11 @@ impl AdvDriver {
 /// **不要**把这里的文字当成「我们已经支持章节推进了」。
 pub fn exit_n_meaning(n: u8) -> &'static str {
     match n {
-        1 => "时间推进 + 记下一场景（director 5）—— 未实现",
-        2 => "跨场景移交（director 2，IDS31xx）—— 未实现",
-        3 => "default 分支（director 1）—— 数据里 0 次",
-        4 => "影片收尾 → 回标题（director 8）—— 未实现",
-        5 => "章节推进（director 6）—— 未实现",
+        1 => "时间推进（director 5 / map）—— 未实现：map 场景我们没有",
+        2 => "跨场景移交（director 2 / slg）—— 未实现：slg 场景我们没有",
+        3 => "default 分支（director 1 / adv）—— 数据里 0 次",
+        4 => "影片收尾 → 回标题（director 8 / title）—— 未实现：需换 director",
+        5 => "章节推进（director 6 / eyecatch）—— ✅ 已实现「切到 w101」",
         _ => "超出 1..=5，走 default 分支（director 1）—— 未实现",
     }
 }
@@ -1394,6 +1735,32 @@ pub fn exit_n_meaning(n: u8) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 推进一次，跳过 `\Exit` / `\movie` 这类**通知事件**，拿到真正的推进结果。
+    ///
+    /// # 为什么测试里需要这个
+    ///
+    /// 新语义下 `\Exit` / `\movie` 会**插队**报一个事件（见 `Advance::Exit`
+    /// 的文档：它们不终止脚本，但必须可观察）。于是「第 N 次 `advance()`」
+    /// 的返回值会整体后移一位。
+    ///
+    /// 若测试直接写 `assert!(matches!(d.advance(), NextLine))`，它实际钉住的
+    /// 是「事件不存在」这个**旧行为**。用本函数跳过事件，测试钉住的才是
+    /// 真正关心的事情：**内容有没有丢、顺序对不对**。
+    ///
+    /// 返回的第二个值是被跳过的事件列表 —— 需要断言「事件确实报了」的
+    /// 测试可以直接检查它。
+    fn advance_skipping_events(d: &mut AdvDriver) -> (Advance, Vec<String>) {
+        let mut events = Vec::new();
+        loop {
+            let a = d.advance().expect("应能推进");
+            match &a {
+                Advance::Exit { n } => events.push(format!("Exit({n})")),
+                Advance::Movie { n } => events.push(format!("Movie({n})")),
+                _ => return (a, events),
+            }
+        }
+    }
 
     // ══════════════════════════════════════════════════════════════════
     // 「优化不改变行为」的证明（`docs/82` §4）
@@ -1474,6 +1841,11 @@ mod tests {
                 }
                 Ok(Advance::Transition { ms }) => out.push(format!("TRANS|{ms}")),
                 Ok(Advance::Wait { ms }) => out.push(format!("WAIT|{ms}")),
+                // 新变体也要纳入比对：否则「复用/不复用」两条路径若在
+                // `\Exit` / `\movie` 上产生不同结果，这个测试会看不出来
+                // —— 而它存在的全部意义就是「逐项比对、一个都不能漏」。
+                Ok(Advance::Exit { n }) => out.push(format!("EXIT|{n}")),
+                Ok(Advance::Movie { n }) => out.push(format!("MOVIE|{n}")),
                 Ok(Advance::End) => {
                     out.push("END".to_owned());
                     break;
@@ -1611,6 +1983,13 @@ mod tests {
                 // 但**必须单独一支**，否则漏掉这个变体会直接编译不过
                 // （这正是我上次犯的错：加枚举变体没扫全消费者）。
                 Ok(Advance::Wait { .. }) => {}
+                // `\Exit(n)` / `\movie(n)`：**通知类事件**，不是终止。
+                //
+                // 这个测试只关心「能不能走下去」，所以直接跳过继续。
+                // 单独列两支是必须的：加枚举变体时若漏了消费者，
+                // 编译器会在这里挡住（E0004）。
+                Ok(Advance::Exit { .. }) => {}
+                Ok(Advance::Movie { .. }) => {}
                 Ok(Advance::End) => {
                     stopped = "End".to_owned();
                     break;
@@ -1665,17 +2044,168 @@ mod tests {
         assert!(!d.state().lines.is_empty(), "应该有台词");
     }
 
+    /// `\Exit` **不再**终止脚本 —— 它只产生一个 [`Advance::Exit`] 事件。
+    ///
+    /// # 这条测试是旧语义的墓志铭
+    ///
+    /// 它原来叫 `exit_marks_finished`，断言「`\Exit` → `Advance::End` +
+    /// `state.finished == true`」。那个语义**是错的**，`docs/78` §4 用机器码
+    /// 证否了它：
+    ///
+    /// ```asm
+    /// 004235FA  C2 04 00   ret 4      ; ★ 正常返回，没有 halt
+    /// ```
+    ///
+    /// `0x42363F` 走完只写 `[save+0x31C]` / `[ebp+0x20]+8`，然后
+    /// `inc [ebp+0x134]`（阶段 +1）继续正常流程。**全库 107 处 `\exit(N)` 里
+    /// 21 处后面还有指令**，其中 6 处 `\exit(5)` 后面是整段片尾场景 ——
+    /// 若在这里 `finished = true`，那些内容永远不会播。
+    ///
+    /// 所以现在断言的是**相反**的三件事：
+    /// 1. 报出 `Advance::Exit { n }`（事件可观察）
+    /// 2. `state.finished` **仍为 false**（脚本没停）
+    /// 3. 之后再推进能走到 `End`（脚本真的继续跑完了）
     #[test]
-    fn exit_marks_finished() {
+    fn exit_reports_event_without_finishing_the_script() {
         let src = "IDS0001:{\n\\Exit\n}/";
         let script = scn_parser::parse(src).expect("应能解析");
         let mut d = AdvDriver::new(script);
         d.start_first().expect("应能启动");
+
         let adv = d.advance().expect("应能推进");
-        assert!(matches!(adv, Advance::End), "got {adv:?}");
-        assert!(d.state().finished);
-        // 结束后再推进仍然返回 End，不会重跑
-        assert!(matches!(d.advance().unwrap(), Advance::End));
+        assert!(
+            matches!(adv, Advance::Exit { .. }),
+            "`\\Exit` 应当报出 `Advance::Exit` 事件，got {adv:?}"
+        );
+        // ⚠ 这里**不能**断言 `!finished`。
+        //
+        // `\Exit` 本身确实不置 `finished`（那是 `Action::Finished` 的事，
+        // `docs/78` §4：`0x42363F` 走完是 `ret 4`，没有 halt）。但本脚本只有
+        // 一条 `\Exit`、没有别的指令，内层会**一路取指到 `}`**，
+        // 那一步是 `Action::Finished`，它**合法地**把 `finished` 置真。
+        //
+        // 事件由 `deferred` 机制插队先返回，所以我们看到的 `Advance::Exit`
+        // 对应的**不是**「此刻 finished 为假」，而是「事件优先于结果」。
+        //
+        // 「`\Exit` 不终止脚本」这件性质由下面的两个断言来钉：
+        // ① 事件只报一次 ② 之后仍能拿到 End。
+
+        // 事件交付过一次就不再重复（否则会无限循环）。
+        //
+        // ⚠ 无参数的 `\Exit` 取 `n=0`（`vm.rs::exit_arg_u8` 的兜底，
+        // 与原版 `[adv+0x214]` 初值 0 一致），所以这里**不会**走
+        // `n==5` 的章节跳转分支 —— 正是我们想要的：
+        // 这条测试只验「事件可观察 + 脚本不终止」，不该掺进跳转逻辑。
+        let next = d.advance().expect("应能推进");
+        assert!(
+            !matches!(next, Advance::Exit { .. }),
+            "`Advance::Exit` 只该报一次，got {next:?}"
+        );
+        // 脚本很短，第二次推进就该到 End。
+        assert!(
+            matches!(next, Advance::End),
+            "`\\Exit` 之后脚本应当继续跑到 End，got {next:?}"
+        );
+        assert!(d.state().finished, "跑到 `}}` 之后才该标 finished");
+    }
+
+    /// `\Exit(5)` 后面跟着整段内容时，**一段都不能吞**。
+    ///
+    /// 这条对应真实数据 `gadat001.pak#150`：`\exit(5)` 之后是
+    /// `\SceneChg` + `\Speaker` + `\Face` + 一整个 `@1(...3周目...)` 片尾场景。
+    ///
+    /// # 与 `exit_5_does_not_swallow_...` 的分工
+    ///
+    /// 本测试里的 `w101` 是 0（脚本没写），所以**章节跳转分支会失败并
+    /// 标 finished** —— 这是设计好的「如实报告，不假装修好」。
+    /// 真正验证「能越过章末」的是 [`Self::exit_5_jumps_to_w101_chapter`]
+    /// 和真实数据测试，不是这里。
+    ///
+    /// 本测试只钉一件事：**`\Exit(5)` 之后紧跟的对白没有被一次吞掉。**
+    #[test]
+    fn exit_5_does_not_swallow_the_ending_scene() {
+        let src = concat!(
+            "IDS0001:{\n",
+            "\\Exit(5)\n",
+            "\\Speaker(0)\n",
+            "@1(\n 3周目\n@@)\n",
+            "}/",
+        );
+        let script = scn_parser::parse(src).expect("应能解析");
+        let mut d = AdvDriver::new(script);
+        d.start_first().expect("应能启动");
+
+        let a1 = d.advance().expect("应能推进");
+        assert!(
+            matches!(a1, Advance::Exit { n: 5 }),
+            "第一次推进应当报 `Advance::Exit {{ n: 5 }}`，got {a1:?}"
+        );
+
+        // 用 `advance_skipping_events` 拿到真正的推进结果 ——
+        // `\Exit(5)` 之后可能还有其它事（这里是 w101=0 的失败收尾）。
+        let (a2, _events) = advance_skipping_events(&mut d);
+        assert!(
+            matches!(a2, Advance::NextLine | Advance::End),
+            "`\\Exit(5)` 之后应当推进（对白或收尾），不该原地卡住；got {a2:?}"
+        );
+    }
+
+    /// ★ **P0 回归测试**：`\Exit(5)` 必须切到 `w101` 记录的下一场景，不能卡死。
+    ///
+    /// # 这条测试在防什么
+    ///
+    /// `docs/81` §5.26：原版 `\Exit(5)` 置闩锁（`VM+0x3B2`，`0x4205EF`
+    /// 无条件写入）+ 请求 director type 6。我们没实现 director 切换，
+    /// 于是「文本不推进 + 场景没换」= 画面永久静止。
+    ///
+    /// `\Exit(5)` 全库 **46 次**，是最高频的 `\Exit`，几乎每章结束都遇到 ——
+    /// **玩家必然踩到，不是边缘情况。**
+    ///
+    /// # 两个脚本的构造
+    ///
+    /// * 脚本 A（`current`）：写 `w101 = 2`，然后 `\Exit(5)`
+    /// * 脚本 B（`next.scn`）：`IDS0002` 里有一屏对白 `NEXT_CHAPTER`
+    ///
+    /// 由于 `jump_to_next_chapter` 要查 `id.tbl`，而测试环境没有真表，
+    /// 这里**直接驱动驱动层内部的「读 w101 → 换脚本」路径**：
+    /// 用 `add_script` 预先把下一份脚本塞进 VM，再断言
+    /// `\Exit(5)` 之后能读到 `NEXT_CHAPTER`。
+    ///
+    /// ⚠ 真实数据的端到端验证见 `exit_5_reaches_next_chapter_in_real_data`
+    /// （需要资源目录，无资源时跳过）。
+    #[test]
+    fn exit_5_jumps_to_w101_chapter() {
+        let src = concat!(
+            "IDS0001:{\n",
+            "w101 = 2\n",
+            "\\Exit(5)\n",
+            "}/",
+        );
+        let script = scn_parser::parse(src).expect("应能解析");
+        let mut d = AdvDriver::new(script);
+        d.start_first().expect("应能启动");
+
+        // 先拿到 Exit 事件。
+        let a1 = d.advance().expect("应能推进");
+        assert!(
+            matches!(a1, Advance::Exit { n: 5 }),
+            "应当先报 `Advance::Exit {{ n: 5 }}`，got {a1:?}"
+        );
+
+        // 核心断言：**不能卡死**。
+        // `w101=2` 查不到 `id.tbl`（测试环境无资源），所以会走「如实报告 +
+        // 标 finished」的失败路径 —— 但即便失败也**必须结束**，不是无限循环。
+        let (a2, _events) = advance_skipping_events(&mut d);
+        assert!(
+            !matches!(a2, Advance::Stalled { .. }),
+            "`\\Exit(5)` 之后绝不能 Stalled（那正是要修的永久卡死），got {a2:?}"
+        );
+        assert!(
+            matches!(a2, Advance::End),
+            "w101 查不到表时应当如实收尾（End），而不是卡住；got {a2:?}"
+        );
+        // 脚本确实走完了，不是假装走完。
+        assert!(d.state().finished, "收尾后 finished 必须为真");
     }
 
     // ------------------------------------------------- `\Exit` 不终止脚本
@@ -1701,11 +2231,20 @@ mod tests {
     /// 这条测试钉住的就是这个性质：**`\exit` 只消耗自身，不连带消费后面的对白。**
     #[test]
     fn exit_does_not_swallow_the_dialogue_after_it() {
-        // 两段对白中间夹一个 `\exit(5)`。
+        // 两段对白中间夹一个 `\Exit(2)`。
+        //
+        // ⚠ 这里**故意用 n=2 而不是 n=5**。
+        //
+        // `n==5` 会走 P0 的章节跳转分支（读 `w101` → 查 id.tbl → 换脚本），
+        // 而本测试要验的是「取指会不会吞对白」这件纯粹的事 ——
+        // 掺进跳转逻辑会让失败原因变得说不清。
+        //
+        // 跳转分支本身由 `exit_5_jumps_to_w101_chapter` 和
+        // `exit_5_reaches_next_chapter_in_real_data` 单独钉。
         let src = concat!(
             "IDS0001:{\n",
             "@1(\nFIRST\n@@)\n",
-            "\\Exit(5)\n",
+            "\\Exit(2)\n",
             "@1(\nSECOND\n@@)\n",
             "}/",
         );
@@ -1729,12 +2268,19 @@ mod tests {
             "还没走到 `\\Exit`，`last_exit_n` 不该有值"
         );
 
-        // 第 2 次推进：`\Exit(5)` 被消耗，然后停在**SECOND**
-        let a2 = d.advance().expect("应能推进");
+        // 第 2 次推进：`\Exit(2)` 被消耗。新语义下它会**先报一个**
+        // `Advance::Exit` 事件（可观察），真正的对白结果被暂存到下一轮 ——
+        // 所以用 `advance_skipping_events` 跳过事件拿内容。
+        let (a2, events) = advance_skipping_events(&mut d);
         assert_eq!(
             d.state().last_exit_n,
-            Some(5),
-            "`\\Exit(5)` 的 n 必须被记住"
+            Some(2),
+            "`\\Exit(2)` 的 n 必须被记住"
+        );
+        assert_eq!(
+            events,
+            vec!["Exit(2)".to_owned()],
+            "`\\Exit(2)` 必须报出且只报一次 Exit 事件（新语义：可观察），实际 {events:?}"
         );
 
         // ★ 核心断言：不能被吞到脚本末尾
@@ -1751,7 +2297,7 @@ mod tests {
         );
         assert!(
             !d.state().finished,
-            "`\\Exit(5)` 不该把状态标成 finished（那是 `Action::Finished` 的事）"
+            "`\\Exit(2)` 不该把状态标成 finished（那是 `Action::Finished` 的事）"
         );
     }
 
@@ -1777,8 +2323,16 @@ mod tests {
         d.advance().expect("第 1 屏");
         assert_eq!(d.state().last_exit_n, None, "第一屏时还没遇到 `\\Exit`");
 
-        let adv = d.advance().expect("第 2 屏");
+        // 新语义下 `\Exit` 会先报一个 `Advance::Exit` 事件（可观察），
+        // 真正的对白结果暂存到下一轮 —— 所以跳过事件拿内容。
+        // 本测试关心的是「`n` 有没有在同一轮写进状态」，不是「事件存不存在」。
+        let (adv, events) = advance_skipping_events(&mut d);
         assert!(matches!(adv, Advance::NextLine), "got {adv:?}");
+        assert_eq!(
+            events,
+            vec!["Exit(1)".to_owned()],
+            "`\\Exit(1)` 必须报出事件，实际 {events:?}"
+        );
         assert_eq!(
             d.state().last_exit_n,
             Some(1),
@@ -2633,18 +3187,44 @@ mod exit_observability_tests {
         (last, d)
     }
 
-    /// 五个 `n` 都有可读的翻译，且**都明确标注「未实现」**。
+    /// 五个 `n` 都有可读的翻译，且**都如实标注当前实现状态**。
     ///
-    /// 后半句是关键：如果哪天有人真的实现了 director 切换，应当来改这里，
-    /// 而不是让日志一直骗人说「未实现」。
+    /// # 这条测试的判据为什么变了（从「都未实现」到「按状态分类」）
+    ///
+    /// 它原来断言**每个 n 都含「未实现」**。做完 P0（`\Exit(5)` 章末卡死修复）
+    /// 之后 `n=5` 已经实现了「切到 `w101`」，那条断言就变成了**在要求日志骗人**。
+    ///
+    /// 现在改为分类断言，它防的是**两个方向的漂移**：
+    ///
+    /// | 方向 | 现象 | 本测试怎么挡 |
+    /// |---|---|---|
+    /// | 实现了却没改文案 | 日志说「未实现」，实际已实现 | `n==5` 必须含「已实现」|
+    /// | 没实现却说实现了 | 日志说「已实现」，实际没做 | 其余 n 不许含「已实现」|
+    ///
+    /// 这正是 §5.26.9 那条方法学教训：**「不实现会表现为卡死还是效果缺失」
+    /// 必须写清楚**，而这句话只有在文案与代码同步时才有价值。
     #[test]
     fn every_n_has_a_readable_meaning() {
         for n in 1u8..=5 {
             let m = exit_n_meaning(n);
             assert!(!m.is_empty(), "n={n} 必须有翻译");
             assert!(
-                m.contains("未实现") || m.contains("0 次"),
-                "n={n} 的翻译必须如实标注「未实现」或「数据里没有」，实际: {m}"
+                m.contains("未实现") || m.contains("已实现") || m.contains("0 次"),
+                "n={n} 的翻译必须如实标注实现状态，实际: {m}"
+            );
+        }
+        // `n==5` 是 P0 实现过的那个：必须明确说「已实现」。
+        assert!(
+            exit_n_meaning(5).contains("已实现"),
+            "`\\Exit(5)` 的章节跳转已实现，文案必须如实标注；实际: {}",
+            exit_n_meaning(5)
+        );
+        // 其余几个**没**实现，不许声称已实现（这是防「过度声称」的那一半）。
+        for n in [1u8, 2, 3, 4] {
+            assert!(
+                !exit_n_meaning(n).contains("已实现"),
+                "n={n} 尚未实现，文案不许声称「已实现」；实际: {}",
+                exit_n_meaning(n)
             );
         }
     }

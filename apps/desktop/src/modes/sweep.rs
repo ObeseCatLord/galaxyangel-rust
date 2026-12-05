@@ -171,6 +171,22 @@ struct Report {
     /// 保留**逐脚本**的明细（而不是只留全局汇总），是为了能回答
     /// 「哪些脚本最缺效果」—— 汇总只能告诉你「总共少了多少」。
     unimplemented: std::collections::BTreeMap<String, usize>,
+    /// `\Exit(n)` 次数。
+    ///
+    /// 与 `unimplemented` 分开：`\Exit` **不是**「没实现」——
+    /// 它的语义（记 `last_exit_n` + 不终止脚本）已经实现了，
+    /// 没实现的只是「真的去切 director」。把它混进未实现清单
+    /// 会让人误以为连指令都没接。
+    exits: usize,
+    /// 第一次 `\Exit` 的 `n`（决定这条链的结局类型）。
+    ///
+    /// 单独留一个，是因为「有几个 Exit」和「是哪种结局」是两件事：
+    /// 4=影片收尾回标题 / 5=章节推进，汇成一个计数就问不出来了。
+    first_exit_n: Option<u8>,
+    /// `\movie(n)` 次数。
+    ///
+    /// 与 `unimplemented` 分开的理由同 [`Self::exits`]。
+    movies: usize,
     detail: String,
 }
 
@@ -189,6 +205,9 @@ fn run_script(name: &str, pak: u32, script: scn_parser::Script) -> Report {
         waits: 0,
         wait_ms_total: 0,
         unimplemented: std::collections::BTreeMap::new(),
+        exits: 0,
+        first_exit_n: None,
+        movies: 0,
         detail: String::new(),
     };
 
@@ -266,6 +285,30 @@ fn run_script(name: &str, pak: u32, script: scn_parser::Script) -> Report {
             Ok(Advance::Wait { ms }) => {
                 report.waits += 1;
                 report.wait_ms_total = report.wait_ms_total.saturating_add(u64::from(ms));
+            }
+            // `\Exit(n)`：脚本要求「换一套画面层重建」，**但脚本还没停**。
+            //
+            // # 为什么 sweep 里必须继续推进而不是 break
+            //
+            // `\Exit` 不终止脚本（`docs/78` §4）。全库 107 处 `\exit(N)` 里
+            // 21 处后面还有指令，其中 6 处 `\exit(5)` 后面紧跟**整段片尾场景**。
+            // 在这里 break 就等于让那 21 处内容永远不播 —— sweep 会把
+            // 「剧情跑完了」误报成「跑到 exit 就结束」。
+            //
+            // 所以只计数，继续下一轮。
+            Ok(Advance::Exit { n }) => {
+                report.exits += 1;
+                // 记下第一个 n，方便判断这条链的结局类型。
+                if report.first_exit_n.is_none() {
+                    report.first_exit_n = Some(n);
+                }
+            }
+            // `\movie(n)`：开场 OP / 过场影片。
+            //
+            // 与 `Exit` 同理：**不 break**。影片缺失不影响脚本推进，
+            // 只是有一段动画没播。计数让「哪些脚本本该有 OP」可查。
+            Ok(Advance::Movie { .. }) => {
+                report.movies += 1;
             }
             Ok(Advance::Stalled {
                 why,
@@ -411,6 +454,9 @@ pub fn sweep(limit: Option<usize>, verbose: bool) -> std::process::ExitCode {
                     waits: 0,
                     wait_ms_total: 0,
                     unimplemented: std::collections::BTreeMap::new(),
+                    exits: 0,
+                    first_exit_n: None,
+                    movies: 0,
                     detail: format!("解析失败: {e}"),
                 });
                 continue;

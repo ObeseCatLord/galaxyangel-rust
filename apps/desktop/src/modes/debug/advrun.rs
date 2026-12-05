@@ -396,6 +396,8 @@ fn kind_of(adv: &Advance) -> &'static str {
         Advance::Transition { .. } => "Transition",
         Advance::Wait { .. } => "Wait",
         Advance::End => "End",
+        Advance::Exit { .. } => "Exit",
+        Advance::Movie { .. } => "Movie",
         Advance::Stalled { .. } => "Stalled",
     }
 }
@@ -408,6 +410,27 @@ fn detail_of(adv: &Advance) -> String {
         Advance::Transition { ms } => format!("{ms} ms"),
         Advance::Wait { ms } => format!("{ms} ms"),
         Advance::End => String::new(),
+        Advance::Exit { n } => format!("n={n}（{}）", exit_meaning(*n)),
+        Advance::Movie { n } => format!("影片 {n}（跳过：不实现 MPEG 解码）"),
         Advance::Stalled { why, .. } => why.chars().take(70).collect(),
+    }
+}
+
+/// `\Exit(n)` 的中文含义（与 `adv_driver::exit_n_meaning` 保持一致）。
+///
+/// # 为什么这里重复一份
+///
+/// `adv_driver::exit_n_meaning` 是私有函数，只为驱动层自己打日志用。
+/// 为了一行提示去把它改成 `pub` 会扩大公开面，而这张表本身来自
+/// `docs/78` §2（`1→5 / 2→2 / 4→8 / 5→6`），是**数据事实**不是逻辑。
+///
+/// ⚠ 两处必须同步：若 `docs/78` 的结论更新，两边一起改。
+fn exit_meaning(n: u8) -> &'static str {
+    match n {
+        1 => "时间推进，director 5",
+        2 => "跨场景移交，director 2",
+        4 => "影片收尾 → 回标题，director 8",
+        5 => "章节推进，director 6",
+        _ => "default 分支，director 1",
     }
 }
