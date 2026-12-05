@@ -537,6 +537,39 @@ fn repeat_key_for(physical: PhysicalKey) -> Option<crate::repeat::RepeatKey> {
     }
 }
 
+/// 同一帧内合并高频 `CursorMoved` 并去重相同逻辑坐标。
+///
+/// 高刷新率鼠标（125~1000Hz）会在两次 VSync 之间连续投递多条 `CursorMoved`：
+/// 若每条都同步执行上层 `on_input` 并请求重绘，会不必要地反复重建绘制列表。
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+struct PointerCoalescer {
+    last_sent: Option<(f32, f32)>,
+    pending: Option<(f32, f32)>,
+}
+
+impl PointerCoalescer {
+    /// 记录新逻辑坐标：若与待派发或最近一次已派发坐标完全相同则返回 `false`。
+    fn queue(&mut self, pos: (f32, f32)) -> bool {
+        if self.pending == Some(pos) || (self.pending.is_none() && self.last_sent == Some(pos)) {
+            return false;
+        }
+        self.pending = Some(pos);
+        true
+    }
+
+    /// 取出合并后的最新坐标并记为已派发。
+    fn take(&mut self) -> Option<(f32, f32)> {
+        let pos = self.pending.take()?;
+        self.last_sent = Some(pos);
+        Some(pos)
+    }
+
+    /// 清空尚未派发的待处理移动（光标离开窗口时使用）。
+    fn clear_pending(&mut self) {
+        self.pending = None;
+    }
+}
+
 /// 窗口外壳：持有 event loop 与渲染器。
 pub struct App {
     title: String,
@@ -566,6 +599,8 @@ pub struct App {
     viewport: Viewport,
     /// 光标最后一次出现的**窗口物理像素**位置
     cursor: Option<(f32, f32)>,
+    /// 同帧高频鼠标移动合并器
+    pointer_coalescer: PointerCoalescer,
     /// 是否把逻辑画面等比适配进窗口（`false` = 改造前的左上角 1:1）
     scale_to_window: bool,
     /// Esc 是否直接退出（`true` = 改造前行为）
@@ -607,6 +642,7 @@ impl App {
             // 窗口还没建，先用「不缩放」的视口占位；`init` 里会换成渲染器算出的真实视口
             viewport: Viewport::pixel_exact(crate::logical_size()),
             cursor: None,
+            pointer_coalescer: PointerCoalescer::default(),
             scale_to_window: true,
             exit_on_escape: true,
             fullscreen_key: true,
@@ -956,6 +992,7 @@ impl App {
     ///
     /// 细节见 [`Self::route_key_repeat`] 与 [`crate::repeat`]。
     fn dispatch(&mut self, event: InputEvent) {
+        self.flush_pending_pointer_move();
         let (Some(input), Some(renderer)) = (self.input.as_mut(), self.renderer.as_mut()) else {
             return;
         };
@@ -971,6 +1008,17 @@ impl App {
         if let Some(window) = self.window.as_ref() {
             window.request_redraw();
         }
+    }
+
+    /// 把合并后的最新一次 `PointerMove` 交给上层（确保在后续点击/重绘前生效）。
+    fn flush_pending_pointer_move(&mut self) {
+        let Some((x, y)) = self.pointer_coalescer.take() else {
+            return;
+        };
+        let (Some(input), Some(renderer)) = (self.input.as_mut(), self.renderer.as_mut()) else {
+            return;
+        };
+        self.sprites = input(InputEvent::PointerMove { x, y }, renderer);
     }
 
     /// 键盘事件的完整处理：`input.rs` 的语义转化 **+** 按键重复补发。
@@ -1313,13 +1361,18 @@ impl ApplicationHandler for App {
                 // 只有落在游戏画面内才产生 PointerMove：黑边上的移动仍然更新
                 // 光标缓存（否则点回画面内会用到很旧的位置），但不发给游戏。
                 if let Some((x, y)) = self.viewport.to_game(px, py) {
-                    self.dispatch(InputEvent::PointerMove { x, y });
+                    if self.pointer_coalescer.queue((x, y)) {
+                        if let Some(window) = self.window.as_ref() {
+                            window.request_redraw();
+                        }
+                    }
                 }
             }
 
             WindowEvent::CursorLeft { .. } => {
                 // 光标离开窗口：清掉缓存，免得之后某个 Click 用上过期坐标
                 self.cursor = None;
+                self.pointer_coalescer.clear_pending();
             }
 
             WindowEvent::MouseInput { state, button, .. } => {
@@ -1366,7 +1419,9 @@ impl ApplicationHandler for App {
             }
 
             WindowEvent::RedrawRequested => {
-                // ① 按键重复补发**必须在借出 `renderer` 之前**：
+                // ① 先交付本帧合并后的最新鼠标坐标，确保 `on_frame` 与按键重复看到最新指针位置。
+                self.flush_pending_pointer_move();
+                // ② 按键重复补发**必须在借出 `renderer` 之前**：
                 //    `route_key_repeat` 内部会 `dispatch`（再借 `self.input`），
                 //    与下面 `self.renderer.as_mut()` 冲突。
                 //    放在这里也顺带保证「补发的翻页在同一帧生效」，不会滞后一帧。
@@ -2391,5 +2446,24 @@ mod tests {
             prod.contains("self.key_repeat.on_focus_lost()"),
             "`App::on_focus_lost` 没有真正调 `KeyRepeatRouter::on_focus_lost`"
         );
+    }
+
+    #[test]
+    fn pointer_coalescer_dedups_identical_coords_and_keeps_latest() {
+        let mut c = PointerCoalescer::default();
+        assert!(c.queue((100.0, 200.0)));
+        // 与待派发坐标完全相同时不重复触发重绘
+        assert!(!c.queue((100.0, 200.0)));
+        // 连续高频移动只保留最后一帧坐标
+        assert!(c.queue((110.0, 205.0)));
+        assert!(c.queue((120.0, 210.0)));
+        assert_eq!(c.take(), Some((120.0, 210.0)));
+        assert_eq!(c.take(), None);
+        // 与刚派发完的坐标相同也不重复触发
+        assert!(!c.queue((120.0, 210.0)));
+        // 离开窗口清空尚未派发的移动
+        assert!(c.queue((150.0, 220.0)));
+        c.clear_pending();
+        assert_eq!(c.take(), None);
     }
 }

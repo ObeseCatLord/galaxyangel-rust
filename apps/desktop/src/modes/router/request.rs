@@ -114,3 +114,42 @@ pub(crate) fn title_button_target(button_id: i32) -> Option<SceneRequest> {
     // 但仍走 Result 路径：万一张被改错，宁可 `None` 也不要兜底成某个场景。
     SceneRequest::from_engine_fields(*kind_id, *variant_id).ok()
 }
+
+/// `SAVELOAD` 界面（`pfscr00.rat` LOAD / `pfscr10.rat` SAVE）的按钮动作。
+///
+/// 证据：`docs/95-菜单动画与存取档按钮逆向.md` §2.2（`sub_415F70` @ `0x00415F70..0x00416021`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SaveLoadAction {
+    /// `210..=220`（`0xD2..=0xDC`）：LOAD 槽位 `0..=10`（`ga01.sav..ga11.sav`），原版弹 `dialog(2)` (`load`)。
+    LoadSlot { slot: u8 },
+    /// `230..=240`（`0xE6..=0xF0`）：SAVE 槽位 `0..=10`（`ga01.sav..ga11.sav`），原版弹 `dialog(3/6)`。
+    SaveSlot { slot: u8 },
+    /// `222`（`0xDE`, LOAD）/ `242`（`0xF2`, SAVE）：关闭存取档界面并返回上级场景（Title 或 MENU）。
+    Return,
+}
+
+impl SaveLoadAction {
+    /// 槽位对应的存档文件名（`slot 0..=10` → `ga01.sav..ga11.sav`）。
+    pub(crate) fn save_filename(slot: u8) -> String {
+        format!("ga{:02}.sav", u16::from(slot) + 1)
+    }
+}
+
+/// 判断给定 `.rat` 文件名是否属于 `SAVELOAD` 界面（`pfscr00.rat` / `pfscr10.rat`）。
+pub(crate) fn is_saveload_scene(scene_name: &str) -> bool {
+    scene_name.eq_ignore_ascii_case("pfscr00.rat") || scene_name.eq_ignore_ascii_case("pfscr10.rat")
+}
+
+/// `SAVELOAD` 界面的按钮 → 动作（覆盖 `210..=220`、`222`、`230..=240`、`242`）。
+pub(crate) fn saveload_button_target(button_id: i32) -> Option<SaveLoadAction> {
+    match button_id {
+        210..=220 => Some(SaveLoadAction::LoadSlot {
+            slot: (button_id - 210) as u8,
+        }),
+        230..=240 => Some(SaveLoadAction::SaveSlot {
+            slot: (button_id - 230) as u8,
+        }),
+        222 | 242 => Some(SaveLoadAction::Return),
+        _ => None,
+    }
+}

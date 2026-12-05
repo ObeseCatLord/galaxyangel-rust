@@ -653,3 +653,148 @@ fn title_rat_button_manager_hits_buttons_without_gpu() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// 诊断截图（GA_SHOT_DIR）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn title_shot_is_disabled_when_env_unset_or_blank() {
+    let _guard = crate::modes::SHOT_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let key = "GA_SHOT_DIR";
+    let old = std::env::var(key).ok();
+
+    std::env::remove_var(key);
+    assert!(
+        super::TitleShot::from_env().is_none(),
+        "未设 GA_SHOT_DIR 时必须返回 None（玩家路径零开销）"
+    );
+
+    std::env::set_var(key, "   ");
+    assert!(
+        super::TitleShot::from_env().is_none(),
+        "空白 GA_SHOT_DIR 不应开启截图"
+    );
+
+    std::env::set_var(key, "  target/title_shots_test  ");
+    let cfg = super::TitleShot::from_env().expect("设了有效目录应当开启截图");
+    assert_eq!(cfg.dir, std::path::PathBuf::from("target/title_shots_test"));
+
+    match old {
+        Some(v) => std::env::set_var(key, v),
+        None => std::env::remove_var(key),
+    }
+}
+
+#[test]
+fn title_shot_filename_uses_lowercase_scene_stem() {
+    assert_eq!(super::TitleShot::filename_for("ptscr00.rat"), "ptscr00.png");
+    assert_eq!(super::TitleShot::filename_for("pqscr00.rat"), "pqscr00.png");
+    assert_eq!(super::TitleShot::filename_for("PTSCR00.RAT"), "ptscr00.png");
+    assert_eq!(super::TitleShot::filename_for("dir/poscr01.rat"), "poscr01.png");
+}
+
+#[test]
+fn title_shot_stable_frame_gate_covers_static_and_play_modes() {
+    // 默认 / --tick N（playing = false）：首帧即稳定
+    assert!(super::state::is_stable_frame(false, 0, 59));
+    assert!(super::state::is_stable_frame(false, 59, 59));
+    // --play（playing = true）：未到 rest_tick 前不能截，到达后才截
+    assert!(!super::state::is_stable_frame(true, 0, 59));
+    assert!(!super::state::is_stable_frame(true, 58, 59));
+    assert!(super::state::is_stable_frame(true, 59, 59));
+}
+
+#[test]
+fn title_shot_captures_once_per_scene_and_writes_png() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("target")
+        .join("title_shot_unit_test");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let mut shot = super::TitleShot {
+        dir: dir.clone(),
+        pending: None,
+        saved_scenes: std::collections::BTreeSet::new(),
+    };
+
+    // --play 未到稳定帧：不请求
+    assert_eq!(shot.plan_request("ptscr00.rat", false), None);
+
+    // 到达稳定帧：请求一次，且在落盘前不会重复请求
+    assert_eq!(
+        shot.plan_request("ptscr00.rat", true),
+        Some("ptscr00.png".to_owned())
+    );
+    assert_eq!(shot.plan_request("ptscr00.rat", true), None);
+
+    // 模拟下一帧 take_capture 落盘
+    let frame = rt_gfx::CapturedFrame {
+        width: 2,
+        height: 2,
+        rgba: vec![255; 16],
+    };
+    shot.save_pending(&frame);
+
+    let out_png = dir.join("ptscr00.png");
+    let bytes = std::fs::read(&out_png).expect("ptscr00.png 必须真的落盘");
+    assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "必须是合法 PNG");
+
+    // 同一场景后续帧不再重复写盘
+    assert_eq!(shot.plan_request("ptscr00.rat", true), None);
+    assert_eq!(shot.plan_request("PTSCR00.RAT", true), None);
+
+    // 切换到另一张场景（例如 pqscr00.rat / poscr01.rat）仍可各自存一张
+    assert_eq!(
+        shot.plan_request("pqscr00.rat", true),
+        Some("pqscr00.png".to_owned())
+    );
+    shot.save_pending(&frame);
+    assert!(dir.join("pqscr00.png").is_file());
+    assert_eq!(shot.plan_request("pqscr00.rat", true), None);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// 存取档界面（pfscr00.rat / pfscr10.rat，docs/95 §2）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn saveload_labels_cover_slots_and_return_buttons() {
+    let l_slot = label_for("pfscr00.rat", 218, "pffbt08.t32");
+    assert!(l_slot.contains("ga09.sav"), "实测 218 应对应 ga09.sav，实际 {l_slot}");
+    assert!(label_for("pfscr00.rat", 222, "pfbtn01.t32").contains("返回上级"));
+
+    let s_slot = label_for("pfscr10.rat", 230, "pffbt00.t32");
+    assert!(s_slot.contains("ga01.sav"), "230 应对应 ga01.sav，实际 {s_slot}");
+    assert!(label_for("pfscr10.rat", 242, "pfbtn01.t32").contains("返回上级"));
+}
+
+#[test]
+fn saveload_confirm_action_returns_to_parent_or_exits_and_keeps_slots() {
+    use super::state::saveload_confirm_action;
+
+    // 标题跳转进来的 pfscr00.rat：222 返回 ptscr00.rat
+    assert_eq!(
+        saveload_confirm_action(222, Some("ptscr00.rat")),
+        ConfirmAction::Return("ptscr00.rat".into())
+    );
+    // 242（SAVE 返回）同样返回上级
+    assert_eq!(
+        saveload_confirm_action(242, Some("pqscr00.rat")),
+        ConfirmAction::Return("pqscr00.rat".into())
+    );
+    // 独立预览无上级时关闭当前界面
+    assert_eq!(saveload_confirm_action(222, None), ConfirmAction::Exit);
+    assert_eq!(saveload_confirm_action(242, None), ConfirmAction::Exit);
+
+    // 210..=220 与 230..=240 为有效槽位按钮（当前尚未接存取档弹窗，保持画面）
+    for id in (210..=220).chain(230..=240) {
+        assert_eq!(saveload_confirm_action(id, Some("ptscr00.rat")), ConfirmAction::Keep);
+    }
+}

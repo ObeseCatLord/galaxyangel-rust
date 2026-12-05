@@ -9,7 +9,7 @@ use std::time::Instant;
 use rt_gfx::{InputEvent, Renderer, SpriteDraw};
 use rt_rat_scene::{plan_frame, RatButtonManager};
 
-use crate::modes::router;
+use crate::modes::router::{self, SaveLoadAction};
 
 use super::anim::{initial_tick, rest_tick_for};
 use super::label::label_for;
@@ -53,7 +53,7 @@ pub(super) struct SceneState {
     button_mgr: RatButtonManager,
     /// 当前选中的按钮在 `buttons` 里的下标
     selected: usize,
-    /// 待换的场景条目名（`poscr01.rat` …）。`Some` 表示「这一帧之后要换」。
+    /// 待换的场景条目名与跳转方向。`Some` 表示「这一帧之后要换」。
     ///
     /// # 为什么要排队而不是在 `handle` 里直接换
     ///
@@ -65,7 +65,10 @@ pub(super) struct SceneState {
     /// 所以这里只记下目标，真正的加载发生在拿到 `Renderer` 的地方
     /// （[`Self::apply_pending`]，由 `on_input` / `on_frame` 调用）。
     /// 两个回调都会调，所以无论这一帧有没有输入事件，换场都会发生。
-    pending: Option<String>,
+    pending: Option<PendingJump>,
+    /// 场景返回栈：进入子场景（如 `ptscr00.rat → pfscr00.rat`）时压入来源场景名，
+    /// 点击 `222`/`242` 或按 `Esc` 时弹出并返回上级，根场景为空时 `Esc` 才退出窗口。
+    history: Vec<String>,
     /// 玩家按了「退出」按钮：请宿主把窗口关了。
     ///
     /// # 为什么是标志位而不是直接退进程
@@ -105,6 +108,13 @@ pub(super) struct SceneState {
     new_game_requested: bool,
 }
 
+/// 排队换场的方向（区分「压栈前进」与「弹栈返回上级」）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PendingJump {
+    Push(String),
+    Pop(String),
+}
+
 /// 按了「确认」之后**该做什么**。
 ///
 /// # 为什么把它抽成一个纯函数的返回值
@@ -126,8 +136,10 @@ pub(super) enum ConfirmAction {
     NewGame,
     /// 目标就是当前场景，不重载（避免闪一下）。
     SameScene,
-    /// 下一帧换成这张 `.rat`，仍在标题模式里。
+    /// 下一帧压栈换成这张 `.rat`，仍在标题模式里。
     Jump(String),
+    /// 下一帧弹栈返回上级 `.rat`（例如 `pfscr00.rat` 的 `222` 返回 `ptscr00.rat`）。
+    Return(String),
     /// 什么都不做（路由未确定 / 没有目标）—— 但要**明确说出来**，不能静默。
     Keep,
 }
@@ -171,6 +183,22 @@ pub(super) fn confirm_action(
     }
 }
 
+/// `SAVELOAD` 界面（`pfscr00.rat` / `pfscr10.rat`）按确认后的纯动作决策。
+///
+/// * `222` (`0xDE`) / `242` (`0xF2`)：有上级场景则 `Return(parent)`，独立预览无上级时 `Exit`；
+/// * `210..=220` / `230..=240`：有效存取档槽位，当前未接存档弹窗/读写，返回 `Keep`。
+pub(super) fn saveload_confirm_action(button_id: i32, parent: Option<&str>) -> ConfirmAction {
+    match router::saveload_button_target(button_id) {
+        Some(SaveLoadAction::Return) => match parent {
+            Some(p) => ConfirmAction::Return(p.to_owned()),
+            None => ConfirmAction::Exit,
+        },
+        Some(SaveLoadAction::LoadSlot { .. } | SaveLoadAction::SaveSlot { .. }) | None => {
+            ConfirmAction::Keep
+        }
+    }
+}
+
 impl SceneState {
     /// 用加载好的场景起一个状态。
     /// 三种起始模式（优先级从高到低）：
@@ -205,6 +233,7 @@ impl SceneState {
             button_mgr,
             selected: 0,
             pending: None,
+            history: Vec::new(),
             exit_requested: false,
             new_game_requested: false,
         }
@@ -372,6 +401,45 @@ impl SceneState {
         };
         println!("回车 → 选中 buttonID {button_id} · {label}");
 
+        // 存取档界面（pfscr00.rat / pfscr10.rat）走独立分发表 `sub_415F70`（docs/95 §2.2），
+        // 绝不能送进 `title_button_target` 而误报「标题菜单没有 buttonID 222」。
+        if router::is_saveload_scene(&self.scene.name) {
+            match router::saveload_button_target(button_id) {
+                Some(SaveLoadAction::LoadSlot { slot }) => {
+                    println!(
+                        "按钮 {button_id} → LOAD 槽位 {slot}（{}，原版弹 dialog(2)/load 确认；存档读写尚未接入）",
+                        SaveLoadAction::save_filename(slot)
+                    );
+                }
+                Some(SaveLoadAction::SaveSlot { slot }) => {
+                    println!(
+                        "按钮 {button_id} → SAVE 槽位 {slot}（{}，原版弹 dialog(3/6) 确认；存档读写尚未接入）",
+                        SaveLoadAction::save_filename(slot)
+                    );
+                }
+                Some(SaveLoadAction::Return) => {
+                    println!("按钮 {button_id} → SAVELOAD 返回上级（docs/95 §2.2 sub_415EC0）");
+                }
+                None => {
+                    println!("按钮 {button_id} → SAVELOAD 未映射槽位（空返回）");
+                }
+            }
+            match saveload_confirm_action(button_id, self.history.last().map(String::as_str)) {
+                ConfirmAction::Return(parent) => {
+                    println!("             → 下一帧返回上级 {parent}");
+                    self.pending = Some(PendingJump::Pop(parent));
+                }
+                ConfirmAction::Exit => {
+                    println!("             → 无上级场景，关闭当前存取档窗口");
+                    self.exit_requested = true;
+                }
+                _ => {
+                    println!("             （画面不变）");
+                }
+            }
+            return;
+        }
+
         let report = self.route_for_button(button_id);
         report.print();
 
@@ -391,7 +459,11 @@ impl SceneState {
             }
             ConfirmAction::Jump(entry) => {
                 println!("             → 下一帧换成 {entry}（原版的淡出->换场时序未确定）");
-                self.pending = Some(entry);
+                self.pending = Some(PendingJump::Push(entry));
+            }
+            ConfirmAction::Return(parent) => {
+                println!("             → 下一帧返回上级 {parent}");
+                self.pending = Some(PendingJump::Pop(parent));
             }
             ConfirmAction::Keep => {
                 // 明确地说「没换」，而不是静默
@@ -468,13 +540,24 @@ impl SceneState {
     /// 失败时**保持当前场景不动**，并打印原因。半截换场（新场景没加载完
     /// 就把旧的丢掉）会留下一个空画面，比不换更糟。
     pub(super) fn apply_pending(&mut self, renderer: &mut Renderer) -> bool {
-        let Some(entry) = self.pending.take() else {
+        let Some(jump) = self.pending.take() else {
             return false;
+        };
+        let (entry, is_push) = match jump {
+            PendingJump::Push(e) => (e, true),
+            PendingJump::Pop(e) => (e, false),
         };
         match load_scene(&entry, renderer) {
             Ok(loaded) => {
                 println!("=== 场景切换 → {} ===", loaded.name);
+                let mut next_history = std::mem::take(&mut self.history);
+                if is_push {
+                    next_history.push(self.scene.name.clone());
+                } else {
+                    next_history.pop();
+                }
                 let mut next = SceneState::new(loaded, None, false);
+                next.history = next_history;
                 next.started = Some(Instant::now());
                 // 选中项**回到第 0 项**：新场景的按钮列表与旧场景无关，
                 // 沿用旧下标会指到一张完全不同的按钮上（甚至越界）。
@@ -554,9 +637,18 @@ impl SceneState {
                 }
             }
             InputEvent::Cancel => {
-                // Esc 在这里走 App 的默认行为（exit_on_escape = true）：直接退出。
-                // 默认值为 false 的模式（--interactive）才需要自己处理 Cancel。
-                println!("Cancel（Esc 会直接退出，不会走到这里）");
+                // 在子界面（如从标题进来的 pfscr00.rat / poscr01.rat）按 Esc 返回上级场景；
+                // 在根场景（history 为空）时请求关闭窗口（与原版标题根层一致）。
+                if let Some(parent) = self.history.last().cloned() {
+                    println!("Esc → 返回上级场景 {parent}");
+                    self.pending = Some(PendingJump::Pop(parent));
+                    if self.apply_pending(renderer) {
+                        return self.sprites_after_jump();
+                    }
+                } else {
+                    println!("Esc → 根场景退出");
+                    self.exit_requested = true;
+                }
             }
             InputEvent::ToggleUi => {
                 println!("空格 = 切换 UI 显隐（原版语义，见 docs/31 §3.1）；本模式无 UI 层可切");
@@ -596,5 +688,25 @@ impl SceneState {
             InputEvent::Quit => println!("收到 Quit。"),
         }
         self.sprites()
+    }
+}
+
+/// 纯函数：当前是否已到达可截图的稳定帧。
+///
+/// * 默认 / `--tick N`（`playing == false`）：首帧即处于目标 tick，直接稳定；
+/// * `--play`（`playing == true`）：需推进到 `tick >= rest_tick`（完整画面到位）。
+pub(super) fn is_stable_frame(playing: bool, tick: u32, rest_tick: u32) -> bool {
+    !playing || tick >= rest_tick
+}
+
+impl SceneState {
+    /// 当前加载的场景文件名（例如 `"ptscr00.rat"`）。
+    pub(super) fn scene_name(&self) -> &str {
+        &self.scene.name
+    }
+
+    /// 当前是否已到达可截图的稳定帧（见 [`is_stable_frame`]）。
+    pub(super) fn is_shot_ready(&self) -> bool {
+        is_stable_frame(self.playing, self.tick, self.rest_tick)
     }
 }

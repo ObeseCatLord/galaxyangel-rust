@@ -33,14 +33,16 @@
 //! **这 5 个函数里没有任何一处读鼠标按键状态。** 所以 [`CursorState::set_hover`]
 //! 的入参语义是「本帧指针指着一个可交互目标」，**绝不要**把它接到按键上。
 //!
-//! # 热点 = `(16, 24)`，而且**不在资源里**（`docs/55` §五）
+//! # 热点 = `(0, 0)`（箭头尖端在图左上角）
 //!
-//! 10 张图的 T32 头 `posX/posY` **全是 0**（[`tests`] 里逐张断言），热点是
-//! 代码里的 `0x4344DB add edx,0x18` / `0x4344E6 add eax,0x10`。所以
-//! [`HOTSPOT`] 是常量，不是从 [`fmt_image::Header`] 读的。
+//! `IksApp.dll` (`0x620E4716..0x620E4739`) → `Iks2DGrp.dll!CD3DCursor::SetCursorPos`
+//! (`0x62081310..0x62081392`) 直接把 `(pt.x, pt.y)` 传给 `CGTexObj::SetPos(pt.x, pt.y, 1)`，
+//! 没有任何 `-16 / -24` 偏移。10 张图的 T32 头 `posX/posY` 全是 `0`，
+//! 记录 0（`38×24`）与记录 1（`f` 态）指针贴图的箭头尖端像素都在 `(0, 0)`，
+//! 因此 [`HOTSPOT`] 为 `(0, 0)`，base（24 高）与 f（27 高）共用同一热点。
 //!
-//! 10 张图的箭头尖端都在像素 `(0,0)`（`docs/55` §3.3 末段），所以
-//! base（24 高）与 f（27 高）**共用同一个热点**，不需要按图区分。
+//! （此前 `docs/55` 误读的 `sub_434410` `0x4344DB add edx,0x18` / `0x4344E6 add eax,0x10`
+//! 是 SLG 悬浮时将 5 行提示精灵摆在鼠标右下方避让光标的偏移，**不是光标热点**。）
 //!
 //! # 谁决定「用哪一组」：**ADV 这里是推断，不是逆向结论**
 //!
@@ -100,14 +102,13 @@ pub const GROUP_COUNT: usize = 5;
 /// 指针图总数 = 组数 × 2 态。
 pub const ART_COUNT: usize = GROUP_COUNT * 2;
 
-/// 热点 `(x, y)`，**相对指针图左上角**（`docs/55` §五）。
+/// 热点 `(x, y)`，**相对指针图左上角**。
 ///
-/// 机器码 `0x4344E6 add eax,0x10`（x + 16）/ `0x4344DB add edx,0x18`（y + 24），
-/// 在 640×480 下 §5.2 那两个缩放常量退化成 1，所以就是这两个数。
-///
-/// ⚠ 不是 `(w/2, h/2)`、不是图像中心。10 张图的 T32 头 `posX/posY` 全是 0，
-/// 资源里**没有**热点信息。
-pub const HOTSPOT: (i32, i32) = (16, 24);
+/// 机器码实证：`Iks2DGrp.dll!CD3DCursor::SetCursorPos`（`0x62081310..0x62081392`）
+/// 直接将 `(pt.x, pt.y)` 传给 `CGTexObj::SetPos(pt.x, pt.y, 1)`，且指针贴图（记录 0 / 记录 1）
+/// 的 T32 头 `pos=(0, 0)`、箭头尖端像素精确位于 `(0, 0)`。
+/// （此前误读的 `sub_434410` `+16/+24` 是 SLG 悬浮提示精灵的右下避让偏移。）
+pub const HOTSPOT: (i32, i32) = (0, 0);
 
 // ---------------------------------------------------------------------------
 // 表
@@ -453,9 +454,9 @@ pub fn hits(p: (f32, f32), rects: &[HotRect]) -> bool {
 pub struct CursorSprite<'a> {
     /// 表里给的文件名（贴图缓存键）
     pub resource: &'a str,
-    /// 左上角 x = 鼠标 x − 16
+    /// 左上角 x = 鼠标 x − HOTSPOT.0
     pub x: f32,
-    /// 左上角 y = 鼠标 y − 24
+    /// 左上角 y = 鼠标 y − HOTSPOT.1
     pub y: f32,
     /// 宽（T32 头）
     pub width: u32,
@@ -467,11 +468,9 @@ pub struct CursorSprite<'a> {
 
 /// 指针左上角 = 鼠标位置 − 热点。
 ///
-/// 原版 `Move(slot, (pt.x + 16) / (W/640), (pt.y + 24 + slot*10) / (H/480))`
-/// （`docs/55` §5.1）。`slot*10` 是「5 个槽不重叠」的排布手段，只属于
-/// 原版那条 sprite 镜像路径（§4.3）；主路径 `CD3DCursor` 在 `(0,0)` 处画一张
-/// 图，按热点偏移即可。我们的鼠标坐标已经是 640×480 设计坐标
-/// （`Viewport::to_game` 换算过），所以那两个缩放常量在这里是 1。
+/// 主路径 `Iks2DGrp.dll!CD3DCursor::SetCursorPos`（`0x62081310..0x62081392`）
+/// 直接将 `(pt.x, pt.y)` 传给 `CGTexObj::SetPos`，而指针贴图箭头尖端位于 `(0, 0)`，
+/// 因此 `HOTSPOT = (0, 0)`。我们的鼠标坐标已经是 640×480 设计坐标（`Viewport::to_game` 换算过）。
 pub fn sprite_pos(mouse: (f32, f32)) -> (f32, f32) {
     (mouse.0 - HOTSPOT.0 as f32, mouse.1 - HOTSPOT.1 as f32)
 }
@@ -530,23 +529,19 @@ mod tests {
 
     // ---------------------------------------------------------- 热点与坐标
 
-    /// 热点必须是 `(16, 24)`：`0x4344E6 add eax,0x10` / `0x4344DB add edx,0x18`。
-    ///
-    /// 这条防的是「顺手改成图像中心」—— 10 张图的 `posX/posY` 全是 0，
-    /// 资源里没有任何东西能推翻这个常量。
+    /// 热点必须是 `(0, 0)`：`CD3DCursor::SetCursorPos`（`0x62081310..0x62081392`）
+    /// 直接将 `(pt.x, pt.y)` 传给 `CGTexObj::SetPos(pt.x, pt.y, 1)`，无偏移，
+    /// 且所有指针贴图的 T32 头 `pos=(0, 0)`、箭头尖端像素精确位于 `(0, 0)`。
     #[test]
-    fn hotspot_is_sixteen_by_twenty_four() {
-        assert_eq!(HOTSPOT, (16, 24));
+    fn hotspot_is_zero_origin() {
+        assert_eq!(HOTSPOT, (0, 0));
     }
 
-    /// 鼠标在 `(200, 100)` 时，图左上角是 `(184, 76)`。
-    ///
-    /// 也就是「箭头尖端（像素 `(0,0)`）落在鼠标上」。
+    /// 鼠标在 `(200, 100)` 时，图左上角就是 `(200, 100)`（箭头尖端像素 `(0, 0)` 落在鼠标上）。
     #[test]
     fn sprite_pos_puts_the_arrow_tip_on_the_mouse() {
-        assert_eq!(sprite_pos((200.0, 100.0)), (184.0, 76.0));
-        // 屏幕左上角：图为负坐标，允许（会被视口裁掉，不该被钳到 0）
-        assert_eq!(sprite_pos((0.0, 0.0)), (-16.0, -24.0));
+        assert_eq!(sprite_pos((200.0, 100.0)), (200.0, 100.0));
+        assert_eq!(sprite_pos((0.0, 0.0)), (0.0, 0.0));
     }
 
     // ------------------------------------------------------------ 状态机
@@ -851,14 +846,14 @@ mod tests {
 
         let base = plan(&table, CursorState::new(), mouse).expect("默认组应有 base 图");
         assert_eq!(base.art, 0);
-        assert_eq!((base.x, base.y), (184.0, 76.0));
+        assert_eq!((base.x, base.y), (200.0, 100.0));
         assert_eq!((base.width, base.height), (38, 24));
 
         let mut hit = CursorState::new();
         hit.set_hover(true);
         let f = plan(&table, hit, mouse).expect("默认组应有 f 图");
         assert_eq!(f.art, 1);
-        assert_eq!((f.x, f.y), (184.0, 76.0), "两态热点必须一致");
+        assert_eq!((f.x, f.y), (200.0, 100.0), "两态热点必须一致");
         assert_eq!((f.width, f.height), (23, 27), "f 图按内容裁紧了");
         assert_ne!(base.resource, f.resource, "两态必须是两张图");
     }

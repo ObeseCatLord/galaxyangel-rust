@@ -515,6 +515,21 @@ fn strip_row_padding(data: &[u8], padded: u32, unpadded: u32, rows: u32) -> Vec<
     out
 }
 
+/// 把交换链读回的 BGRA8 像素就地重排为 PNG 编码器期望的 RGBA8。
+///
+/// Windows DXGI 表面通常使用 `Bgra8Unorm` / `Bgra8UnormSrgb`；若直接把字节交给
+/// PNG 编码器会导致 R/B 通道反转（蓝色偏红/洋红）。非 BGRA8 格式原样保留。
+fn swizzle_bgra_to_rgba_if_needed(format: wgpu::TextureFormat, pixels: &mut [u8]) {
+    if matches!(
+        format,
+        wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+    ) {
+        for px in pixels.chunks_exact_mut(4) {
+            px.swap(0, 2);
+        }
+    }
+}
+
 impl Renderer {
     /// 建立渲染器：surface + adapter + device + 管线。
     ///
@@ -1168,9 +1183,10 @@ impl Renderer {
         self.device.poll(wgpu::Maintain::Wait);
 
         let data = slice.get_mapped_range();
-        let rgba = strip_row_padding(&data, padded, unpadded, h);
+        let mut rgba = strip_row_padding(&data, padded, unpadded, h);
         drop(data);
         readback.unmap();
+        swizzle_bgra_to_rgba_if_needed(format, &mut rgba);
 
         Some(CapturedFrame {
             width: w,
@@ -2752,5 +2768,33 @@ mod tests {
             rgba: vec![0u8; 640 * 480 * 4],
         };
         assert_eq!(frame.rgba.len(), frame.width as usize * frame.height as usize * 4);
+    }
+
+    #[test]
+    fn swizzle_bgra_to_rgba_converts_bgra_formats_and_keeps_rgba() {
+        for fmt in [
+            wgpu::TextureFormat::Bgra8Unorm,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+        ] {
+            // 两像素：[B=10, G=20, R=30, A=255], [B=0, G=128, R=255, A=180]
+            let mut buf = vec![10, 20, 30, 255, 0, 128, 255, 180];
+            swizzle_bgra_to_rgba_if_needed(fmt, &mut buf);
+            assert_eq!(
+                buf,
+                vec![30, 20, 10, 255, 255, 128, 0, 180],
+                "{fmt:?} 必须把 BGRA 交换为 RGBA"
+            );
+        }
+
+        // RGBA8 格式不能二次反转
+        let orig = vec![30, 20, 10, 255, 255, 128, 0, 180];
+        let mut rgba_buf = orig.clone();
+        swizzle_bgra_to_rgba_if_needed(wgpu::TextureFormat::Rgba8UnormSrgb, &mut rgba_buf);
+        assert_eq!(rgba_buf, orig, "Rgba8UnormSrgb 必须原样保留");
+
+        // 空切片不 panic
+        let mut empty = Vec::new();
+        swizzle_bgra_to_rgba_if_needed(wgpu::TextureFormat::Bgra8UnormSrgb, &mut empty);
+        assert!(empty.is_empty());
     }
 }

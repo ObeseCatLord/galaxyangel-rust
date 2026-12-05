@@ -794,6 +794,12 @@ impl AdvDriver {
         self.audio.as_ref().and_then(|a| a.channels.as_ref())
     }
 
+    /// 当前是否有语音正在播放（静音模式 / 未开音频时返回 `false`）。
+    pub fn is_voice_playing(&self) -> bool {
+        self.audio()
+            .is_some_and(crate::audio::adv_audio::ChannelSet::is_voice_playing)
+    }
+
     /// 音频通道（可变）。
     pub fn audio_mut(&mut self) -> Option<&mut crate::audio::adv_audio::ChannelSet> {
         self.audio.as_mut().and_then(|a| a.channels.as_mut())

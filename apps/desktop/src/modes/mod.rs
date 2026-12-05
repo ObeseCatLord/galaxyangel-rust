@@ -107,3 +107,33 @@ pub(crate) fn report_load_error(e: &LoadError, name: &str) {
         LoadError::Chain(_) => eprintln!("加载失败：{e}"),
     }
 }
+
+/// 读取诊断截图目录 `GA_SHOT_DIR`。未设或空白则返回 `None`（玩家路径零开销）。
+///
+/// 被 `adv` 与 `title` 共用，保证两个模式的开关语义完全一致。
+pub(crate) fn shot_dir_from_env() -> Option<std::path::PathBuf> {
+    let dir = std::env::var("GA_SHOT_DIR").ok()?;
+    let trimmed = dir.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(std::path::PathBuf::from(trimmed))
+}
+
+/// 测试期间串行化读写进程级 `GA_SHOT_DIR` / `GA_SHOT_EVERY` 环境变量的锁。
+#[cfg(test)]
+pub(crate) static SHOT_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 把 `rt-gfx` 读回的逻辑分辨率帧存成 `{dir}/{filename}`。
+///
+/// 被 `adv` 与 `title` 共用；`fmt_font::png::write_rgba` 会自动建齐父目录。
+pub(crate) fn save_captured_frame(
+    dir: &std::path::Path,
+    filename: &str,
+    frame: &rt_gfx::CapturedFrame,
+) -> Result<std::path::PathBuf, String> {
+    let path = dir.join(filename);
+    fmt_font::png::write_rgba(&path, &frame.rgba, frame.width, frame.height)
+        .map(|()| path.clone())
+        .map_err(|e| format!("写盘失败 {}：{e}", path.display()))
+}

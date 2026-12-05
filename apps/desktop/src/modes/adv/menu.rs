@@ -119,10 +119,12 @@
 //!    退出菜单时再重建 ADV（VM 状态存在 `0xF268`/`0xF26C`）。
 //!    本移植只有一个 `AdvScene`，所以菜单是**盖在冻结的 ADV 画面上**。
 //!    视觉结果应当接近，但生命周期不同 —— 不要拿它推理原版。
-//! 2. **`pqeff00.prm` 不画。** 那个对象是全屏的（`center=(320,240)`），
-//!    关键帧 alpha 是 `0 → 0x7F → 0x7F → 0x1F → 0`，**很像是原版的压暗遮罩**。
-//!    但 `.prm` 是特效参数不是贴图（`fmt_rat` 的 [`NON_TEXTURE_EXTENSIONS`]
-//!    已列出），它的语义没逆向 —— 所以**不实现**，宁可不压暗也不猜。
+//! 2. **`pqeff00.prm` 半透明黑遮罩（`docs/95` §1.3 已实证）。**
+//!    `pqeff00.prm`（`gadat032.pak`，72 字节）是 `CPRMObj`（magic `"PRM "`、
+//!    `type = 5` `D3DPT_TRIANGLESTRIP`、`verts = 4`、`RECT = (0, 0, 640, 480)`），
+//!    顶点色由 `pqscr00.rat` `obj0` 关键帧 `diffuse` 驱动：入场从 `0x00000000` 渐黑至
+//!    `0x7F000000`（alpha 127），退场淡回 `0x00000000`。
+//!    本模块为它上传 1×1 纯黑贴图并以 `640×480` 交由 `plan_frame` 插值绘制。
 //! 3. **选中态没有视觉。** `pqscr00.rat` 里五个按钮的贴图与关键帧完全同构，
 //!    `.rat` 内没有光标对象、没有高亮层。原版靠什么表现当前选中（改 `diffuse`
 //!    还是另画一张）**未逆向**，所以这里只打印、不改画面 —— 与
@@ -232,6 +234,23 @@ pub(super) enum MenuEvent {
 // 已加载的菜单场景（要 GPU）
 // ---------------------------------------------------------------------------
 
+/// `Iks2DGrp!0x62094AAA` 单次 `Update` 最多步进 3 帧（`cmp edi, 3`）。
+const MAX_STEPS_PER_TICK: u32 = 3;
+
+/// `pqeff00.prm` 4 顶点全屏纯黑遮罩（`docs/95` §1.3）。
+const MENU_MASK_PRM: &str = "pqeff00.prm";
+
+/// 菜单动画阶段（`docs/95` §1.3：`SetEffect(1)` 入场 → 停驻 → `SetEffect(2)` 退场）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuPhase {
+    /// 入场动画 `t = 0..=enter_end`（`pqscr00.rat` 为 `0..=11`）。动画期间按钮不可点。
+    Entering,
+    /// 入场完成，停驻在 `enter_end`（`11`），响应鼠标与键盘确认。
+    Ready,
+    /// 退场动画 `t = enter_end..=exit_end`（`11..=23`），播完自动关闭菜单（防重入）。
+    Exiting,
+}
+
 /// 已加载好、贴图已在 GPU 上的菜单 `.rat`。
 struct MenuScene {
     /// 描述表
@@ -240,10 +259,14 @@ struct MenuScene {
     table: TextureTable,
     /// 与 [`collect_textures`] 同下标：GPU 句柄
     ids: Vec<Option<rt_gfx::TextureId>>,
-    /// 每秒毫秒（`rat.millis_per_frame`），0 时按 16 兜底
+    /// 每帧毫秒（`rat.millis_per_frame`），0 时按 16 兜底
     ms_per_frame: u32,
-    /// 入场动画停在哪个 tick（[`rest_tick`] 算出来的）
-    rest: u32,
+    /// 入场动画停驻 tick（`rat.fade_in` = 11，0 时兜底 [`rest_tick`]）
+    enter_end: u32,
+    /// 退场动画结束 tick（`rat.end_tick()` = 23）
+    exit_end: u32,
+    /// 当前播放阶段（入场 / 停驻 / 退场）
+    phase: MenuPhase,
     /// 当前 tick
     tick: u32,
     /// 毫秒累加余数 —— 与 `.rat` 的 `CGRatObj +0xA8` 同一套算法
@@ -254,22 +277,43 @@ struct MenuScene {
 }
 
 impl MenuScene {
-    /// 推进 `dt` 秒。到 [`Self::rest`] 封顶 —— 入场动画只播一次然后定格。
-    fn advance(&mut self, dt: f32) {
-        if self.tick >= self.rest {
-            return;
+    /// 推进 `dt` 秒。返回 `true` 表示退场动画刚播完，宿主应关闭菜单。
+    fn advance(&mut self, dt: f32) -> bool {
+        if self.phase == MenuPhase::Ready {
+            return false;
         }
         self.remainder_ms += (dt.max(0.0) * 1000.0) as u32;
-        let mut steps = self.remainder_ms / self.ms_per_frame;
+        let steps = (self.remainder_ms / self.ms_per_frame).min(MAX_STEPS_PER_TICK);
         self.remainder_ms %= self.ms_per_frame;
         if steps == 0 {
+            return false;
+        }
+        match self.phase {
+            MenuPhase::Entering => {
+                self.tick = (self.tick + steps).min(self.enter_end);
+                if self.tick >= self.enter_end {
+                    self.phase = MenuPhase::Ready;
+                }
+                false
+            }
+            MenuPhase::Ready => false,
+            MenuPhase::Exiting => {
+                self.tick = (self.tick + steps).min(self.exit_end);
+                self.tick >= self.exit_end
+            }
+        }
+    }
+
+    /// 触发退场动画（`SetEffect(2)`：`0x620947C2` 直接跳至 `fade_in` 并向 `fade_out` 推进）。
+    ///
+    /// 防重入：已在退场时不重置位置（对应 `sub_412D20` `0x02000000`）。
+    fn start_exit(&mut self) {
+        if self.phase == MenuPhase::Exiting {
             return;
         }
-        let left = self.rest - self.tick;
-        if steps > left {
-            steps = left;
-        }
-        self.tick += steps;
+        self.phase = MenuPhase::Exiting;
+        self.tick = self.enter_end;
+        self.remainder_ms = 0;
     }
 
     /// 这一帧要画的精灵。
@@ -497,10 +541,15 @@ impl Menu {
         true
     }
 
-    /// 推进入场动画。
+    /// 推进菜单入场/退场动画；退场播完时自动关菜单恢复 ADV。
     pub(super) fn tick(&mut self, dt: f32) {
-        if let Some(scene) = self.scene.as_mut() {
-            scene.advance(dt);
+        let exit_done = match self.scene.as_mut() {
+            Some(scene) => scene.advance(dt),
+            None => false,
+        };
+        if exit_done {
+            println!("  [菜单] 退场动画完成（t={}/{})，恢复 ADV", self.scene.as_ref().map_or(0, |s| s.tick), self.scene.as_ref().map_or(0, |s| s.exit_end));
+            self.close();
         }
     }
 
@@ -518,8 +567,13 @@ impl Menu {
     /// 菜单开着时**所有**事件都归这里，不再往下传给 ADV ——
     /// 原版此刻 ADV 场景已经不存在了，任何穿透都是无意义的。
     pub(super) fn handle(&mut self, event: InputEvent) -> MenuEvent {
-        // 还没加载完（GPU 那一帧还没到）：吞掉事件，什么都不做
-        if self.scene.is_none() {
+        // 还没加载完（GPU 那一帧还没到），或正在播退场动画（防重入）：吞掉事件
+        if self.scene.is_none()
+            || self
+                .scene
+                .as_ref()
+                .is_some_and(|s| s.phase == MenuPhase::Exiting)
+        {
             return MenuEvent::Ignored;
         }
         match event {
@@ -545,23 +599,33 @@ impl Menu {
                 MenuEvent::Ignored
             }
             // 鼠标点击：**必须命中按钮**才执行，点空白处什么也不做。
-            //
-            // 原版同理：`sub_412D60` 收到的是「哪个对象被点了」，
-            // 引擎已经做完命中测试，点背景不会发 `0x4845`。
-            InputEvent::Click { x, y } => match self.scene.as_mut().and_then(|s| s.click(x, y)) {
-                Some(id) => {
-                    // 点中的按钮顺便成为选中项（下次按回车从这里继续）
-                    if let Some(idx) = self.buttons.iter().position(|(b, _)| *b == id) {
-                        self.selected = idx;
-                    }
-                    self.confirm()
+            // `SetEffect(1)` 入场动画期间禁用鼠标点击（`docs/95` §1.3 `sub_62092F60(0)`）。
+            InputEvent::Click { x, y } => {
+                let Some(scene) = self.scene.as_mut() else {
+                    return MenuEvent::Ignored;
+                };
+                if scene.phase == MenuPhase::Entering {
+                    return MenuEvent::Ignored;
                 }
-                None => MenuEvent::Ignored,
-            },
-            // 菜单里的 Esc = 关闭菜单（`sub_412D20`，见模块文档）
+                match scene.click(x, y) {
+                    Some(id) => {
+                        // 点中的按钮顺便成为选中项（下次按回车从这里继续）
+                        if let Some(idx) = self.buttons.iter().position(|(b, _)| *b == id) {
+                            self.selected = idx;
+                        }
+                        self.confirm()
+                    }
+                    None => MenuEvent::Ignored,
+                }
+            }
+            // 菜单里的 Esc = 先播退场动画再关闭菜单（`docs/95` §1.4 `sub_412D20`）
             InputEvent::Cancel => {
-                println!("  [菜单] Esc → 关闭菜单（原版 `sub_412D20`）");
-                self.close();
+                println!("  [菜单] Esc → 开始退场动画（t=11..23，原版 `sub_412D20`）");
+                if let Some(scene) = self.scene.as_mut() {
+                    scene.start_exit();
+                } else {
+                    self.close();
+                }
                 MenuEvent::Close
             }
             // 其余事件菜单不认 —— 原版菜单场景的消息处理（`sub_412D60`）
@@ -600,8 +664,12 @@ impl Menu {
         println!("  [菜单] 确定 buttonID {id} → {}", action.label());
         match action.target() {
             None => {
-                println!("         原版：`state = 5` 退出菜单场景，回 ADV（`0x412DE7`）");
-                self.close();
+                println!("         原版：95 触发 SetEffect(2) 退场动画，结束后 `state = 5` 回 ADV（`0x412DE7`）");
+                if let Some(scene) = self.scene.as_mut() {
+                    scene.start_exit();
+                } else {
+                    self.close();
+                }
                 MenuEvent::Close
             }
             Some(kind) => {
@@ -672,6 +740,13 @@ fn load_menu(
     let mut table = TextureTable::with_capacity(names.len());
     let mut ids = Vec::with_capacity(names.len());
     for name in &names {
+        if name.eq_ignore_ascii_case(MENU_MASK_PRM) {
+            if let Some((w, h, id)) = load_prm_mask(assets, renderer, name) {
+                table.insert(name, w, h);
+                ids.push(Some(id));
+                continue;
+            }
+        }
         match load_texture(assets, renderer, name) {
             Ok(Some((w, h, id))) => {
                 table.insert(name, w, h);
@@ -700,8 +775,17 @@ fn load_menu(
     button_mgr.set_exclusive_mode(true);
     button_mgr.set_focus();
 
+    let enter_end = if rat.fade_in > 0 {
+        u32::from(rat.fade_in)
+    } else {
+        rest_tick(&rat, &table)
+    };
+    let exit_end = rat.end_tick().max(enter_end);
+
     let scene = MenuScene {
-        rest: rest_tick(&rat, &table),
+        enter_end,
+        exit_end,
+        phase: MenuPhase::Entering,
         ms_per_frame: rat.millis_per_frame().unwrap_or(16).max(1),
         tick: 0,
         remainder_ms: 0,
@@ -711,6 +795,26 @@ fn load_menu(
         button_mgr,
     };
     Ok((scene, buttons))
+}
+
+/// 解析 `pqeff00.prm`（`CPRMObj` `"PRM "` 640×480 全屏黑色遮罩，见 `docs/95` §1.3）
+/// 并上传 1×1 纯黑纹理交由 `plan_frame` 插值驱动 alpha。
+fn load_prm_mask(
+    assets: &Assets,
+    renderer: &mut Renderer,
+    name: &str,
+) -> Option<(u32, u32, rt_gfx::TextureId)> {
+    let bytes = assets.read_path(name).ok()?;
+    if !bytes.starts_with(b"PRM ") {
+        return None;
+    }
+    let black = fmt_image::Surface {
+        width: 1,
+        height: 1,
+        pixels: vec![0, 0, 0, 255],
+    };
+    let id = renderer.upload(&black);
+    Some((rt_gfx::SCREEN_WIDTH, rt_gfx::SCREEN_HEIGHT, id))
 }
 
 /// 按名字取一张贴图、解码、上传。`Ok(None)` = 本来就不是贴图（不是错误）。
@@ -862,11 +966,13 @@ mod tests {
         button_mgr.set_exclusive_mode(true);
         button_mgr.set_focus();
         MenuScene {
+            exit_end: rat.end_tick().max(rest),
+            enter_end: rest,
+            phase: MenuPhase::Ready,
             rat,
             table,
             ids,
             ms_per_frame: 16,
-            rest,
             tick: rest,
             remainder_ms: 0,
             button_mgr,
@@ -1092,5 +1198,145 @@ mod tests {
         assert_eq!(scene.click(cx, cy), Some(95));
         assert_eq!(scene.on_pointer_move(0.0, 0.0), None);
         assert_eq!(scene.click(0.0, 0.0), None);
+    }
+
+    #[test]
+    fn menu_enter_exit_animation_and_pqeff00_mask_alpha() {
+        let Some(assets) = real_assets() else {
+            return;
+        };
+        let mut scene = scene_without_gpu(&assets, 0);
+        // 真实 pqscr00.rat: fade_in = 11, fade_out = 23, fps = 60 -> 16 ms/frame
+        assert_eq!(scene.rat.fade_in, 11);
+        assert_eq!(scene.rat.end_tick(), 23);
+        scene.enter_end = u32::from(scene.rat.fade_in);
+        scene.exit_end = scene.rat.end_tick();
+        scene.phase = MenuPhase::Entering;
+        // 给 pqeff00.prm 填入 640x480 模拟 load_prm_mask 后的几何表
+        scene.table.insert(MENU_MASK_PRM, 640, 480);
+
+        // t=0 时遮罩 alpha=0（全透明），按钮 stretch=(150,0) 不可见
+        let plan0 = plan_frame(&scene.rat, scene.tick, &scene.table);
+        assert_eq!(plan0.quads[0].alpha, 0);
+
+        // 推进入场动画到 t=11（每步上限 3 帧 → 需要多帧）
+        for _ in 0..10 {
+            assert!(!scene.advance(0.05));
+        }
+        assert_eq!(scene.tick, 11);
+        assert_eq!(scene.phase, MenuPhase::Ready);
+
+        // t=11 时 pqeff00.prm 遮罩 640x480 alpha=127，按钮 100% 展开
+        let plan11 = plan_frame(&scene.rat, scene.tick, &scene.table);
+        assert_eq!(plan11.quads[0].dest, rt_rat_scene::Rect::new(0, 0, 640, 480));
+        assert_eq!(plan11.quads[0].alpha, 127);
+
+        // 触发退场：从 t=11 开始，防重入
+        scene.start_exit();
+        assert_eq!(scene.phase, MenuPhase::Exiting);
+        assert_eq!(scene.tick, 11);
+        // 再次调用 start_exit 不会重置 tick
+        assert!(!scene.advance(0.032));
+        let mid_tick = scene.tick;
+        assert!(mid_tick > 11 && mid_tick < 23);
+        scene.start_exit();
+        assert_eq!(scene.tick, mid_tick);
+
+        // 推进到 t=23 完成退场并通知关闭菜单
+        let mut closed = false;
+        for _ in 0..10 {
+            if scene.advance(0.05) {
+                closed = true;
+                break;
+            }
+        }
+        assert!(closed, "退场到 fade_out=23 时必须通知关闭菜单");
+        assert_eq!(scene.tick, 23);
+        let plan23 = plan_frame(&scene.rat, scene.tick, &scene.table);
+        assert_eq!(plan23.quads[0].alpha, 0, "退场结束遮罩应淡回 0");
+    }
+
+    #[test]
+    fn menu_phase_enter_exit_and_click_gating() {
+        // 纯内存合成 1 按钮 RAT（fade_in=11, fade_out=23, fps=60），不依赖 D:\ga
+        let mut b = Vec::new();
+        b.extend_from_slice(b"RAT ");
+        b.extend_from_slice(&60u16.to_le_bytes()); // fps
+        b.extend_from_slice(&0u16.to_le_bytes());
+        b.extend_from_slice(&25u32.to_le_bytes()); // frame
+        b.extend_from_slice(&11u16.to_le_bytes()); // fade_in
+        b.extend_from_slice(&23u16.to_le_bytes()); // fade_out
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&1u32.to_le_bytes()); // 1 object
+        let mut rec = [0u8; 32];
+        rec[..9].copy_from_slice(b"pqbtn.t32");
+        b.extend_from_slice(&rec);
+        b.extend_from_slice(&(-1i32).to_le_bytes());
+        b.extend_from_slice(&(-1i32).to_le_bytes());
+        b.extend_from_slice(&0x3000u32.to_le_bytes());
+        b.extend_from_slice(&95i32.to_le_bytes()); // buttonID = 95 (Close)
+        b.extend_from_slice(&0i32.to_le_bytes());
+        b.extend_from_slice(&0i32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes()); // owner
+        b.extend_from_slice(&1u32.to_le_bytes()); // keyCount
+        let mut key = [0u8; 40];
+        key[4..8].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // diffuse
+        key[20..24].copy_from_slice(&100i32.to_le_bytes()); // stretchX
+        key[24..28].copy_from_slice(&100i32.to_le_bytes()); // stretchY
+        key[32..36].copy_from_slice(&200i32.to_le_bytes()); // ptX
+        key[36..40].copy_from_slice(&200i32.to_le_bytes()); // ptY
+        b.extend_from_slice(&key);
+
+        let rat = fmt_rat::Rat::parse(&b).expect("合成 RAT 必须合法");
+        let mut table = TextureTable::new();
+        table.insert("pqbtn.t32", 100, 40);
+        let mut button_mgr = RatButtonManager::from_rat_filtered(&rat, |o| o.button_id == 95);
+        button_mgr.set_exclusive_mode(true);
+        button_mgr.set_focus();
+
+        let scene = MenuScene {
+            enter_end: 11,
+            exit_end: 23,
+            phase: MenuPhase::Entering,
+            ms_per_frame: 16,
+            tick: 0,
+            remainder_ms: 0,
+            rat,
+            table,
+            ids: vec![None],
+            button_mgr,
+        };
+        let mut menu = Menu {
+            open: true,
+            pending_open: false,
+            scene: Some(scene),
+            buttons: vec![(95, MenuAction::Close)],
+            selected: 0,
+        };
+
+        // 入场期间（tick < 11）点击按钮应被屏蔽（SetEffect(1) 禁用点击）
+        assert_eq!(menu.handle(InputEvent::Click { x: 250.0, y: 220.0 }), MenuEvent::Ignored);
+        assert!(menu.is_open());
+
+        // 推进入场到 Ready（11 帧 × 16ms = 176ms，分步喂入）
+        for _ in 0..4 {
+            menu.tick(0.05);
+        }
+        assert_eq!(menu.scene.as_ref().unwrap().phase, MenuPhase::Ready);
+        assert_eq!(menu.scene.as_ref().unwrap().tick, 11);
+
+        // Ready 后点 95 按钮：触发退场而非立刻关闭，is_open() 仍为 true
+        assert_eq!(menu.handle(InputEvent::Click { x: 250.0, y: 220.0 }), MenuEvent::Close);
+        assert!(menu.is_open(), "退场期间菜单必须保持打开以便播放 11..23 动画");
+        assert_eq!(menu.scene.as_ref().unwrap().phase, MenuPhase::Exiting);
+
+        // 退场期间再按 Esc 应防重入（忽略）
+        assert_eq!(menu.handle(InputEvent::Cancel), MenuEvent::Ignored);
+
+        // 推进约 192ms 完成退场动画，menu 自动关闭
+        for _ in 0..4 {
+            menu.tick(0.05);
+        }
+        assert!(!menu.is_open(), "退场到达 t=23 后必须关闭菜单");
     }
 }

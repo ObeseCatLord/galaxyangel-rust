@@ -398,14 +398,17 @@ pub(crate) fn windowed_adv(script: Option<&str>, mode: GameMode) -> ExitCode {
     }
     println!("脚本 hash: {hash:08X}，场景数 {}", driver.scene_ids().len());
 
-    // 2) 先跑一句，把首屏台词拿到手
-    match driver.advance() {
-        Ok(adv) => println!("首屏：{adv:?}"),
+    // 2) 先跑一句，把首屏台词（或首屏过渡/停顿）拿到手
+    let initial_adv = match driver.advance() {
+        Ok(adv) => {
+            println!("首屏：{adv:?}");
+            adv
+        }
         Err(e) => {
             eprintln!("推进失败：{e}");
             return ExitCode::FAILURE;
         }
-    }
+    };
     let st = driver.state();
     // 标签写「小头像」而不是「立绘」：驱动里的 `face_id` 是 `\Face` 的 arg1，
     // 语义是 **MINIFACE 号**（`docs/33` §3.3），不是框外的大立绘号
@@ -549,6 +552,7 @@ pub(crate) fn windowed_adv(script: Option<&str>, mode: GameMode) -> ExitCode {
         report,
         font,
         driver,
+        initial_adv,
         speakers,
         assets,
         bg_table,
@@ -612,6 +616,7 @@ pub(crate) fn windowed_adv(script: Option<&str>, mode: GameMode) -> ExitCode {
                 report,
                 font,
                 driver,
+                initial_adv,
                 speakers,
                 assets,
                 bg_table,
@@ -710,62 +715,22 @@ pub(crate) fn windowed_adv(script: Option<&str>, mode: GameMode) -> ExitCode {
                 table
             };
 
-            let mut scene = AdvScene {
+            let mut scene = AdvScene::new(
                 layout,
-                game_mode: mode,
-                ui_visible: true,
-                auto_mode: false,
-                wheel_last_dir: None,
-                menu_open: false,
-                menu: menu::Menu::new(),
-                cursor_table,
-                cursor_state: cursor::CursorState::new(),
-                mouse_pos: None,
-                cursor_tex: std::collections::HashMap::new(),
+                mode,
                 font,
                 driver,
                 speakers,
-                typing: Typewriter::new(TypeSpeed::Normal),
-                text_tex: None,
-                text_cache_key: None,
-                choice_cache_key: None,
-                ui_end: 0,
-                pending_page: true,
                 assets,
                 bg_table,
-                bg_tex: None,
-                bg_shown: None,
                 face_table,
-                faces: face::MinifaceCache::new(),
-                face_tex: None,
-                face_layer: face::FaceLayer::new(),
                 place_table,
-                place_tex: None,
-                place_shown: None,
-                place_pos: None,
-                portraits: portrait::PortraitCache::new(),
-                portrait_tex: [None; portrait::SLOT_COUNT],
-                portrait_layer: portrait::PortraitLayer::new(),
-                portrait_pos: [None; portrait::SLOT_COUNT],
-                choice: None,
-                choice_dirty: false,
-                choice_tex: std::collections::HashMap::new(),
-                button_tex: std::collections::HashMap::new(),
                 rat_layer,
                 buttons,
-                effects: effects::Effects::new(),
-                overlay_tex: [None; 8],
-                transition_left: 0.0,
-                transition_pending: false,
-                wait_left: 0.0,
-                exit_handle: exit_for_scene.clone(),
-                state_ended: false,
-                shot: ShotConfig::from_env(),
-                shots_taken: 0,
-                shot_last_page: u32::MAX,
-                pages_shown: 0,
-            };
-            scene.begin_page();
+                cursor_table,
+                exit_for_scene.clone(),
+                initial_adv,
+            );
             let sprites = scene.sprites(renderer);
             *ready_shared.borrow_mut() = Some(scene);
             sprites
@@ -787,35 +752,26 @@ pub(crate) fn windowed_adv(script: Option<&str>, mode: GameMode) -> ExitCode {
             match slot.as_mut() {
                 Some(scene) => {
                     scene.tick(dt);
-                    // 每帧末尾决定「下一轮还要不要逐帧跑」。
-                    //
-                    // # 为什么挂在 `on_frame` 而不是 `on_input`
-                    //
-                    // 这个判据描述的是「**时间**还会不会让画面变」——
-                    // 打字机进度、淡变 alpha、`.rat` 动画帧、`\Wait` 倒计时，
-                    // 全都是 `tick(dt)` 推进的。所以必须在 `tick` **之后**、
-                    // 用这一帧刚算出的状态来决定下一轮。
-                    //
-                    // ❗ 顺序很重要：先 `tick` 再算 `busy`。
-                    // 反过来会用**上一帧**的状态决定这一帧，动画会晚一帧停/起。
-                    //
-                    // 关掉之后事件循环进 `Wait`，不再空转；下一次窗口事件
-                    // （按键/鼠标/重绘请求）会唤醒它，`on_input` 照常跑，
-                    // 随后 `dispatch()` 的 `request_redraw()` 保证画面至少重绘一次。
-                    anim.set(scene.busy());
                     // 诊断截图（只在设了 `GA_SHOT_DIR` 时生效）。
                     //
-                    // # 为什么这两句在 `scene.sprites(renderer)` 之前 / 之后
+                    // # 为什么这两句在 `scene.sprites(renderer)` 之前 / 之后，
+                    //   且 `anim.set(scene.busy())` 必须放在**最后**
                     //
-                    // `maybe_request_shot` 只**打标志**，真正的读回在
-                    // `end_frame` 内部、本帧顶点已经攒好之后 —— 所以它必须在
+                    // `maybe_request_shot` 只**打标志**（同时把 `shot_pending` 置 `true`），
+                    // 真正的读回在 `end_frame` 内部、本帧顶点已经攒好之后 —— 所以它必须在
                     // `sprites()` **之前**调，否则这一帧的绘制还没产生。
                     //
                     // `flush_shot` 取的是**上一帧**已读回的结果（`end_frame`
-                    // 结束时才可用），所以放在 `sprites()` 之后、且不影响本帧。
+                    // 结束时才可用），取走写盘后把 `shot_pending` 清回 `false`。
+                    //
+                    // ❗ 顺序很重要：`tick` → `maybe_request_shot` → `sprites` → `flush_shot` → `anim.set(scene.busy())`。
+                    // 若 `anim.set(scene.busy())` 放在 `maybe_request_shot` 之前，打完第 1 页那一帧
+                    // 刚请求截屏时 `shot_pending` 还是 `false`，`busy()` 会立刻变 `false` 并停帧，
+                    // 导致没有下一帧去调 `flush_shot` 把 PNG 写到磁盘。
                     let _ = scene.maybe_request_shot(renderer);
                     let sprites = scene.sprites(renderer);
                     scene.flush_shot(renderer);
+                    anim.set(scene.busy());
                     sprites
                 }
                 None => Vec::new(),
@@ -1004,6 +960,39 @@ fn exit_target_hint(n: u8) -> &'static str {
     }
 }
 
+/// 自动播页翻页等待速度档位（`docs/95` §3.2：`[GameData+0x04]`）。
+///
+/// 原版 `0x00424DC6..0x00424DDE` 映射与 Config 表 `0x004D39F8`：
+/// * `0` → `300 ms`
+/// * `1`（默认）→ `1500 ms`
+/// * `2` → `2500 ms`
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[allow(dead_code)]
+enum AutoSpeed {
+    Fast,
+    #[default]
+    Normal,
+    Slow,
+}
+
+impl AutoSpeed {
+    const fn delay_ms(self) -> f32 {
+        match self {
+            Self::Fast => 300.0,
+            Self::Normal => 1500.0,
+            Self::Slow => 2500.0,
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Fast => "快 (300ms)",
+            Self::Normal => "标准 (1500ms)",
+            Self::Slow => "慢 (2500ms)",
+        }
+    }
+}
+
 /// ADV 场景的运行时状态：UI 布局 + 驱动 + 打字机。
 ///
 /// 放在一个结构体里，是因为 `on_ready` / `on_input` / `on_frame` 三个闭包
@@ -1033,6 +1022,10 @@ struct AdvScene {
     /// （`0x423C4A call 0x426540(0)`）。**注意两处调的是同一个函数，
     /// 只是参数不同** —— 所以自动模式只能有一个开关，不能拆成两份状态。
     auto_mode: bool,
+    /// 自动播页等待速度档（默认 `Normal = 1500ms`，见 [`AutoSpeed`]）。
+    auto_speed: AutoSpeed,
+    /// 自动播页翻页倒计时（毫秒）。`Some(ms)` 表示正在倒计时，`None` 表示未启动或已取消。
+    auto_left_ms: Option<f32>,
     /// 上一次滚轮方向（`+1`/`-1`），只用于**节流日志**。
     ///
     /// 滚轮一格会连发好几条 `Wheel`，无条件打会把日志刷满。
@@ -1404,6 +1397,9 @@ struct AdvScene {
     /// 这一类一次性验证。环境变量对玩家隐形、对排查者够用，也不用动发布路径的
     /// 参数校验（`cli.rs` 里每加一个开关都要配测试）。
     shot: Option<ShotConfig>,
+    /// 已向 `renderer` 请求截屏、正等待下一帧 `flush_shot` 落盘。
+    /// 未开 `GA_SHOT_DIR` 时恒为 `false`。
+    shot_pending: bool,
     /// 已经存了多少张（用于 `adv_NNN.png` 的编号与「每 N 页一张」的判据）。
     shots_taken: u32,
     /// 上一次截图时 `pages_shown` 的值 —— 用来判断「这确实是新的一页」。
@@ -1437,10 +1433,7 @@ impl ShotConfig {
     /// 解析失败时**打印原因并关闭**，不静默：一个写错的 `GA_SHOT_EVERY`
     /// 会让「怎么一张图都没有」变成查不出的问题。
     fn from_env() -> Option<Self> {
-        let dir = std::env::var("GA_SHOT_DIR").ok()?;
-        if dir.trim().is_empty() {
-            return None;
-        }
+        let dir = crate::modes::shot_dir_from_env()?; // 开关环境变量：GA_SHOT_DIR
         let every = match std::env::var("GA_SHOT_EVERY") {
             Ok(raw) => match raw.trim().parse::<u32>() {
                 Ok(n) => n,
@@ -1451,10 +1444,7 @@ impl ShotConfig {
             },
             Err(_) => 1,
         };
-        Some(Self {
-            dir: std::path::PathBuf::from(dir),
-            every,
-        })
+        Some(Self { dir, every })
     }
 }
 
@@ -1522,6 +1512,98 @@ fn adv_button_visibility(
 }
 
 impl AdvScene {
+    /// 构造 `AdvScene` 并把首屏 `Advance` 喂入状态机。
+    ///
+    /// # 为什么不在构造后无条件调 `begin_page()`
+    ///
+    /// `0110.scn` / `9360.scn` 等脚本开局第一条就是 `\gFade` / `\SceneChg` 淡变
+    /// （`Advance::Transition { ms }`）或 `\Wait`（`Advance::Wait { ms }`）。
+    /// 若构造时把 `transition_left` / `transition_pending` / `wait_left` 写死成 0
+    /// 并直接 `begin_page()`，首屏不会倒计时推进，而是卡在黑屏/空过渡帧上等玩家多按回车。
+    ///
+    /// 这里初始把 `pending_page` 置 `false` 再调 [`Self::apply_advance`]：
+    /// * 首屏是 `NextLine` → 照常 `begin_page()`（`pages_shown = 1`）；
+    /// * 首屏是 `Transition` / `Wait` → 进入倒计时，待 `tick()` 归零后自动推进到第 1 句真实台词，
+    ///   且过渡期间 `typing` 保持 `Idle`（`maybe_request_shot` 不会误抢空过渡帧截图）。
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        layout: ui_layout::UiLayout,
+        game_mode: GameMode,
+        font: Option<fmt_font::SystemFont>,
+        driver: adv_driver::AdvDriver,
+        speakers: Option<SpeakerNames>,
+        assets: Option<assets_source::Assets>,
+        bg_table: Option<bg::BgTable>,
+        face_table: Option<face::FaceTable>,
+        place_table: Option<place::PlaceTable>,
+        rat_layer: rat_layer::RatLayer,
+        buttons: Option<ui_buttons::ButtonSet>,
+        cursor_table: Option<cursor::CursorTable>,
+        exit_handle: rt_gfx::window::ExitHandle,
+        initial_adv: adv_driver::Advance,
+    ) -> Self {
+        let mut scene = Self {
+            layout,
+            game_mode,
+            ui_visible: true,
+            auto_mode: false,
+            auto_speed: AutoSpeed::Normal,
+            auto_left_ms: None,
+            wheel_last_dir: None,
+            menu_open: false,
+            menu: menu::Menu::new(),
+            cursor_table,
+            cursor_state: cursor::CursorState::new(),
+            mouse_pos: None,
+            cursor_tex: std::collections::HashMap::new(),
+            font,
+            driver,
+            speakers,
+            typing: Typewriter::new(TypeSpeed::Normal),
+            text_tex: None,
+            text_cache_key: None,
+            choice_cache_key: None,
+            ui_end: 0,
+            pending_page: false,
+            assets,
+            bg_table,
+            bg_tex: None,
+            bg_shown: None,
+            face_table,
+            faces: face::MinifaceCache::new(),
+            face_tex: None,
+            face_layer: face::FaceLayer::new(),
+            place_table,
+            place_tex: None,
+            place_shown: None,
+            place_pos: None,
+            portraits: portrait::PortraitCache::new(),
+            portrait_tex: [None; portrait::SLOT_COUNT],
+            portrait_layer: portrait::PortraitLayer::new(),
+            portrait_pos: [None; portrait::SLOT_COUNT],
+            choice: None,
+            choice_dirty: false,
+            choice_tex: std::collections::HashMap::new(),
+            button_tex: std::collections::HashMap::new(),
+            rat_layer,
+            buttons,
+            effects: effects::Effects::new(),
+            overlay_tex: [None; 8],
+            transition_left: 0.0,
+            transition_pending: false,
+            wait_left: 0.0,
+            exit_handle,
+            state_ended: false,
+            shot: ShotConfig::from_env(),
+            shot_pending: false,
+            shots_taken: 0,
+            shot_last_page: u32::MAX,
+            pages_shown: 0,
+        };
+        scene.apply_advance(initial_adv);
+        scene
+    }
+
     /// 当前帧应显示的 A/B/C 按钮组（渲染、点击、热点共用同一判据）。
     fn button_visibility(&self) -> ui_buttons::Visible {
         let st = self.driver.state();
@@ -1605,6 +1687,7 @@ impl AdvScene {
             return false;
         }
         self.shot_last_page = self.pages_shown;
+        self.shot_pending = true;
         renderer.request_capture();
         true
     }
@@ -1619,13 +1702,11 @@ impl AdvScene {
         let Some(frame) = renderer.take_capture() else {
             return;
         };
+        self.shot_pending = false;
         self.shots_taken = self.shots_taken.saturating_add(1);
-        let path = cfg.dir.join(format!(
-            "adv_{:03}.png",
-            self.shots_taken
-        ));
-        match fmt_font::png::write_rgba(&path, &frame.rgba, frame.width, frame.height) {
-            Ok(()) => {
+        let filename = format!("adv_{:03}.png", self.shots_taken);
+        match crate::modes::save_captured_frame(&cfg.dir, &filename, &frame) {
+            Ok(path) => {
                 // 打一行「存了哪张、多大、这一屏是什么」——
                 // 光看文件名看不出内容，日志里带上台词才便于回查。
                 let first = self
@@ -1644,7 +1725,7 @@ impl AdvScene {
                     truncate_for_log(first, 40)
                 );
             }
-            Err(e) => println!("  [截图] 写盘失败 {}：{e}", path.display()),
+            Err(e) => println!("  [截图] {e}"),
         }
     }
 
@@ -1677,6 +1758,8 @@ impl AdvScene {
         // 玩家会看到一段自己没读过的台词被"跳"过去。
         if self.menu.is_open() {
             self.menu.tick(dt);
+            self.menu_open = self.menu.is_open();
+            self.auto_left_ms = None;
             return;
         }
         if self.pending_page {
@@ -1746,6 +1829,53 @@ impl AdvScene {
                 self.advance();
             }
         }
+
+        // 自动播页计时器（`docs/95` §3.2）。
+        self.tick_auto_advance(dt);
+    }
+
+    /// 判断当前帧是否满足启动/递减自动播页倒计时的全部条件（`docs/95` §3.2）。
+    fn can_auto_advance_with_voice(&self, voice_playing: bool) -> bool {
+        !self.state_ended
+            && self.auto_mode
+            && self.ui_visible
+            && !self.menu.is_open()
+            && self.choice.is_none()
+            && !self.transition_pending
+            && self.wait_left <= 0.0
+            && self.typing.is_page_done()
+            && !voice_playing
+    }
+
+    /// 推进自动播页计时器（`voice_playing` 显式传入以便纯逻辑单测覆盖语音等待门控）。
+    fn tick_auto_advance_with_voice(&mut self, dt: f32, voice_playing: bool) {
+        if !self.can_auto_advance_with_voice(voice_playing) {
+            self.auto_left_ms = None;
+            return;
+        }
+        let remaining = self.auto_left_ms.unwrap_or_else(|| self.auto_speed.delay_ms());
+        let (left, done) = tick_countdown(remaining, dt);
+        if done {
+            self.auto_left_ms = None;
+            self.advance();
+        } else {
+            self.auto_left_ms = Some(left);
+        }
+    }
+
+    /// 推进自动播页计时器，接入当前语音通道播放状态（`sub_424D4A -> sub_422230`）。
+    fn tick_auto_advance(&mut self, dt: f32) {
+        let voice_playing = self.driver.is_voice_playing();
+        self.tick_auto_advance_with_voice(dt, voice_playing);
+    }
+
+    /// 自动播页计时器或等待语音播完期间需要保持逐帧循环，避免帧循环在计时启动前休眠。
+    fn auto_busy(&self) -> bool {
+        self.auto_left_ms.is_some()
+            || (self.auto_mode
+                && self.ui_visible
+                && !self.menu.is_open()
+                && self.choice.is_none())
     }
 
     /// 处理一个输入事件。
@@ -1759,10 +1889,10 @@ impl AdvScene {
         // 没有这行日志时，只能靠反复改代码 + 截图猜，而截图相同既可能是
         // 「事件没到」也可能是「到了但没生效」。这行日志把两种情形分开。
         //
-        // 只对「非常规」事件打，避免按住方向键时刷屏。
+        // 只对「非常规」事件打，避免按住方向键或高频移动鼠标时刷同步控制台锁。
         if !matches!(
             event,
-            InputEvent::Confirm | InputEvent::Up | InputEvent::Down
+            InputEvent::Confirm | InputEvent::Up | InputEvent::Down | InputEvent::PointerMove { .. }
         ) {
             println!("  [输入] {}", event.name());
         }
@@ -1843,6 +1973,7 @@ impl AdvScene {
             // Space = 切换 UI 显隐（`docs/31` §3.1，`0x4D4650 → sub_423E30`）。
             InputEvent::ToggleUi => {
                 self.ui_visible = !self.ui_visible;
+                self.auto_left_ms = None;
             }
             // 鼠标移动 = 更新自绘指针的位置，并按「是否悬停在可交互目标上」
             // 在 base 图与 `f` 图之间切换。
@@ -1902,7 +2033,6 @@ impl AdvScene {
                 // 证据查清后，把下面这行换成：
                 //     let hover = cursor::hits((x, y), &self.cursor_hot_rects());
                 let hover = false;
-                let _ = &self.cursor_hot_rects(); // 保留调用，防止函数变成死代码告警
                 // 只在真的换态时打一行 —— 指针每帧都动，无条件打会刷屏。
                 if self.cursor_state.set_hover(hover) {
                     println!(
@@ -1978,12 +2108,14 @@ impl AdvScene {
         // ② UI 关着 → 先打开它，到此为止。
         if !self.ui_visible {
             self.ui_visible = true;
+            self.auto_left_ms = None;
             return;
         }
 
         // ③ 自动模式开着 → 关掉它，到此为止。
         if self.auto_mode {
             self.auto_mode = false;
+            self.auto_left_ms = None;
             println!("  [Esc] 关闭自动播页（原版 `0x423C4A`）");
             return;
         }
@@ -2007,6 +2139,7 @@ impl AdvScene {
         // **绝不冒充成「退出程序」** —— 早先 `InputEvent::Cancel` 落进
         // `_ => {}` 而 `exit_on_escape = true`，结果按 Esc 直接关窗，
         // 这是明确的行为错误（用户 2026-12 指出）。
+        self.auto_left_ms = None;
         self.menu_open = true;
         self.menu.request_open();
     }
@@ -2038,6 +2171,8 @@ impl AdvScene {
             println!("  [停顿] 还剩 {:.0} ms，回车暂不推进", self.wait_left);
             return;
         }
+        // 手动翻页 / 跳过打字时清零自动播页残余计时器（原版 `0x00424F5C -> sub_4266C0`）。
+        self.auto_left_ms = None;
         if !self.typing.is_page_done() {
             // 原版：按键跳过本页**所有**剩余行，不是只跳当前行。
             self.typing.skip_page();
@@ -2046,36 +2181,22 @@ impl AdvScene {
         }
     }
 
-    /// 切换自动播页（键盘 `A` 与 Auto 按钮**共用**这一条路径）。
+    /// 切换自动播页（键盘 `A` 与 Auto 按钮**共用**这一条路径，`docs/95` §3.3 `sub_426540`）。
     ///
-    /// 原版 `0x423BD9`：
-    /// ```text
-    /// cmp edi, 41h ; 'A'
-    /// mov edi, [ecx+2E8h]   ; GameData+744 = 自动模式
-    /// setz dl               ; 0 → 1，1 → 0
-    /// call sub_426540       ; 写回 + 刷新图标
-    /// ```
-    ///
-    /// 证据补充（用户实机实测 2026-12）：「**自动是能点的**」——
-    /// 确认 Auto 按钮在原版里确实会切换，与键盘 `A` 同一个开关。
-    ///
-    /// # ⚠ 自动**推进**尚未实现，日志必须如实说
-    ///
-    /// 当前只翻转 `auto_mode` 这个标志，**计时器没接** ——
-    /// 开了之后画面不会自己往下走。
-    ///
-    /// 之前这里打的是「开（原版此处会刷新 Auto 图标；计时器尚未接线）」，
-    /// 玩家读到的第一个词是「开」，很容易以为已经生效了。
-    /// 现在改成把「尚未实现」放在最前面说 ——
-    /// **日志说「开」却什么都不发生，等于骗玩家**。
-    ///
-    /// 追踪项：原版 Auto 的翻页间隔没有机器码依据
-    /// （`docs/31` §3.1 只记了开关，没有间隔），要接计时器必须先查这个数字。
+    /// 原版 `0x423BD9` / `0x426540`：
+    /// * UI 隐藏（`!self.ui_visible`，`0x426560`）时不切换也不改写 `auto_mode`；
+    /// * 切换时清理既有自动翻页倒计时（`0x426572 call sub_4266C0`）。
     fn toggle_auto(&mut self) {
+        if !self.ui_visible {
+            println!("  [自动播页] UI 隐藏中，忽略切换请求（原版 `0x426568` 不改写状态）");
+            return;
+        }
         self.auto_mode = !self.auto_mode;
+        self.auto_left_ms = None;
         println!(
-            "  [自动播页] 自动模式{}（⚠ 自动**推进**尚未实现：计时器未接线，画面不会自己往下走）",
-            if self.auto_mode { "已开启" } else { "已关闭" }
+            "  [自动播页] 自动模式{}（速度档 {}）",
+            if self.auto_mode { "已开启" } else { "已关闭" },
+            self.auto_speed.label()
         );
     }
 
@@ -2145,6 +2266,7 @@ impl AdvScene {
             // ✕（A/B 组 `slot 3`，`0x00424E8B`）→ 切换 UI 显隐（与空格/右键同功能）。
             (Group::A | Group::B, Icon::Close) => {
                 self.ui_visible = !self.ui_visible;
+                self.auto_left_ms = None;
                 println!(
                     "  [按钮] ✕ → 切换 UI 显隐（用户实测：与空格/右键同功能）→ UI {}",
                     if self.ui_visible { "显示" } else { "隐藏" }
@@ -2296,7 +2418,7 @@ impl AdvScene {
         // 两者都加之后：`tick` 不再推进任何东西，`busy` 也说不需要逐帧，
         // 于是事件循环进 `Wait`，靠窗口事件唤醒 —— 玩家按 Esc / 关窗照常有反应。
         if self.state_ended {
-            return false;
+            return self.shot_pending;
         }
         self.wait_left > 0.0
             // 🔴 `transition_pending` 必须在这里，理由见函数文档「反例二」。
@@ -2320,8 +2442,12 @@ impl AdvScene {
             || self.effects.fade_running()
             || !self.rat_layer.active_slots().is_empty()
             || !self.typing.is_page_done()
-            // 菜单开着时它自己也有入场动画要推进。
+            // 菜单开着时它自己也有入场/退场动画要推进。
             || self.menu.is_open()
+            // 诊断截屏刚发过 `request_capture()`，至少多保活 1 帧让 `flush_shot` 落盘。
+            || self.shot_pending
+            // 自动播页倒计时中（或等待语音播完以启动计时）必须保活帧循环。
+            || self.auto_busy()
     }
 
     /// 问驱动要下一屏台词。
@@ -2340,262 +2466,266 @@ impl AdvScene {
             return;
         }
         match self.driver.advance() {
-            Ok(adv) => {
-                // 阻塞性画面过渡（`\gFade` / `\SceneChg` 淡变）：
-                // 原版这时脚本**停住**，等过渡演完才继续。
-                //
-                // 所以我们记下剩余时长并**直接返回** —— 不设 `pending_page`、
-                // 不调 `begin_page()`，画面保持当前这一屏，
-                // 由 `tick()` 等时长走完后再次调 `advance()`。
-                //
-                // ⚠ 这里**不能**像别的分支那样"继续往下跑"：那会让
-                // 紧跟在 `\gFade` 后面的指令（典型是 `\SceneChg`）在同一帧
-                // 生效，淡变被瞬间覆盖 —— 表现就是"淡入淡出完全看不到"。
-                if let adv_driver::Advance::Transition { ms } = adv {
-                    self.transition_pending = true;
-                    self.transition_left = ms as f32;
-                    println!("  [画面过渡] 脚本暂停 {ms} ms（原版此处不取指）");
-                    return;
-                }
-                // `\Wait(t)`：纯停顿。与上面的过渡**分开处理**（判据不同，
-                // 见 `wait_left` 的字段文档）。
-                //
-                // 这里同样直接返回：脚本这一步已经执行完（停顿已开始），
-                // 下一步要等倒计时归零。若继续往下跑，停顿就完全没发生。
-                if let adv_driver::Advance::Wait { ms } = adv {
-                    self.wait_left = ms as f32;
-                    // 停在原地：不设 `pending_page`、不调 `begin_page()` ——
-                    // 画面保持当前这一屏，只是不动。
-                    println!("  [停顿] \\Wait {ms} ms（原版此处脚本暂停、画面静止）");
-                    return;
-                }
-                // 选项框：进入选择模式，**不**当作普通台词页处理。
-                if let adv_driver::Advance::Choices(options) = &adv {
-                    let layout = choice::ChoiceLayout::new(options.len());
-                    if layout.is_empty() {
-                        // 0 项选项：原版会走 `default` 分支用未初始化值摆条
-                        // （`docs/32` §13.4 的 UB）。移植取「不画、直接跳过」。
-                        println!("  [选项框] 收到 0 项，跳过");
-                        // 不调 `choose`：0 项时它必然报「没有待选支」，
-                        // 那个 Err 在这里是**预期内**的，调用只会制造噪音。
-                        self.advance();
-                        return;
-                    }
-                    if layout.overflow() > 0 {
-                        // 原版数到 5 就 break，第 6 项起**静默丢弃**。
-                        // 我们照做，但要说出来 —— 否则「脚本写了 7 项只显示 5 项」
-                        // 会变成无从追查的谜。
-                        println!(
-                            "  [选项框] 脚本给了 {} 项，原版只显示前 {}，丢弃 {}",
-                            layout.requested(),
-                            layout.count(),
-                            layout.overflow()
-                        );
-                    }
-                    println!("  [选项框] {} 项，窗口 {}", layout.count(), layout.window().resource());
-                    self.choice = Some(ChoiceState {
-                        layout,
-                        options: options.clone(),
-                        cursor: None,
-                    });
-                    self.choice_dirty = true;
-                    self.pending_page = true;
-                    return;
-                }
-                // ★ `\Exit(n)`：脚本要求「换一套画面层重建」。
-                //
-                // # 这个分支不加会怎样（我先读了 L1811-1816 才决定插在哪）
-                //
-                // `Advance` 在本函数里是**逐变体 `if let` 链**，没匹配到的
-                // 变体会**静默落空**，一路走到下面的兜底：
-                //
-                // ```text
-                // self.pending_page = true;
-                // self.begin_page();          ← ★ 用**同一份** state.lines 重开打字机
-                // if !matches!(adv, NextLine) { println!("  {adv:?}"); }
-                // ```
-                //
-                // 于是 `Exit` 到达时：`begin_page()` 把打字机复位到当前页第 0 行，
-                // 而 `Exit` 并不改 `state.lines` ⇒ **玩家看到当前这句台词重打一遍**。
-                // 比「画面不动」更糟：它看起来像游戏卡了一下又活过来，但剧情没前进。
-                //
-                // # 为什么用 `if let` + 递归而不重构整个 match
-                //
-                // 逐变体 `if let` 链是**已知设计缺陷**（见本函数末尾的 TODO）。
-                // 现在重构成 `match` 是大改动（4 个分支各有自己的 `return` 语义，
-                // 且 `Choices` 还会递归调 `advance()`）。本轮先按既有形状接住，
-                // 把缺陷记在 TODO 里，不趁机做大重构。
-                //
-                // # 为什么递归 `self.advance()` 而不是 `return`
-                //
-                // `\Exit` **不终止脚本**（`docs/78` §4；驱动层已按此实现）。
-                // 它后面通常还有内容（全库 21/107 处如此，`gadat001#150`
-                // 是整段片尾），所以必须继续问驱动要下一屏 —— 否则那些内容又丢了。
-                //
-                // ⚠ 本层**不做**视觉切换（黑屏 / eyecatch 图）。那是另一个任务。
-                // 这里只保证「不静默」：说清楚发生了什么，然后继续推进。
-                if let adv_driver::Advance::Exit { n } = adv {
-                    println!("  [章节] \\Exit({n}) → {}", exit_target_hint(n));
-                    if n == 5 {
-                        // 场景已由驱动层切好（读 `w101` → 查 id.tbl → 换脚本）。
-                        println!(
-                            "  [章节] 驱动层已切到下一场景；\
-                             本层不画过场（eyecatch），剧情直接往下演"
-                        );
-                    } else if n == 4 {
-                        // ★ `\Exit(4)` → director 8（title）：回标题。
-                        //
-                        // # 做到哪一步、为什么不再往前
-                        //
-                        // ✅ 请求**干净退出**（帧末由事件循环收尾）
-                        // ✅ 明确告诉玩家为什么退出（不是崩溃）
-                        // ❌ 不真的切到标题画面
-                        //
-                        // 最后一条是硬限制：`EventLoop` 不能再造，
-                        // 所以「当前进程内换场景」做不到；而「重启自身为
-                        // `--title`」是 `main.rs` 里已记录的技术债（A′ 方案），
-                        // 不在本层偷偷做。
-                        //
-                        // 效果对比：不改之前，玩家看完片尾会被**留在 ADV 画面里**，
-                        // 进程不退出、画面不再推进，只能手动关窗 ——
-                        // 表现为「通关了但游戏没反应」。
-                        //
-                        // ⚠ 请求发出后仍**继续推进**（不 `return`）：
-                        // `\Exit` 不终止脚本，它后面可能还有收尾台词
-                        // （全库 21/107 处如此）。交给事件循环在帧末退，
-                        // 这一帧该演的内容照常演完。
-                        println!(
-                            "  [章节] 请求回到标题 —— 本移植不实现场景切换，\
-                             改为干净退出（进程正常结束，不是崩溃）"
-                        );
-                        self.exit_handle.request_exit();
-                    } else {
-                        println!(
-                            "  [章节] 该 director 类型本层未实现，\
-                             脚本继续按 ADV 演下去（效果缺失，不卡）"
-                        );
-                    }
-                    self.advance();
-                    return;
-                }
-                // ★ `\movie(n)`：开场 OP / 过场影片。
-                //
-                // 与 `Exit` 同理会落到兜底翻页。这里显式接住并**明说跳过** ——
-                // 「少了一段动画」和「这里有个 bug」在日志里必须能分辨。
-                if let adv_driver::Advance::Movie { n } = adv {
-                    println!("  [影片] \\movie({n}) → 跳过（本移植不实现 MPEG 解码）");
-                    self.advance();
-                    return;
-                }
-                // ★ `End`：脚本演完了。
-                //
-                // # 这个分支不加会怎样（实测过，不是推测）
-                //
-                // `End` 落进下面的兜底 → `pending_page = true` + `begin_page()`
-                // → `begin_page()` 调 `typing.start_page(&counts)` 把打字机
-                // **复位到当前页第 0 行**，而 `End` **不改 `state.lines`**。
-                //
-                // ⇒ **最后一句台词反复重打，永不停止。**
-                //
-                // 而且 `on_frame` 每帧都会调 `advance()`（见 `busy()`），
-                // 所以不是「重打一次」而是「一直重打」。
-                //
-                // # 原版脚本跑完之后是什么行为？——**没有直接证据**
-                //
-                // 我查了这些地方，都**没有**找到「程序走到末尾之后引擎做什么」
-                // 的反汇编或数据证据：
-                //
-                // | 查过 | 结果 |
-                // |---|---|
-                // | `docs/42` 对白推进语义 | 只讲 `sub_421AC0` 装行槽，不讲末尾 |
-                // | `docs/08` 脚本控制流 | 讲 `\` 分支与跳转，不讲末尾 |
-                // | `docs/57` ADV 等待点击 | 讲 ▼ 闪烁的循环条件，不讲末尾 |
-                // | `rt_vm::RunState` | `Finished` = 程序末尾/栈空，**是「不得再执行指令」**，不含画面语义 |
-                //
-                // `docs/42` §6 甚至反过来说：**「正确做法是把这类脚本归类，
-                // 而不是让它『跑完』」** —— 说明「跑完」在原版里不是常规路径，
-                // 真实数据里几乎所有脚本都是靠 `\Exit(n)` 交出去的
-                // （全库 79 次 `\Exit`，而「跑到 `}`」的情形主要出现在
-                // 纯变量初始化的入口脚本如 `9998.scn` / `9999.scn`）。
-                //
-                // # 所以本实现是**暂定行为**，不是「还原原版」
-                //
-                // 选择「停在最后一屏不动」，理由：
-                //
-                // 1. **它不是新的猜测** —— `Transition` / `Wait` 已经是这个形状
-                //    （不设 `pending_page`、不调 `begin_page()`、直接 `return`），
-                //    这里是同一个模式的第三次应用，不是发明新语义。
-                // 2. **它是所有候选里唯一不会骗人的** ——
-                //    自动回标题是**明确错误**的（回标题要 `\Exit(4)`，已单独实现）；
-                //    自动进下一章也是错的（那是 `\Exit(5)` 的事）。
-                //    而「停住让玩家自己关窗」至少不会把玩家带到错的地方。
-                // 3. **它保留了玩家看到的最后那一屏** —— 比清屏或黑屏更少破坏。
-                //
-                // ⚠ 若将来拿到「原版末尾行为」的证据，**应当改这里**，
-                // 而不是在别处加特判。证据可能来自：ADV 帧回调在
-                // `RunState::Finished` 时的分支、或 `sub_422080` 场景重建
-                // 路径对「没有 `\Exit` 参数」的处理。
-                if let adv_driver::Advance::End = adv {
-                    println!("  [结束] 脚本已演完，画面停在最后一屏（暂定行为，无原版证据）");
-                    // 不设 `pending_page`：不重开打字机。
-                    // 不调 `begin_page()`：那一屏已经完整显示过了。
-                    //
-                    // 也不 `request_exit()`：玩家可能还想看最后这句，
-                    // 或者在菜单里做点别的。关窗是玩家的决定，不是脚本的决定
-                    // （与 `\Exit(4)` 的区别正在于此：那个是**脚本要求**离开）。
-                    self.state_ended = true;
-                    return;
-                }
-                // ★ `Stalled`：驱动层诊断出「脚本某状态没有出口」。
-                //
-                // # 为什么必须单独接住
-                //
-                // `Stalled` **不是原版行为**，是本移植的诊断变体
-                // （`Advance::Stalled { why, needs_preceding_state }`）。
-                // 它带着 `why` 字段说明卡在哪 —— 那是排查问题的唯一线索。
-                //
-                // 落进兜底会：`begin_page()` 重打当前页，同时
-                // **把 `why` 完全丢弃**（只有一行 `{adv:?}` 的 Debug 输出）。
-                // 于是「卡住了」表现为「台词莫名重打」，而原因看不到。
-                //
-                // 这里显式打印 `why` 并停住：画面不再动，但**日志里说清了为什么**。
-                if let adv_driver::Advance::Stalled {
-                    ref why,
-                    needs_preceding_state,
-                } = adv
-                {
-                    println!("  [诊断] 脚本卡住了：{why}");
-                    if needs_preceding_state {
-                        println!(
-                            "  [诊断] 这类脚本需要前置存档状态（不是实现缺陷，                             见 `docs/42` §6 的归类建议）"
-                        );
-                    }
-                    self.state_ended = true;
-                    return;
-                }
-                self.pending_page = true;
-                // 立刻生效，避免「按了之后这一帧还画着旧页」
-                self.begin_page();
-                // 走到这里只剩 `NextLine`。
-                //
-                // 下面这个 `matches!` 是**兜底里的兜底**：它只打一行 debug，
-                // 不改变行为。⚠ 它同时也是「漏接变体」的探测器 ——
-                // 将来若又加了新变体而没在上面显式接住，会在日志里看到
-                // `  Exit { .. }` 这种 Debug 输出，而不是什么都没有。
-                //
-                // TODO（设计缺陷，不是本轮范围）：本函数用逐变体 `if let` 链，
-                // **每加一个 `Advance` 变体都会漏一次**。`Exit` / `Movie`
-                // 就是这么漏掉的 —— 驱动层报了事件，窗口层静默落空，
-                // 玩家看到的是「莫名其妙多翻一页」。
-                //
-                // 正确形状是 `match adv { ... }` 穷举，让编译器在加变体时**挡住**。
-                // 但改造要处理 4 个分支各自的 `return` + `Choices` 的递归调用，
-                // 不是能顺手做的事，故记录在此。
-                if !matches!(adv, adv_driver::Advance::NextLine) {
-                    println!("  {adv:?}");
-                }
-            }
+            Ok(adv) => self.apply_advance(adv),
             Err(e) => eprintln!("推进失败：{e}"),
+        }
+    }
+
+    /// 把一条 `adv_driver::Advance` 落到运行期状态（首屏初始化与后续推进共用）。
+    fn apply_advance(&mut self, adv: adv_driver::Advance) {
+        self.auto_left_ms = None;
+        // 阻塞性画面过渡（`\gFade` / `\SceneChg` 淡变）：
+        // 原版这时脚本**停住**，等过渡演完才继续。
+        //
+        // 所以我们记下剩余时长并**直接返回** —— 不设 `pending_page`、
+        // 不调 `begin_page()`，画面保持当前这一屏，
+        // 由 `tick()` 等时长走完后再次调 `advance()`。
+        //
+        // ⚠ 这里**不能**像别的分支那样"继续往下跑"：那会让
+        // 紧跟在 `\gFade` 后面的指令（典型是 `\SceneChg`）在同一帧
+        // 生效，淡变被瞬间覆盖 —— 表现就是"淡入淡出完全看不到"。
+        if let adv_driver::Advance::Transition { ms } = adv {
+            self.transition_pending = true;
+            self.transition_left = ms as f32;
+            println!("  [画面过渡] 脚本暂停 {ms} ms（原版此处不取指）");
+            return;
+        }
+        // `\Wait(t)`：纯停顿。与上面的过渡**分开处理**（判据不同，
+        // 见 `wait_left` 的字段文档）。
+        //
+        // 这里同样直接返回：脚本这一步已经执行完（停顿已开始），
+        // 下一步要等倒计时归零。若继续往下跑，停顿就完全没发生。
+        if let adv_driver::Advance::Wait { ms } = adv {
+            self.wait_left = ms as f32;
+            // 停在原地：不设 `pending_page`、不调 `begin_page()` ——
+            // 画面保持当前这一屏，只是不动。
+            println!("  [停顿] \\Wait {ms} ms（原版此处脚本暂停、画面静止）");
+            return;
+        }
+        // 选项框：进入选择模式，**不**当作普通台词页处理。
+        if let adv_driver::Advance::Choices(options) = &adv {
+            let layout = choice::ChoiceLayout::new(options.len());
+            if layout.is_empty() {
+                // 0 项选项：原版会走 `default` 分支用未初始化值摆条
+                // （`docs/32` §13.4 的 UB）。移植取「不画、直接跳过」。
+                println!("  [选项框] 收到 0 项，跳过");
+                // 不调 `choose`：0 项时它必然报「没有待选支」，
+                // 那个 Err 在这里是**预期内**的，调用只会制造噪音。
+                self.advance();
+                return;
+            }
+            if layout.overflow() > 0 {
+                // 原版数到 5 就 break，第 6 项起**静默丢弃**。
+                // 我们照做，但要说出来 —— 否则「脚本写了 7 项只显示 5 项」
+                // 会变成无从追查的谜。
+                println!(
+                    "  [选项框] 脚本给了 {} 项，原版只显示前 {}，丢弃 {}",
+                    layout.requested(),
+                    layout.count(),
+                    layout.overflow()
+                );
+            }
+            println!("  [选项框] {} 项，窗口 {}", layout.count(), layout.window().resource());
+            self.choice = Some(ChoiceState {
+                layout,
+                options: options.clone(),
+                cursor: None,
+            });
+            self.choice_dirty = true;
+            self.pending_page = true;
+            return;
+        }
+        // ★ `\Exit(n)`：脚本要求「换一套画面层重建」。
+        //
+        // # 这个分支不加会怎样（我先读了 L1811-1816 才决定插在哪）
+        //
+        // `Advance` 在本函数里是**逐变体 `if let` 链**，没匹配到的
+        // 变体会**静默落空**，一路走到下面的兜底：
+        //
+        // ```text
+        // self.pending_page = true;
+        // self.begin_page();          ← ★ 用**同一份** state.lines 重开打字机
+        // if !matches!(adv, NextLine) { println!("  {adv:?}"); }
+        // ```
+        //
+        // 于是 `Exit` 到达时：`begin_page()` 把打字机复位到当前页第 0 行，
+        // 而 `Exit` 并不改 `state.lines` ⇒ **玩家看到当前这句台词重打一遍**。
+        // 比「画面不动」更糟：它看起来像游戏卡了一下又活过来，但剧情没前进。
+        //
+        // # 为什么用 `if let` + 递归而不重构整个 match
+        //
+        // 逐变体 `if let` 链是**已知设计缺陷**（见本函数末尾的 TODO）。
+        // 现在重构成 `match` 是大改动（4 个分支各有自己的 `return` 语义，
+        // 且 `Choices` 还会递归调 `advance()`）。本轮先按既有形状接住，
+        // 把缺陷记在 TODO 里，不趁机做大重构。
+        //
+        // # 为什么递归 `self.advance()` 而不是 `return`
+        //
+        // `\Exit` **不终止脚本**（`docs/78` §4；驱动层已按此实现）。
+        // 它后面通常还有内容（全库 21/107 处如此，`gadat001#150`
+        // 是整段片尾），所以必须继续问驱动要下一屏 —— 否则那些内容又丢了。
+        //
+        // ⚠ 本层**不做**视觉切换（黑屏 / eyecatch 图）。那是另一个任务。
+        // 这里只保证「不静默」：说清楚发生了什么，然后继续推进。
+        if let adv_driver::Advance::Exit { n } = adv {
+            println!("  [章节] \\Exit({n}) → {}", exit_target_hint(n));
+            if n == 5 {
+                // 场景已由驱动层切好（读 `w101` → 查 id.tbl → 换脚本）。
+                println!(
+                    "  [章节] 驱动层已切到下一场景；\
+                     本层不画过场（eyecatch），剧情直接往下演"
+                );
+            } else if n == 4 {
+                // ★ `\Exit(4)` → director 8（title）：回标题。
+                //
+                // # 做到哪一步、为什么不再往前
+                //
+                // ✅ 请求**干净退出**（帧末由事件循环收尾）
+                // ✅ 明确告诉玩家为什么退出（不是崩溃）
+                // ❌ 不真的切到标题画面
+                //
+                // 最后一条是硬限制：`EventLoop` 不能再造，
+                // 所以「当前进程内换场景」做不到；而「重启自身为
+                // `--title`」是 `main.rs` 里已记录的技术债（A′ 方案），
+                // 不在本层偷偷做。
+                //
+                // 效果对比：不改之前，玩家看完片尾会被**留在 ADV 画面里**，
+                // 进程不退出、画面不再推进，只能手动关窗 ——
+                // 表现为「通关了但游戏没反应」。
+                //
+                // ⚠ 请求发出后仍**继续推进**（不 `return`）：
+                // `\Exit` 不终止脚本，它后面可能还有收尾台词
+                // （全库 21/107 处如此）。交给事件循环在帧末退，
+                // 这一帧该演的内容照常演完。
+                println!(
+                    "  [章节] 请求回到标题 —— 本移植不实现场景切换，\
+                     改为干净退出（进程正常结束，不是崩溃）"
+                );
+                self.exit_handle.request_exit();
+            } else {
+                println!(
+                    "  [章节] 该 director 类型本层未实现，\
+                     脚本继续按 ADV 演下去（效果缺失，不卡）"
+                );
+            }
+            self.advance();
+            return;
+        }
+        // ★ `\movie(n)`：开场 OP / 过场影片。
+        //
+        // 与 `Exit` 同理会落到兜底翻页。这里显式接住并**明说跳过** ——
+        // 「少了一段动画」和「这里有个 bug」在日志里必须能分辨。
+        if let adv_driver::Advance::Movie { n } = adv {
+            println!("  [影片] \\movie({n}) → 跳过（本移植不实现 MPEG 解码）");
+            self.advance();
+            return;
+        }
+        // ★ `End`：脚本演完了。
+        //
+        // # 这个分支不加会怎样（实测过，不是推测）
+        //
+        // `End` 落进下面的兜底 → `pending_page = true` + `begin_page()`
+        // → `begin_page()` 调 `typing.start_page(&counts)` 把打字机
+        // **复位到当前页第 0 行**，而 `End` **不改 `state.lines`**。
+        //
+        // ⇒ **最后一句台词反复重打，永不停止。**
+        //
+        // 而且 `on_frame` 每帧都会调 `advance()`（见 `busy()`），
+        // 所以不是「重打一次」而是「一直重打」。
+        //
+        // # 原版脚本跑完之后是什么行为？——**没有直接证据**
+        //
+        // 我查了这些地方，都**没有**找到「程序走到末尾之后引擎做什么」
+        // 的反汇编或数据证据：
+        //
+        // | 查过 | 结果 |
+        // |---|---|
+        // | `docs/42` 对白推进语义 | 只讲 `sub_421AC0` 装行槽，不讲末尾 |
+        // | `docs/08` 脚本控制流 | 讲 `\` 分支与跳转，不讲末尾 |
+        // | `docs/57` ADV 等待点击 | 讲 ▼ 闪烁的循环条件，不讲末尾 |
+        // | `rt_vm::RunState` | `Finished` = 程序末尾/栈空，**是「不得再执行指令」**，不含画面语义 |
+        //
+        // `docs/42` §6 甚至反过来说：**「正确做法是把这类脚本归类，
+        // 而不是让它『跑完』」** —— 说明「跑完」在原版里不是常规路径，
+        // 真实数据里几乎所有脚本都是靠 `\Exit(n)` 交出去的
+        // （全库 79 次 `\Exit`，而「跑到 `}`」的情形主要出现在
+        // 纯变量初始化的入口脚本如 `9998.scn` / `9999.scn`）。
+        //
+        // # 所以本实现是**暂定行为**，不是「还原原版」
+        //
+        // 选择「停在最后一屏不动」，理由：
+        //
+        // 1. **它不是新的猜测** —— `Transition` / `Wait` 已经是这个形状
+        //    （不设 `pending_page`、不调 `begin_page()`、直接 `return`），
+        //    这里是同一个模式的第三次应用，不是发明新语义。
+        // 2. **它是所有候选里唯一不会骗人的** ——
+        //    自动回标题是**明确错误**的（回标题要 `\Exit(4)`，已单独实现）；
+        //    自动进下一章也是错的（那是 `\Exit(5)` 的事）。
+        //    而「停住让玩家自己关窗」至少不会把玩家带到错的地方。
+        // 3. **它保留了玩家看到的最后那一屏** —— 比清屏或黑屏更少破坏。
+        //
+        // ⚠ 若将来拿到「原版末尾行为」的证据，**应当改这里**，
+        // 而不是在别处加特判。证据可能来自：ADV 帧回调在
+        // `RunState::Finished` 时的分支、或 `sub_422080` 场景重建
+        // 路径对「没有 `\Exit` 参数」的处理。
+        if let adv_driver::Advance::End = adv {
+            println!("  [结束] 脚本已演完，画面停在最后一屏（暂定行为，无原版证据）");
+            // 不设 `pending_page`：不重开打字机。
+            // 不调 `begin_page()`：那一屏已经完整显示过了。
+            //
+            // 也不 `request_exit()`：玩家可能还想看最后这句，
+            // 或者在菜单里做点别的。关窗是玩家的决定，不是脚本的决定
+            // （与 `\Exit(4)` 的区别正在于此：那个是**脚本要求**离开）。
+            self.state_ended = true;
+            return;
+        }
+        // ★ `Stalled`：驱动层诊断出「脚本某状态没有出口」。
+        //
+        // # 为什么必须单独接住
+        //
+        // `Stalled` **不是原版行为**，是本移植的诊断变体
+        // （`Advance::Stalled { why, needs_preceding_state }`）。
+        // 它带着 `why` 字段说明卡在哪 —— 那是排查问题的唯一线索。
+        //
+        // 落进兜底会：`begin_page()` 重打当前页，同时
+        // **把 `why` 完全丢弃**（只有一行 `{adv:?}` 的 Debug 输出）。
+        // 于是「卡住了」表现为「台词莫名重打」，而原因看不到。
+        //
+        // 这里显式打印 `why` 并停住：画面不再动，但**日志里说清了为什么**。
+        if let adv_driver::Advance::Stalled {
+            ref why,
+            needs_preceding_state,
+        } = adv
+        {
+            println!("  [诊断] 脚本卡住了：{why}");
+            if needs_preceding_state {
+                println!(
+                    "  [诊断] 这类脚本需要前置存档状态（不是实现缺陷，                             见 `docs/42` §6 的归类建议）"
+                );
+            }
+            self.state_ended = true;
+            return;
+        }
+        self.pending_page = true;
+        // 立刻生效，避免「按了之后这一帧还画着旧页」
+        self.begin_page();
+        // 走到这里只剩 `NextLine`。
+        //
+        // 下面这个 `matches!` 是**兜底里的兜底**：它只打一行 debug，
+        // 不改变行为。⚠ 它同时也是「漏接变体」的探测器 ——
+        // 将来若又加了新变体而没在上面显式接住，会在日志里看到
+        // `  Exit { .. }` 这种 Debug 输出，而不是什么都没有。
+        //
+        // TODO（设计缺陷，不是本轮范围）：本函数用逐变体 `if let` 链，
+        // **每加一个 `Advance` 变体都会漏一次**。`Exit` / `Movie`
+        // 就是这么漏掉的 —— 驱动层报了事件，窗口层静默落空，
+        // 玩家看到的是「莫名其妙多翻一页」。
+        //
+        // 正确形状是 `match adv { ... }` 穷举，让编译器在加变体时**挡住**。
+        // 但改造要处理 4 个分支各自的 `return` + `Choices` 的递归调用，
+        // 不是能顺手做的事，故记录在此。
+        if !matches!(adv, adv_driver::Advance::NextLine) {
+            println!("  {adv:?}");
         }
     }
 
@@ -2836,7 +2966,7 @@ impl AdvScene {
         // 预乘的像素再乘一次 alpha 会平方衰减 —— 白字 (255,255,255,255)
         // 落下去只剩 ~199，而半透明的边缘字直接消失。
         // UI 的 `T32` 贴图是直通的，所以它们一直正常，只有字体层会中招。
-        let state = self.driver.state().clone();
+        let st = self.driver.state();
 
         // ── 脏检查：这一屏和上一屏一样就整个跳过 ──────────────────────────
         //
@@ -2849,13 +2979,16 @@ impl AdvScene {
         //   * `choice_cache_key` —— 选项光标，由玩家按键改变（**不改 `AdvState`**）
         //
         // 三者任一变化就重画。漏掉任一都会造成「某类输入不刷新画面」。
-        let key = (state.clone(), TypeProgress::of(&self.typing));
+        let progress = TypeProgress::of(&self.typing);
         let choice_key = self
             .choice
             .as_ref()
             .map(|c| (c.options.len(), c.cursor.unwrap_or(usize::MAX)));
-        let text_dirty =
-            self.text_cache_key.as_ref() != Some(&key) || self.choice_cache_key != choice_key;
+        let text_dirty = self
+            .text_cache_key
+            .as_ref()
+            .is_none_or(|(cached_st, cached_prog)| cached_st != st || *cached_prog != progress)
+            || self.choice_cache_key != choice_key;
 
         if !text_dirty {
             // 没变化：复用上一帧那张贴图，**连 sprite 都不重建**
@@ -2870,7 +3003,8 @@ impl AdvScene {
             sprites.extend(self.menu.sprites());
             return sprites;
         }
-        self.text_cache_key = Some(key);
+        let state = st.clone();
+        self.text_cache_key = Some((state.clone(), progress));
         self.choice_cache_key = choice_key;
 
         let mut canvas =
@@ -3412,6 +3546,7 @@ impl AdvScene {
     /// 那是 [`Self::push_cursor`] 的事。本函数只回答几何问题，
     /// 这样「哪些区域可交互」将来要改（例如确认了 B/C 组的显示时机）
     /// 就只改这一处。
+    #[allow(dead_code)]
     fn cursor_hot_rects(&self) -> Vec<cursor::HotRect> {
         let mut rects = Vec::new();
 
@@ -4031,11 +4166,13 @@ mod busy_tests {
             "effects.fade_running()（`\\gFade` alpha 斜坡）",
             "rat_layer.active_slots()（`.rat` 动画帧）",
             "typing.is_page_done()（打字机逐字露出）",
-            "menu.is_open()（菜单入场动画）",
+            "menu.is_open()（菜单入场/退场动画）",
+            "shot_pending（截图已请求、等待下一帧 flush_shot 落盘）",
+            "auto_busy()（自动播页倒计时或等待语音结束）",
         ];
         assert_eq!(
             time_driven.len(),
-            6,
+            8,
             "时间驱动状态的清单变了？{}",
             "如果你新增了一项，请同时确认它被 busy() 覆盖，然后更新这个数"
         );
@@ -4717,6 +4854,9 @@ mod screenshot_tests {
     /// 这条**能直接测**（`from_env` 只读环境变量，不碰 GPU），所以不靠源码扫描。
     #[test]
     fn bad_shot_every_falls_back_to_one() {
+        let _guard = crate::modes::SHOT_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         // 这个测试会改进程级环境变量，与其他测试并发写会互相干扰，
         // 所以在同一个测试里串行做完再还原。
         let dir_key = "GA_SHOT_DIR";
@@ -4750,6 +4890,29 @@ mod screenshot_tests {
             Some(v) => std::env::set_var(every_key, v),
             None => std::env::remove_var(every_key),
         }
+    }
+
+    /// `on_frame` 必须在 `maybe_request_shot` / `flush_shot` **之后**再调 `anim.set(scene.busy())`，
+    /// 否则打完第 1 页那一帧 `busy()` 刚巧为 false 导致停帧、永远进不到下一帧 `flush_shot`。
+    #[test]
+    fn on_frame_updates_anim_after_shot_hooks() {
+        let on_frame_pos = SRC.find("scene.tick(dt);").expect("找不到 `scene.tick(dt)`");
+        let tail = &SRC[on_frame_pos..];
+        let end = tail.find("match app.run()").expect("找不到 `match app.run()`");
+        let block = &tail[..end];
+        let req_pos = block
+            .find("let _ = scene.maybe_request_shot(renderer);")
+            .expect("找不到 `scene.maybe_request_shot` 调用");
+        let flush_pos = block
+            .find("scene.flush_shot(renderer);")
+            .expect("找不到 `scene.flush_shot` 调用");
+        let anim_pos = block
+            .find("\n                    anim.set(scene.busy());")
+            .expect("找不到 `anim.set(scene.busy());` 调用");
+        assert!(
+            req_pos < flush_pos && flush_pos < anim_pos,
+            "`anim.set(scene.busy())` 必须在 `maybe_request_shot` 与 `flush_shot` 之后"
+        );
     }
 
     /// `truncate_for_log` 必须按**字符**截断，不能按字节。
@@ -4888,21 +5051,21 @@ mod button_click_tests {
         );
     }
 
-    /// Auto 的日志必须**如实**说明「自动推进尚未实现」。
-    ///
-    /// 这条防的是「骗玩家」：日志说「开」但画面永远不动，
-    /// 玩家会以为是 bug 但不知道是哪一种。
+    /// `toggle_auto` 遵循 `sub_426540`：UI 隐藏时不改状态，切换时清理残余倒计时并打印速度档。
     #[test]
-    fn auto_log_admits_advance_is_not_implemented() {
+    fn auto_toggle_respects_ui_visibility_and_logs_speed() {
         let start = SRC.find("fn toggle_auto").expect("找不到 `toggle_auto`");
         let rest = &SRC[start..];
         let end = rest.find("\n    fn ").unwrap_or(rest.len().min(1200));
         let body = &rest[..end];
 
         assert!(
-            body.contains("尚未实现"),
-            "`toggle_auto` 的日志必须说明自动**推进**尚未实现。\n\
-             否则玩家读到「已开启」但画面不动，会当成卡死。"
+            body.contains("!self.ui_visible"),
+            "`toggle_auto` 必须检查 `!self.ui_visible`（`sub_426540` @ `0x426560`）"
+        );
+        assert!(
+            body.contains("auto_speed.label()"),
+            "`toggle_auto` 日志应输出当前自动播页速度档"
         );
     }
 
@@ -5087,5 +5250,324 @@ mod button_visibility_tests {
                 Visible::NONE
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod initial_advance_tests {
+    use super::*;
+
+    fn make_scene(src: &str) -> AdvScene {
+        let script = scn_parser::parse(src).expect("测试脚本应能解析");
+        let mut driver = adv_driver::AdvDriver::new(script);
+        driver.start_first().expect("测试脚本应能启动");
+        let initial_adv = driver.advance().expect("首屏 advance 应成功");
+        let layout = ui_layout::UiLayout {
+            windows: Vec::new(),
+            missing: Vec::new(),
+        };
+        let exit_handle = rt_gfx::App::new("test", (1, 1)).exit_handle();
+        AdvScene::new(
+            layout,
+            GameMode::Story,
+            None,
+            driver,
+            None,
+            None,
+            None,
+            None,
+            None,
+            rat_layer::RatLayer::new(),
+            None,
+            None,
+            exit_handle,
+            initial_adv,
+        )
+    }
+
+    #[test]
+    fn first_screen_transition_is_busy_and_auto_advances_after_duration() {
+        let mut scene = make_scene("IDS0001:{\n\\gFade(0,0,0.5)\n@1(\nFirst line\n@@)\n}/");
+        for cmd in scene.driver.drain_effects() {
+            scene.effects.apply(cmd);
+        }
+
+        assert!(scene.transition_pending, "首屏 Transition 必须进入过渡等待");
+        assert_eq!(scene.transition_left, 500.0);
+        assert!(scene.busy(), "首屏 Transition 初始化后 busy() 必须为 true");
+        assert!(!scene.pending_page, "过渡帧不应置 pending_page");
+        assert_eq!(scene.pages_shown, 0, "过渡结束前不应计入第 1 页");
+        assert!(
+            !scene.typing.is_page_done(),
+            "过渡帧打字机应保持 Idle，不误抢第 1 页截图"
+        );
+        assert!(scene.driver.state().lines.is_empty());
+
+        // 250ms 时过渡未完成，保持停顿
+        scene.tick(0.25);
+        assert!(scene.busy());
+        assert!(scene.transition_pending);
+        assert_eq!(scene.pages_shown, 0);
+        assert!(scene.driver.state().lines.is_empty());
+
+        // 再过 300ms（累计 550ms >= 500ms），过渡与淡变都结束 → 自动演进到第 1 句真实台词
+        scene.tick(0.30);
+        assert!(!scene.transition_pending, "过渡结束后应清除 transition_pending");
+        assert_eq!(scene.pages_shown, 1, "过渡结束后应开启第 1 页真实台词");
+        assert_eq!(scene.driver.state().lines, vec!["First line".to_owned()]);
+        assert!(!scene.typing.is_page_done());
+        assert!(scene.busy(), "第 1 页打字中 busy() 仍应为 true");
+
+        // 第 1 页打完字后进入可截图状态
+        scene.typing.skip_page();
+        assert!(scene.typing.is_page_done());
+        assert_eq!(scene.pages_shown, 1);
+    }
+
+    #[test]
+    fn first_screen_wait_is_busy_and_auto_advances_after_duration() {
+        let mut scene = make_scene("IDS0001:{\n\\Wait(0.3)\n@1(\nAfter wait\n@@)\n}/");
+
+        assert_eq!(scene.wait_left, 300.0);
+        assert!(scene.busy(), "首屏 Wait 初始化后 busy() 必须为 true");
+        assert!(!scene.pending_page);
+        assert_eq!(scene.pages_shown, 0);
+        assert!(!scene.typing.is_page_done());
+
+        scene.tick(0.15);
+        assert!(scene.busy());
+        assert!(scene.wait_left > 0.0);
+        assert_eq!(scene.pages_shown, 0);
+
+        scene.tick(0.20);
+        assert_eq!(scene.wait_left, 0.0);
+        assert_eq!(scene.pages_shown, 1);
+        assert_eq!(scene.driver.state().lines, vec!["After wait".to_owned()]);
+    }
+
+    #[test]
+    fn first_screen_next_line_starts_page_immediately() {
+        let scene = make_scene("IDS0001:{\n@1(\nDirect line\n@@)\n}/");
+
+        assert!(!scene.transition_pending);
+        assert_eq!(scene.wait_left, 0.0);
+        assert!(!scene.pending_page);
+        assert_eq!(scene.pages_shown, 1);
+        assert_eq!(scene.driver.state().lines, vec!["Direct line".to_owned()]);
+    }
+
+    #[test]
+    fn shot_pending_keeps_busy_until_cleared_even_after_page_done_or_end() {
+        let mut scene = make_scene("IDS0001:{\n@1(\nOnly line\n@@)\n}/");
+        scene.typing.skip_page();
+        assert!(!scene.busy(), "打完字且未请求截图时应空闲");
+
+        scene.shot_pending = true;
+        assert!(
+            scene.busy(),
+            "已请求截图等待 flush_shot 落盘时，即使打完字也必须保持 busy() == true"
+        );
+
+        scene.state_ended = true;
+        assert!(
+            scene.busy(),
+            "即使同时 state_ended，未完成的 shot_pending 仍需多保活 1 帧写盘"
+        );
+
+        scene.shot_pending = false;
+        assert!(!scene.busy(), "flush_shot 清零 shot_pending 后应立即停止空转");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_scene(src: &str) -> AdvScene {
+        let script = scn_parser::parse(src).expect("测试脚本应能解析");
+        let mut driver = adv_driver::AdvDriver::new(script);
+        driver.start_first().expect("测试脚本应能启动");
+        let initial_adv = driver.advance().expect("首屏 advance 应成功");
+        let layout = ui_layout::UiLayout {
+            windows: Vec::new(),
+            missing: Vec::new(),
+        };
+        let exit_handle = rt_gfx::App::new("test", (1, 1)).exit_handle();
+        AdvScene::new(
+            layout,
+            GameMode::Story,
+            None,
+            driver,
+            None,
+            None,
+            None,
+            None,
+            None,
+            rat_layer::RatLayer::new(),
+            None,
+            None,
+            exit_handle,
+            initial_adv,
+        )
+    }
+
+    #[test]
+    fn auto_speed_constants_match_disassembly() {
+        assert_eq!(AutoSpeed::default(), AutoSpeed::Normal);
+        assert_eq!(AutoSpeed::Fast.delay_ms(), 300.0);
+        assert_eq!(AutoSpeed::Normal.delay_ms(), 1500.0);
+        assert_eq!(AutoSpeed::Slow.delay_ms(), 2500.0);
+    }
+
+    #[test]
+    fn toggle_auto_is_ignored_when_ui_hidden_per_sub_426540() {
+        let mut scene = make_scene("IDS0001:{\n@1(\nPage 1\n@@)\n}/");
+        scene.ui_visible = false;
+        scene.handle(InputEvent::ToggleAuto);
+        assert!(
+            !scene.auto_mode,
+            "UI 隐藏时按 A 不得开启 auto_mode（sub_426540 @ 0x426568）"
+        );
+
+        scene.ui_visible = true;
+        scene.handle(InputEvent::ToggleAuto);
+        assert!(scene.auto_mode);
+
+        scene.ui_visible = false;
+        scene.handle(InputEvent::ToggleAuto);
+        assert!(
+            scene.auto_mode,
+            "UI 隐藏时按 A 同样不得关闭既有 auto_mode（sub_426540 @ 0x426568）"
+        );
+    }
+
+    #[test]
+    fn auto_mode_waits_for_typing_then_counts_down_and_advances() {
+        let mut scene = make_scene("IDS0001:{\n@1(\nPage 1\n@@)\n@1(\nPage 2\n@@)\n}/");
+        scene.handle(InputEvent::ToggleAuto);
+        assert!(scene.auto_mode);
+        assert_eq!(scene.auto_speed, AutoSpeed::Normal);
+
+        // 打字未结束时不得启动倒计时
+        scene.tick(0.016);
+        assert!(scene.auto_left_ms.is_none());
+        assert_eq!(scene.pages_shown, 1);
+
+        // 打字结束后开始 1500ms 倒计时，中途 busy() 保持为真
+        scene.typing.skip_page();
+        scene.tick(0.5);
+        assert_eq!(scene.auto_left_ms, Some(1000.0));
+        assert!(scene.busy(), "自动播页倒计时中 busy() 必须为 true");
+        assert_eq!(scene.pages_shown, 1);
+
+        // 未到 1500ms 前不翻页
+        scene.tick(0.9);
+        assert_eq!(scene.auto_left_ms, Some(100.0));
+        assert_eq!(scene.pages_shown, 1);
+
+        // 归零后自动推进到第 2 页，并清空残余计时器
+        scene.tick(0.15);
+        assert_eq!(scene.pages_shown, 2);
+        assert_eq!(scene.driver.state().lines, vec!["Page 2".to_owned()]);
+        assert!(scene.auto_left_ms.is_none());
+    }
+
+    #[test]
+    fn auto_mode_respects_fast_and_slow_speeds() {
+        let mut fast = make_scene("IDS0001:{\n@1(\nPage 1\n@@)\n@1(\nPage 2\n@@)\n}/");
+        fast.auto_speed = AutoSpeed::Fast;
+        fast.handle(InputEvent::ToggleAuto);
+        fast.typing.skip_page();
+        fast.tick(0.25);
+        assert_eq!(fast.pages_shown, 1);
+        fast.tick(0.05);
+        assert_eq!(fast.pages_shown, 2);
+
+        let mut slow = make_scene("IDS0001:{\n@1(\nPage 1\n@@)\n@1(\nPage 2\n@@)\n}/");
+        slow.auto_speed = AutoSpeed::Slow;
+        slow.handle(InputEvent::ToggleAuto);
+        slow.typing.skip_page();
+        slow.tick(1.5);
+        assert_eq!(slow.pages_shown, 1, "Slow 档 1500ms 时不应提前翻页");
+        slow.tick(1.0);
+        assert_eq!(slow.pages_shown, 2, "Slow 档累计 2500ms 应翻页");
+    }
+
+    #[test]
+    fn auto_mode_waits_for_voice_playback_before_starting_timer() {
+        let mut scene = make_scene("IDS0001:{\n@1(\nPage 1\n@@)\n@1(\nPage 2\n@@)\n}/");
+        scene.handle(InputEvent::ToggleAuto);
+        scene.typing.skip_page();
+
+        // 语音仍在播放：不启动计时，但 busy() 必须保持 true 防止帧循环休眠
+        scene.tick_auto_advance_with_voice(2.0, true);
+        assert!(scene.auto_left_ms.is_none());
+        assert_eq!(scene.pages_shown, 1);
+        assert!(
+            scene.busy(),
+            "打完字但仍在播语音时，auto_mode 下 busy() 必须保持 true"
+        );
+
+        // 语音播完后才开始 1500ms 倒计时并推进
+        scene.tick_auto_advance_with_voice(1.0, false);
+        assert_eq!(scene.auto_left_ms, Some(500.0));
+        assert_eq!(scene.pages_shown, 1);
+
+        scene.tick_auto_advance_with_voice(0.5, false);
+        assert_eq!(scene.pages_shown, 2);
+    }
+
+    #[test]
+    fn manual_flip_ui_hide_choice_menu_and_esc_clear_auto_timer() {
+        // 1. 隐藏 UI 与手动翻页清零计时器
+        let mut scene = make_scene("IDS0001:{\n@1(\nPage 1\n@@)\n@1(\nPage 2\n@@)\n}/");
+        scene.handle(InputEvent::ToggleAuto);
+        scene.typing.skip_page();
+        scene.tick(0.5);
+        assert_eq!(scene.auto_left_ms, Some(1000.0));
+
+        scene.handle(InputEvent::ToggleUi);
+        assert!(!scene.ui_visible);
+        assert!(scene.auto_left_ms.is_none(), "隐藏 UI 必须清零倒计时");
+
+        // 切回 UI 显示后重新开始完整计时
+        scene.handle(InputEvent::ToggleUi);
+        assert!(scene.ui_visible);
+        scene.tick(0.4);
+        assert_eq!(scene.auto_left_ms, Some(1100.0));
+
+        // Esc 第 ③ 级关闭 auto_mode 时一并清零计时器
+        scene.handle(InputEvent::Cancel);
+        assert!(!scene.auto_mode);
+        assert!(scene.auto_left_ms.is_none());
+
+        // 重新开启并倒计时到一半，手动确认推进应清零计时器
+        scene.handle(InputEvent::ToggleAuto);
+        scene.tick(0.6);
+        assert_eq!(scene.auto_left_ms, Some(900.0));
+        scene.handle(InputEvent::Confirm);
+        assert_eq!(scene.pages_shown, 2);
+        assert!(scene.auto_left_ms.is_none());
+
+        // 2. 选项框与菜单打开时不推进自动播页
+        let mut choice_scene = make_scene(
+            "IDS0001:{\n@(ss\n\\SelStart(0)\nOptA\nOptB\n@)ss\n}/",
+        );
+        choice_scene.handle(InputEvent::ToggleAuto);
+        choice_scene.typing.skip_page();
+        choice_scene.tick(2.0);
+        assert!(choice_scene.auto_left_ms.is_none());
+        assert!(choice_scene.choice.is_some());
+
+        let mut menu_scene = make_scene("IDS0001:{\n@1(\nPage 1\n@@)\n@1(\nPage 2\n@@)\n}/");
+        menu_scene.handle(InputEvent::ToggleAuto);
+        menu_scene.typing.skip_page();
+        menu_scene.tick(0.5);
+        assert_eq!(menu_scene.auto_left_ms, Some(1000.0));
+        menu_scene.menu_open = true;
+        menu_scene.menu.request_open();
+        menu_scene.tick(2.0);
+        assert!(menu_scene.auto_left_ms.is_none());
+        assert_eq!(menu_scene.pages_shown, 1);
     }
 }

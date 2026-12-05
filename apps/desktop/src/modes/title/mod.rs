@@ -81,6 +81,8 @@ mod state;
 mod tests;
 
 use std::cell::RefCell;
+use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::rc::Rc;
 use std::time::Instant;
@@ -230,6 +232,9 @@ pub(crate) fn windowed_title(
         None
     };
 
+    // 诊断截图（只在设了 `GA_SHOT_DIR` 时启用，未设时为 `None`，零开销）。
+    let mut title_shot = TitleShot::from_env();
+
     // 先建 `App`、先取句柄，再挂回调 —— 因为回调闭包**拿不到 `&mut App`**
     // （见 `rt_gfx::ExitHandle` 的文档：回调执行时 `App` 已被可变借用），
     // 而 `App::new(...).on_ready(...)` 这样的链式调用是**消费 `self`** 的，
@@ -243,6 +248,9 @@ pub(crate) fn windowed_title(
     let input_exiter = exiter.clone();
 
     let app = app
+        // Esc 在标题根菜单退出，但在跳转进的子界面（如 pfscr00.rat 读档画面）要返回上级场景
+        // （`docs/95` §2.2 `sub_416120`），所以交由 `SceneState::handle(InputEvent::Cancel)` 统一处理。
+        .exit_on_escape(false)
         .on_ready(Box::new(move |renderer: &mut Renderer| {            let loaded = match load_scene(&scene, renderer) {
                 Ok(s) => s,
                 Err(e) => {
@@ -324,7 +332,18 @@ pub(crate) fn windowed_title(
         .on_frame(Box::new(move |dt: f32, renderer: &mut Renderer| {
             let mut slot = frame_shared.borrow_mut();
             match slot.as_mut() {
-                Some(state) => state.frame_sprites(dt, renderer),
+                Some(state) => {
+                    // `flush` 先于 `maybe_request`：若上一帧发起了读回（即使本帧刚发生切场），
+                    // 先把上一帧画面按当时锁定的文件名落盘，再判断当前帧是否需要新截图。
+                    if let Some(shot) = title_shot.as_mut() {
+                        shot.flush(renderer);
+                    }
+                    let sprites = state.frame_sprites(dt, renderer);
+                    if let Some(shot) = title_shot.as_mut() {
+                        shot.maybe_request(state.scene_name(), state.is_shot_ready(), renderer);
+                    }
+                    sprites
+                }
                 // 场景没加载成功：空列表 = 清屏，等价于「这一帧什么都不画」
                 None => Vec::new(),
             }
@@ -515,5 +534,87 @@ pub(crate) fn print_route(button_id: i32) -> ExitCode {
                 _ => ExitCode::FAILURE,
             }
         }
+    }
+}
+
+/// 标题 / `.rat` 场景的诊断截图状态（只在设了 `GA_SHOT_DIR` 时启用）。
+///
+/// 未设 `GA_SHOT_DIR` 时为 `None`（玩家路径零开销）；开启后在首帧/稳定帧
+/// 自动通过 `rt-gfx` 读回保存一张 `<scene_stem>.png`（如 `ptscr00.png` / `pqscr00.png`），
+/// 每个场景只存一次，不每帧刷盘。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TitleShot {
+    dir: PathBuf,
+    /// 已请求读回、正等下一帧 `take_capture()` 落盘的 `(scene_key, filename)`。
+    pending: Option<(String, String)>,
+    /// 本次运行中已处理过的场景（小写名），防同场景重复写盘。
+    saved_scenes: BTreeSet<String>,
+}
+
+impl TitleShot {
+    fn from_env() -> Option<Self> {
+        let dir = crate::modes::shot_dir_from_env()?;
+        Some(Self {
+            dir,
+            pending: None,
+            saved_scenes: BTreeSet::new(),
+        })
+    }
+
+    /// 由场景文件名推导截图文件名：`<scene_stem>.png`。
+    fn filename_for(scene_name: &str) -> String {
+        let stem = std::path::Path::new(scene_name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("scene");
+        format!("{}.png", stem.to_ascii_lowercase())
+    }
+
+    /// 判断本帧是否应发起 GPU 读回；返回 `Some(filename)` 时需要调用 `request_capture`。
+    fn plan_request(&mut self, scene_name: &str, ready: bool) -> Option<String> {
+        if !ready || self.pending.is_some() {
+            return None;
+        }
+        let key = scene_name.to_ascii_lowercase();
+        if self.saved_scenes.contains(&key) {
+            return None;
+        }
+        let filename = Self::filename_for(scene_name);
+        self.pending = Some((key, filename.clone()));
+        Some(filename)
+    }
+
+    fn maybe_request(&mut self, scene_name: &str, ready: bool, renderer: &mut Renderer) -> bool {
+        if self.plan_request(scene_name, ready).is_some() {
+            renderer.request_capture();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 把读回帧写盘并登记场景已完成截图（无论写盘成功与否都只试一次，避免每帧刷错误日志）。
+    fn save_pending(&mut self, frame: &rt_gfx::CapturedFrame) {
+        let Some((key, filename)) = self.pending.take() else {
+            return;
+        };
+        self.saved_scenes.insert(key);
+        match crate::modes::save_captured_frame(&self.dir, &filename, frame) {
+            Ok(path) => println!(
+                "  [截图] {} ({}x{})",
+                path.display(),
+                frame.width,
+                frame.height
+            ),
+            Err(e) => println!("  [截图] {e}"),
+        }
+    }
+
+    fn flush(&mut self, renderer: &mut Renderer) {
+        let Some(frame) = renderer.take_capture() else {
+            return;
+        };
+        self.save_pending(&frame);
     }
 }

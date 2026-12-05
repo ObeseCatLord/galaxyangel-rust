@@ -502,6 +502,13 @@ impl ChannelSet {
         self.voice.as_ref().map(VoiceChannel::label)
     }
 
+    /// 当前是否仍有语音在播放（`docs/95` §3.2 `sub_422230`: `IsVoicePlaying`）。
+    ///
+    /// 播放线程自然结束时返回 `false`，避免尚未被下一次 `\Voice` 覆盖时误判为仍在播放。
+    pub fn is_voice_playing(&self) -> bool {
+        self.voice.as_ref().is_some_and(|ch| !ch.is_finished())
+    }
+
     /// 当前在放的音效标签（最多 7 个）。
     ///
     /// 顺序是**槽号顺序**（槽 1 在前），不是为了好看 —— 报告里对照脚本

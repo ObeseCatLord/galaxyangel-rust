@@ -72,7 +72,10 @@ pub(crate) use self::{
     dialog::DialogVariant,
     error::RouteError,
     kind::{SceneKind, SCENE_KIND_TABLE},
-    request::{title_button_target, SceneRequest, TITLE_BUTTON_FORWARD},
+    request::{
+        is_saveload_scene, saveload_button_target, title_button_target, SaveLoadAction,
+        SceneRequest, TITLE_BUTTON_FORWARD,
+    },
     rule::{rule_for, RouteRule, SecondLevel, TableRef, TemplateArg},
     table::{
         open_base, probe, resolve, resolve_startup, resolve_with_base, startup_scene,

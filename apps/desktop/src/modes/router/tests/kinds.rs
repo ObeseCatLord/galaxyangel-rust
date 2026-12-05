@@ -162,3 +162,49 @@ fn unknown_button_has_no_target() {
         assert!(title_button_target(id).is_none(), "buttonID {id} 应无目标");
     }
 }
+
+/// `SAVELOAD`（`pfscr00.rat` / `pfscr10.rat`）按钮分发表逐条对照 `sub_415F70`：
+/// `210..=220` LOAD 槽位、`222` 返回、`230..=240` SAVE 槽位、`242` 返回，空隙 `221/223..=229/241` 为 `None`。
+#[test]
+fn saveload_buttons_match_sub_415f70_dispatch_table() {
+    assert!(is_saveload_scene("pfscr00.rat"));
+    assert!(is_saveload_scene("PFSCR10.RAT"));
+    assert!(!is_saveload_scene("ptscr00.rat"));
+
+    for id in 210..=220 {
+        let slot = (id - 210) as u8;
+        assert_eq!(
+            saveload_button_target(id),
+            Some(SaveLoadAction::LoadSlot { slot })
+        );
+        assert_eq!(
+            SaveLoadAction::save_filename(slot),
+            format!("ga{:02}.sav", slot + 1)
+        );
+    }
+    // 实测样本：218 (0xDA) = slot 8 = ga09.sav
+    assert_eq!(
+        saveload_button_target(218),
+        Some(SaveLoadAction::LoadSlot { slot: 8 })
+    );
+    assert_eq!(SaveLoadAction::save_filename(8), "ga09.sav");
+
+    for id in 230..=240 {
+        let slot = (id - 230) as u8;
+        assert_eq!(
+            saveload_button_target(id),
+            Some(SaveLoadAction::SaveSlot { slot })
+        );
+    }
+
+    assert_eq!(saveload_button_target(222), Some(SaveLoadAction::Return));
+    assert_eq!(saveload_button_target(242), Some(SaveLoadAction::Return));
+
+    for unused in [1, 5, 95, 209, 221, 223, 229, 241, 243] {
+        assert_eq!(
+            saveload_button_target(unused),
+            None,
+            "buttonID {unused} 应走空返回"
+        );
+    }
+}
