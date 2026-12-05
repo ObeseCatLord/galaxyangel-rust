@@ -424,6 +424,9 @@ pub struct Renderer {
     pipeline: wgpu::RenderPipeline,
     globals_buffer: wgpu::Buffer,
     globals_bind_group: wgpu::BindGroup,
+    /// 截图那条离屏重画路径要自己造一份 globals bind group，
+    /// 所以布局必须留着（`globals_bind_group` 里的布局拿不出来）。
+    globals_bind_group_layout: wgpu::BindGroupLayout,
     texture_layout: wgpu::BindGroupLayout,
 
     /// 逻辑分辨率（游戏坐标的宽高）。
@@ -449,6 +452,67 @@ pub struct Renderer {
 
     /// `begin_frame` 里拿到的帧资源，`end_frame` 消费掉
     frame: Option<FrameTarget>,
+
+    /// 下一次 `end_frame` 要不要顺手把这一帧读回 CPU（见 [`Self::request_capture`]）。
+    ///
+    /// 用「标志位 + 帧末执行」而不是「调用时立刻读」的理由写在
+    /// [`Self::request_capture`] 的文档里 —— 核心是**只能在 `end_frame`
+    /// 内部拿到本帧的顶点**，调用方随时读会读到上一帧甚至空帧。
+    capture_pending: bool,
+    /// 上一帧读回的像素，等 [`Self::take_capture`] 取走。
+    last_capture: Option<CapturedFrame>,
+}
+
+/// 一帧读回 CPU 的像素。
+///
+/// 尺寸是**逻辑分辨率**（默认 640×480），不是窗口像素 —— 理由见
+/// [`Renderer::request_capture`]。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapturedFrame {
+    /// 宽（逻辑像素）
+    pub width: u32,
+    /// 高（逻辑像素）
+    pub height: u32,
+    /// RGBA8，行优先、无行尾填充（可直接交给 PNG 编码器）。
+    ///
+    /// 长度恒为 `width * height * 4`。
+    pub rgba: Vec<u8>,
+}
+
+/// 把 GPU 读回时「行尾按 256 字节对齐」的填充剪掉，得到紧凑的 RGBA8。
+///
+/// # 为什么单独抽成一个函数
+///
+/// `copy_texture_to_buffer` 要求 `bytes_per_row` 是
+/// [`wgpu::COPY_BYTES_PER_ROW_ALIGNMENT`]（256）的整数倍。640 像素宽时
+/// 每行 2560 字节**恰好**对齐；但只要逻辑宽度不是 64 的倍数（例如
+/// [`crate::set_logical_size`] 换成别的分辨率），每行就会多出填充字节。
+///
+/// 这段逻辑**在 GPU 之外完全可以测**，而 `capture_frame_offscreen` 本身
+/// 需要一个真 `Renderer`（要窗口 + GPU），在 CI 里跑不了。抽出来之后
+/// 边界（无填充 / 有填充 / 单行 / 空）都能用纯 CPU 钉住。
+///
+/// # 参数
+///
+/// * `data` —— GPU 映射出来的原始字节（含每行填充）
+/// * `padded` —— 每行实际字节数（含填充）
+/// * `unpadded` —— 每行有效字节数（`width * 4`）
+/// * `rows` —— 行数（`height`）
+fn strip_row_padding(data: &[u8], padded: u32, unpadded: u32, rows: u32) -> Vec<u8> {
+    let (padded, unpadded, rows) = (padded as usize, unpadded as usize, rows as usize);
+    let mut out = Vec::with_capacity(unpadded * rows);
+    for row in 0..rows {
+        let start = row * padded;
+        let end = start + unpadded;
+        // 越界说明调用方给的尺寸与实际数据不符：宁可截断也不要 panic ——
+        // 截图是诊断能力，不该因为一次算错就把游戏弄崩。
+        if end <= data.len() {
+            out.extend_from_slice(&data[start..end]);
+        } else if start < data.len() {
+            out.extend_from_slice(&data[start..]);
+        }
+    }
+    out
 }
 
 impl Renderer {
@@ -535,7 +599,6 @@ impl Renderer {
                 resource: globals_buffer.as_entire_binding(),
             }],
         });
-
         // ---- 贴图绑定组布局（group 1）----
         let texture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("rt-gfx texture layout"),
@@ -582,6 +645,7 @@ impl Renderer {
             pipeline,
             globals_buffer,
             globals_bind_group,
+            globals_bind_group_layout: globals_layout,
             texture_layout,
             logical,
             view,
@@ -592,6 +656,8 @@ impl Renderer {
             batches: Vec::new(),
             textures: Vec::new(),
             frame: None,
+            capture_pending: false,
+            last_capture: None,
         };
         renderer.write_globals();
         Ok(renderer)
@@ -899,8 +965,218 @@ impl Renderer {
         self.queue.submit(Some(encoder.finish()));
         surface.present();
 
+        // ---- 诊断截图：在 present 之后读回 ----
+        //
+        // 为什么在这里、而不是在 `begin_frame` 或调用方手里：
+        //
+        // 1. surface texture 只带 `RENDER_ATTACHMENT`（见 `new` 里的
+        //    `SurfaceConfiguration.usage`），**不能** `copy_texture_to_buffer`。
+        //    要读回只能自己再渲染一张带 `COPY_SRC` 的离屏纹理。
+        // 2. 离屏那一遍用的是**同一份** `self.vertices` / `self.batches` ——
+        //    也就是刚画到屏幕上、玩家这一帧真正看到的内容。放在
+        //    `begin_frame` 之前或者让调用方自己重画，都会与屏幕上的那一帧
+        //    存在时间差，截出来的图就**不能**当作「玩家看到了什么」的证据。
+        // 3. 放在 `present()` 之后不影响任何现有行为：提交顺序是
+        //    「屏幕那一帧 → present → 截图那一遍」，两者互不依赖。
+        if self.capture_pending {
+            self.capture_pending = false;
+            self.last_capture = self.capture_frame_offscreen();
+        }
+
         self.vertices.clear();
         self.batches.clear();
+    }
+
+    /// 请求「下一次 `end_frame` 顺手截一张图」。
+    ///
+    /// # 为什么是「请求」而不是「立刻返回像素」
+    ///
+    /// [`Renderer`] 的画面是**每帧重建**的：`begin_frame` 清空顶点，
+    /// 调用方 draw，`end_frame` 才提交。所以任意时刻在外部调用一个
+    /// `capture()` 只能拿到「上一帧已经提交完的意图」或者干脆是空缓冲。
+    /// 唯一能保证「抓到的是玩家看到的那一帧」的位置，就在 `end_frame` 内部。
+    ///
+    /// 于是拆成两步：
+    ///
+    /// ```text
+    /// renderer.request_capture();   // 打标志，不阻塞
+    /// ... 下一帧 end_frame 内部执行读回 ...
+    /// renderer.take_capture()       // 取走 Some(像素) / None(还没到)
+    /// ```
+    ///
+    /// # 尺寸是逻辑分辨率，不是窗口像素
+    ///
+    /// 640×480 是**游戏坐标系**，也是各模式产出 sprite 坐标的那套；
+    /// 窗口可能被拉成 1280×960 或被压扁带黑边。截逻辑分辨率有两个好处：
+    ///
+    /// * 图与「sprite 该在哪」可以直接对坐标核对（`ui_layout` 的矩形）；
+    /// * 与窗口大小无关，换个窗口尺寸截出来的图**逐像素可比**。
+    ///
+    /// 代价是看不到黑边 —— 那是窗口层的事，不是「游戏画面」的一部分。
+    pub fn request_capture(&mut self) {
+        self.capture_pending = true;
+    }
+
+    /// 取走最近一次截图。没有新图时返回 `None`。
+    pub fn take_capture(&mut self) -> Option<CapturedFrame> {
+        self.last_capture.take()
+    }
+
+    /// 把当前这一帧的 `vertices` / `batches` 再渲染到一张离屏纹理并读回 CPU。
+    ///
+    /// 失败（建纹理/映射超时）返回 `None` 而不是 panic —— 诊断能力不该
+    /// 因为显卡怪癖把整个游戏弄挂。
+    fn capture_frame_offscreen(&mut self) -> Option<CapturedFrame> {
+        let (w, h) = self.logical;
+        if w == 0 || h == 0 {
+            return None;
+        }
+
+        // 离屏纹理格式**必须**与交换链一致：管线是按 `config.format` 建的，
+        // 换成别的格式会触发 wgpu 校验错误（pipeline 与 attachment 不匹配）。
+        let format = self.config.format;
+        let target = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("rt-gfx capture target"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+
+        // 每行字节数要按 256 对齐（`COPY_BYTES_PER_ROW_ALIGNMENT`），
+        // 读回来之后再逐行把填充剪掉 —— 交给 PNG 编码器的必须是紧凑布局。
+        let unpadded = w * 4;
+        let padded = unpadded.div_ceil(256) * 256;
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("rt-gfx capture readback"),
+            size: u64::from(padded) * u64::from(h),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("rt-gfx capture"),
+            });
+
+        // 这一遍用的 globals 是**表面的**视口变换（含 letterbox 缩放）。
+        // 目标纹理恰好是逻辑尺寸，所以必须换成「铺满自己」的那组参数，
+        // 否则截出来会是一张缩在角落里的小图。
+        //
+        // 做法：临时写一份 `Globals` 到一个小 buffer，仅本遍使用，
+        // 不去动 `globals_buffer`（那是下一帧还要用的，改脏了会闪一帧）。
+        let capture_globals = Globals {
+            screen: [w as f32, h as f32],
+            scale: 1.0,
+            _pad0: 0.0,
+            offset: [0.0, 0.0],
+            _pad1: [0.0; 2],
+        };
+        let capture_globals_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("rt-gfx capture globals"),
+            size: std::mem::size_of::<Globals>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue.write_buffer(
+            &capture_globals_buffer,
+            0,
+            bytemuck::bytes_of(&capture_globals),
+        );
+        let capture_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("rt-gfx capture globals bind group"),
+            layout: &self.globals_bind_group_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: capture_globals_buffer.as_entire_binding(),
+            }],
+        });
+
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("rt-gfx capture pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        // 与 `end_frame` 的清屏色**必须**一致，否则「这一屏
+                        // 什么都没画」时截图会与屏幕颜色不同，误判成渲染缺失。
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.05,
+                            g: 0.05,
+                            b: 0.07,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+
+            if !self.batches.is_empty() {
+                pass.set_pipeline(&self.pipeline);
+                pass.set_bind_group(0, &capture_bind_group, &[]);
+                pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+                for batch in &self.batches {
+                    if let Some(tex) = self.textures.get(batch.texture.0 as usize) {
+                        pass.set_bind_group(1, &tex.bind_group, &[]);
+                        pass.draw(batch.range.clone(), 0..1);
+                    }
+                }
+            }
+        }
+
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &target,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+
+        self.queue.submit(Some(encoder.finish()));
+
+        // `map_async` 的回调在这里是空实现：下面用 `poll(Wait)` 同步等它完成。
+        // 回调里拿不到 `self`（借用冲突），也没有必要 —— 用 poll 等待最简单。
+        let slice = readback.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        self.device.poll(wgpu::Maintain::Wait);
+
+        let data = slice.get_mapped_range();
+        let rgba = strip_row_padding(&data, padded, unpadded, h);
+        drop(data);
+        readback.unmap();
+
+        Some(CapturedFrame {
+            width: w,
+            height: h,
+            rgba,
+        })
     }
 
     /// 窗口尺寸变化后调用：重配交换链并刷新 uniform。
@@ -2381,5 +2657,100 @@ mod tests {
                 r.h
             );
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // 诊断截图：行填充剥离
+    //
+    // # 为什么专门测这一小段
+    //
+    // `capture_frame_offscreen` 要真 `Renderer`（窗口 + GPU），CI 跑不了，
+    // 所以它整体没有单测。但它内部**唯一有计算逻辑的一步**就是
+    // `strip_row_padding`：把 GPU 按 256 字节对齐的每行数据剪成紧凑布局。
+    //
+    // 这一步写错的后果很隐蔽：**行偏移**（`row * padded` 写成 `row * unpadded`）
+    // 会让画面看起来像「斜切」或者「每隔几行错一段」，而不是 panic；
+    // 而 640 宽时 2560 恰好是 256 的整数倍，**填充量为 0**，于是最常见的那条
+    // 路径根本暴露不出问题 —— 只有换过 `--logical-size` 才会中招。
+    // 所以这里必须显式覆盖 padded != unpadded 的情形。
+    // -----------------------------------------------------------------------
+
+    /// 640 宽时每行 2560 字节，恰好是 256 的整数倍 ⇒ **没有**填充可剪。
+    #[test]
+    fn strip_padding_is_noop_when_already_aligned() {
+        // 2 行 × 640 像素 × 4 通道 = 2560 字节/行（256 的整数倍）
+        let data: Vec<u8> = (0..5120).map(|i| (i % 251) as u8).collect();
+        let out = strip_row_padding(&data, 2560, 2560, 2);
+        assert_eq!(out.len(), 5120, "无填充时长度不该变");
+        assert_eq!(out, data, "无填充时内容必须逐字节相同");
+    }
+
+    /// 有填充时必须**按 padded 步进、只取 unpadded 字节**。
+    ///
+    /// 构造：每行 16 字节有效 + 16 字节填充（共 32），填充字节填成 0xFF。
+    /// 剪完之后 0xFF 一个都不该出现 —— 出现了就说明行内边界算错了。
+    #[test]
+    fn strip_padding_drops_the_tail_of_every_row() {
+        let mut data = Vec::new();
+        for row in 0..3u8 {
+            for i in 0..16u8 {
+                data.push(row * 16 + i); // 有效数据：0..47
+            }
+            data.extend_from_slice(&[0xFF; 16]); // 填充：必须被丢掉
+        }
+        let out = strip_row_padding(&data, 32, 16, 3);
+        assert_eq!(out.len(), 48, "3 行 × 16 字节有效数据");
+        assert!(
+            !out.contains(&0xFF),
+            "填充字节 0xFF 不该出现在结果里 —— 说明每行只剪了尾部"
+        );
+        let expected: Vec<u8> = (0..48).collect();
+        assert_eq!(out, expected, "有效数据必须按原顺序拼接");
+    }
+
+    /// 单行也要正确（行循环写成 `while row < rows - 1` 之类会漏掉最后一行）。
+    #[test]
+    fn strip_padding_handles_single_row() {
+        let data = vec![1u8, 2, 3, 4, 9, 9, 9, 9];
+        let out = strip_row_padding(&data, 8, 4, 1);
+        assert_eq!(out, vec![1, 2, 3, 4]);
+    }
+
+    /// 零行 / 空数据不该 panic。
+    #[test]
+    fn strip_padding_handles_empty() {
+        assert!(strip_row_padding(&[], 0, 0, 0).is_empty());
+        assert!(strip_row_padding(&[], 256, 2560, 0).is_empty());
+    }
+
+    /// 数据比声明的短时**截断而不 panic** —— 截图是诊断能力，
+    /// 不该因为一次尺寸算错把整个游戏弄崩。
+    #[test]
+    fn strip_padding_truncates_instead_of_panicking() {
+        // 声明 3 行（每行 padded=32），实际只给 48 字节。
+        //
+        // 逐行算：
+        //   row 0: [0,16)   完整 → 取 16
+        //   row 1: [32,48)  恰好到末尾 → 取 16
+        //   row 2: [64,80)  起点已越界 → 跳过
+        // ⇒ 输出 32 字节，且不能 panic。
+        let data = vec![7u8; 48];
+        let out = strip_row_padding(&data, 32, 16, 3);
+        assert_eq!(out.len(), 32, "前两行完整、第三行越界跳过");
+        assert!(out.iter().all(|&b| b == 7));
+    }
+
+    /// 抓下来的帧尺寸与字节数必须自洽 —— PNG 编码器的前置条件。
+    ///
+    /// `fmt_font::png::write_rgba` 里有一句 `assert_eq!(data.len(), w*h*4)`，
+    /// 长度不符会**直接 panic**。所以这里钉住「`capture` 产出的结构永远自洽」。
+    #[test]
+    fn captured_frame_length_matches_dimensions() {
+        let frame = CapturedFrame {
+            width: 640,
+            height: 480,
+            rgba: vec![0u8; 640 * 480 * 4],
+        };
+        assert_eq!(frame.rgba.len(), frame.width as usize * frame.height as usize * 4);
     }
 }

@@ -757,6 +757,10 @@ pub(crate) fn windowed_adv(script: Option<&str>, mode: GameMode) -> ExitCode {
                 wait_left: 0.0,
                 exit_handle: exit_for_scene.clone(),
                 state_ended: false,
+                shot: ShotConfig::from_env(),
+                shots_taken: 0,
+                shot_last_page: u32::MAX,
+                pages_shown: 0,
             };
             scene.begin_page();
             let sprites = scene.sprites(renderer);
@@ -796,7 +800,20 @@ pub(crate) fn windowed_adv(script: Option<&str>, mode: GameMode) -> ExitCode {
                     // （按键/鼠标/重绘请求）会唤醒它，`on_input` 照常跑，
                     // 随后 `dispatch()` 的 `request_redraw()` 保证画面至少重绘一次。
                     anim.set(scene.busy());
-                    scene.sprites(renderer)
+                    // 诊断截图（只在设了 `GA_SHOT_DIR` 时生效）。
+                    //
+                    // # 为什么这两句在 `scene.sprites(renderer)` 之前 / 之后
+                    //
+                    // `maybe_request_shot` 只**打标志**，真正的读回在
+                    // `end_frame` 内部、本帧顶点已经攒好之后 —— 所以它必须在
+                    // `sprites()` **之前**调，否则这一帧的绘制还没产生。
+                    //
+                    // `flush_shot` 取的是**上一帧**已读回的结果（`end_frame`
+                    // 结束时才可用），所以放在 `sprites()` 之后、且不影响本帧。
+                    let _ = scene.maybe_request_shot(renderer);
+                    let sprites = scene.sprites(renderer);
+                    scene.flush_shot(renderer);
+                    sprites
                 }
                 None => Vec::new(),
             }
@@ -942,6 +959,18 @@ fn tick_countdown(left_ms: f32, dt_secs: f32) -> (f32, bool) {
     } else {
         (left, false)
     }
+}
+
+/// 把一段台词截到 `max` 个**字符**（不是字节），用于日志单行显示。
+///
+/// 用 `chars().take()` 而不是字节切片：台词是 UTF-8 中文，按字节切会
+/// 切在字符中间直接 panic（"byte index N is not a char boundary"）。
+fn truncate_for_log(text: &str, max: usize) -> String {
+    let mut out: String = text.chars().take(max).collect();
+    if text.chars().count() > max {
+        out.push('…');
+    }
+    out
 }
 
 /// `\Exit(n)` 的 `n` 对应的目标 director，用一句人话说明。
@@ -1352,6 +1381,67 @@ struct AdvScene {
     /// [`Self::tick`] 与 [`Self::advance`] 都提前返回 ⇒ 画面冻结在最后一帧。
     /// 玩家仍可 Esc 开菜单、点关窗按钮退出。
     state_ended: bool,
+    /// 诊断截图配置（`GA_SHOT_DIR` / `GA_SHOT_EVERY`）。`None` = 不截图。
+    ///
+    /// # 为什么走环境变量而不是 `--shot`
+    ///
+    /// 截图是**诊断能力**，不是玩家功能。加进 [`crate::cli::Cli`] 会让它出现在
+    /// `--help` 里、成为要维护的公开开关面，而它只服务于「证明画面真的有内容」
+    /// 这一类一次性验证。环境变量对玩家隐形、对排查者够用，也不用动发布路径的
+    /// 参数校验（`cli.rs` 里每加一个开关都要配测试）。
+    shot: Option<ShotConfig>,
+    /// 已经存了多少张（用于 `adv_NNN.png` 的编号与「每 N 页一张」的判据）。
+    shots_taken: u32,
+    /// 上一次截图时 `pages_shown` 的值 —— 用来判断「这确实是新的一页」。
+    ///
+    /// 为什么需要它：`on_frame` 每帧都跑，而同一页可能连跑几十帧（打字机）。
+    /// 只按帧数截会得到几十张一模一样的图，占满磁盘还看不出差别。
+    shot_last_page: u32,
+    /// 累计显示过多少页（`begin_page` 递增）。
+    pages_shown: u32,
+}
+
+/// 诊断截图的运行期配置，由环境变量读出来（见 [`AdvScene::shot`] 字段）。
+///
+/// 两个环境变量：
+///
+/// | 变量 | 含义 | 默认 |
+/// |---|---|---|
+/// | `GA_SHOT_DIR` | 存图目录 | `target/shots` |
+/// | `GA_SHOT_EVERY` | 每显示 N 页存一张（0 = 只在按 F12 时存） | `1` |
+///
+/// 只要设了 `GA_SHOT_DIR` 就开启截图；不设则整块能力关闭（玩家路径零开销）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ShotConfig {
+    dir: std::path::PathBuf,
+    every: u32,
+}
+
+impl ShotConfig {
+    /// 从环境变量读配置。没设 `GA_SHOT_DIR` 就返回 `None`（不开启）。
+    ///
+    /// 解析失败时**打印原因并关闭**，不静默：一个写错的 `GA_SHOT_EVERY`
+    /// 会让「怎么一张图都没有」变成查不出的问题。
+    fn from_env() -> Option<Self> {
+        let dir = std::env::var("GA_SHOT_DIR").ok()?;
+        if dir.trim().is_empty() {
+            return None;
+        }
+        let every = match std::env::var("GA_SHOT_EVERY") {
+            Ok(raw) => match raw.trim().parse::<u32>() {
+                Ok(n) => n,
+                Err(_) => {
+                    println!("  [截图] GA_SHOT_EVERY={raw:?} 不是数字，改用默认 1");
+                    1
+                }
+            },
+            Err(_) => 1,
+        };
+        Some(Self {
+            dir: std::path::PathBuf::from(dir),
+            every,
+        })
+    }
 }
 
 /// 选项框的运行期状态：版式 + 选项原文 + 光标。
@@ -1382,6 +1472,93 @@ impl AdvScene {
         let counts = adv_text::page_line_counts(self.driver.state());
         self.typing.start_page(&counts);
         self.pending_page = false;
+        // 页计数：截图的「每 N 页一张」与「这一页是否已经截过」都以它为准。
+        //
+        // 为什么在这里递增而不是在 `advance()` 里：`begin_page` 是**唯一**
+        // 的「换了一屏内容」入口（打字机重新开始的那一点）。放在别处会漏掉
+        // `Stalled` / `End` 那几条会调 `begin_page` 的路径。
+        self.pages_shown = self.pages_shown.saturating_add(1);
+    }
+
+    /// 诊断截图：这一帧要不要存一张图，要就发请求。
+    ///
+    /// 每帧从 `on_frame` 调（见 [`windowed_adv`] 的装配处）。
+    ///
+    /// # 为什么判据是「这一页打完字」而不是「换了一页」
+    ///
+    /// 第一版挂在 `begin_page()`（页刚开），结果 19 张里 **12 张是「有框无字」** ——
+    /// 打字机一个字符都还没输出。那批图能证明「背景和对话框画出来了」，
+    /// 但**证明不了台词文字画出来了**，而这恰恰是最该验证的一项。
+    ///
+    /// 改成 `typing.is_page_done()` 之后每张图都是**完整的一屏**：
+    /// 立绘淡入已结束、文字全部出完。代价是如果一个页面玩家一直不按回车，
+    /// 只会截到一张（有 `shot_last_page` 去重）—— 这正是想要的。
+    ///
+    /// 返回 `true` 表示已经向 `renderer` 发了 `request_capture()`，
+    /// 调用方**不要**据此再画一遍；真正的读回发生在 `end_frame` 内部。
+    fn maybe_request_shot(&mut self, renderer: &mut Renderer) -> bool {
+        let Some(cfg) = self.shot.as_ref() else {
+            return false;
+        };
+        if cfg.every == 0 {
+            // 0 = 不自动截（留给将来的手动触发）。
+            return false;
+        }
+        // 同一页只截一张：`shot_last_page` 记住上次截图时的页号。
+        if self.shot_last_page == self.pages_shown {
+            return false;
+        }
+        // ★ 本页必须已经打完字 —— 否则截到的是「有框无字」，
+        // 证明不了文字层。（教训写在函数文档里。）
+        if !self.typing.is_page_done() {
+            return false;
+        }
+        // 每 `every` 页一张：第 1 页就该有图，所以用 `(pages - 1) % every`。
+        if (self.pages_shown.saturating_sub(1)) % cfg.every != 0 {
+            return false;
+        }
+        self.shot_last_page = self.pages_shown;
+        renderer.request_capture();
+        true
+    }
+
+    /// 把 `renderer` 上一帧读回的像素存成 `{dir}/adv_NNN.png`。
+    ///
+    /// 每帧从 `on_frame` 调。没图可存时立刻返回。
+    fn flush_shot(&mut self, renderer: &mut Renderer) {
+        let Some(cfg) = self.shot.as_ref() else {
+            return;
+        };
+        let Some(frame) = renderer.take_capture() else {
+            return;
+        };
+        self.shots_taken = self.shots_taken.saturating_add(1);
+        let path = cfg.dir.join(format!(
+            "adv_{:03}.png",
+            self.shots_taken
+        ));
+        match fmt_font::png::write_rgba(&path, &frame.rgba, frame.width, frame.height) {
+            Ok(()) => {
+                // 打一行「存了哪张、多大、这一屏是什么」——
+                // 光看文件名看不出内容，日志里带上台词才便于回查。
+                let first = self
+                    .driver
+                    .state()
+                    .lines
+                    .first()
+                    .map(|s| s.as_str())
+                    .unwrap_or("");
+                println!(
+                    "  [截图] {} ({}x{}) 第 {} 页：{}",
+                    path.display(),
+                    frame.width,
+                    frame.height,
+                    self.pages_shown,
+                    truncate_for_log(first, 40)
+                );
+            }
+            Err(e) => println!("  [截图] 写盘失败 {}：{e}", path.display()),
+        }
     }
 
     /// 每帧推进。
@@ -4133,5 +4310,142 @@ mod script_end_tests {
                  三处（tick / advance / busy）必须**成对**存在，见本模块文档的表。"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod screenshot_tests {
+    //! 诊断截图（`GA_SHOT_DIR` / `GA_SHOT_EVERY`）的配置与触发判据。
+    //!
+    //! # 为什么要测这个
+    //!
+    //! 截图是**验证「玩家到底看见了什么」**的唯一手段 —— 在这之前，
+    //! 所有验证都是日志级的（"脚本推进了" ≠ "画面上有东西"）。
+    //!
+    //! 但截图本身很容易**假绿**：第一版的触发点挂在 `begin_page()`（页刚开），
+    //! 结果 19 张里 12 张是「有框无字」—— 打字机一个字符都还没输出。
+    //! 那批图能证明背景和对话框存在，**却证明不了台词文字存在**，
+    //! 而文字恰恰是最该验证的一项。
+    //!
+    //! ⇒ 触发判据必须是「**这一页已经打完字**」。
+    //!
+    //! # 为什么测源码结构
+    //!
+    //! 与 `script_end_tests` 同一个理由：`AdvScene` 需要 `Renderer` + 字体 +
+    //! `.rat` 资源才能构造，单元测试里造不出来。能钉住的是**契约**。
+
+    const SRC: &str = include_str!("mod.rs");
+    use super::{truncate_for_log, ShotConfig};
+
+    /// 截「这一页」的时刻必须等打字机打完。
+    ///
+    /// 去掉 `is_page_done()` 判断后，截图会大量落在「有框无字」状态，
+    /// 而**其他所有测试仍然全绿** —— 这正是它需要被钉住的原因。
+    #[test]
+    fn shot_waits_for_the_page_to_finish_typing() {
+        let start = SRC
+            .find("fn maybe_request_shot")
+            .expect("找不到 `maybe_request_shot` —— 截图触发被删了？");
+        let body = &SRC[start..];
+        let end = body.find("\n    /// ").unwrap_or(body.len().min(3000));
+        let body = &body[..end];
+
+        assert!(
+            body.contains("is_page_done()"),
+            "`maybe_request_shot` 里没有 `is_page_done()` 判断 ——\n\
+             截图会落在打字机还没输出任何字符的时刻，存下来的是「有框无字」的图。\n\
+             那种图**证明不了台词文字画出来了**，而这正是本能力存在的理由。"
+        );
+    }
+
+    /// 同一页不能重复截 —— 否则一页几十帧会写几十张一样的图。
+    #[test]
+    fn shot_is_deduplicated_per_page() {
+        let start = SRC.find("fn maybe_request_shot").expect("找不到触发函数");
+        let body = &SRC[start..];
+        let end = body.find("\n    /// ").unwrap_or(body.len().min(3000));
+        let body = &body[..end];
+
+        assert!(
+            body.contains("shot_last_page"),
+            "`maybe_request_shot` 没有用 `shot_last_page` 去重 ——\n\
+             同一页会按帧重复截图（打字机要跑几十帧），磁盘会被刷满且看不出差别。"
+        );
+    }
+
+    /// 没设 `GA_SHOT_DIR` 时整块能力关闭 ⇒ **玩家路径零开销**。
+    #[test]
+    fn shot_is_off_unless_enabled_by_env() {
+        let start = SRC.find("fn from_env()").expect("找不到 `ShotConfig::from_env`");
+        let body = &SRC[start..];
+        let end = body.find("\n    }\n").map(|i| i + 7).unwrap_or(body.len().min(2000));
+
+        assert!(
+            body[..end].contains("GA_SHOT_DIR"),
+            "`from_env` 没读 `GA_SHOT_DIR` —— 那就没有开关了"
+        );
+        assert!(
+            body[..end].contains("?") || body[..end].contains("None"),
+            "`from_env` 必须在没设环境变量时返回 `None`，\n\
+             否则截图会对所有玩家默认开启，每 N 页往磁盘写一张 1.2 MB 的 PNG。"
+        );
+    }
+
+    /// 环境变量解析：非数字的 `GA_SHOT_EVERY` 要退化成 1，而不是整块失效。
+    ///
+    /// 这条**能直接测**（`from_env` 只读环境变量，不碰 GPU），所以不靠源码扫描。
+    #[test]
+    fn bad_shot_every_falls_back_to_one() {
+        // 这个测试会改进程级环境变量，与其他测试并发写会互相干扰，
+        // 所以在同一个测试里串行做完再还原。
+        let dir_key = "GA_SHOT_DIR";
+        let every_key = "GA_SHOT_EVERY";
+        let old_dir = std::env::var(dir_key).ok();
+        let old_every = std::env::var(every_key).ok();
+
+        std::env::set_var(dir_key, "target/shots_test");
+        std::env::set_var(every_key, "not-a-number");
+        let cfg = ShotConfig::from_env();
+        assert_eq!(
+            cfg.map(|c| c.every),
+            Some(1),
+            "非数字的 `GA_SHOT_EVERY` 应当退化成 1，而不是让截图整块失效"
+        );
+
+        // 没有 `GA_SHOT_DIR` ⇒ 关闭。
+        std::env::remove_var(dir_key);
+        std::env::remove_var(every_key);
+        assert!(
+            ShotConfig::from_env().is_none(),
+            "没设 `GA_SHOT_DIR` 时必须返回 `None`（玩家路径不截图）"
+        );
+
+        // 还原现场，避免影响其他测试。
+        match old_dir {
+            Some(v) => std::env::set_var(dir_key, v),
+            None => std::env::remove_var(dir_key),
+        }
+        match old_every {
+            Some(v) => std::env::set_var(every_key, v),
+            None => std::env::remove_var(every_key),
+        }
+    }
+
+    /// `truncate_for_log` 必须按**字符**截断，不能按字节。
+    ///
+    /// 台词全是中文：按字节切会切在 UTF-8 字符中间直接 panic
+    /// （"byte index N is not a char boundary"）。
+    #[test]
+    fn truncate_for_log_is_char_safe() {
+        let s = "在敌方舰队中，发现了之前那位和我们交过手的战舰。";
+        let cut = truncate_for_log(s, 5);
+        assert_eq!(cut.chars().count(), 6, "5 个字符 + 省略号");
+        assert!(cut.ends_with('…'));
+        assert!(s.starts_with(&cut[..cut.len() - '…'.len_utf8()]));
+
+        // 不超长时不加省略号。
+        assert_eq!(truncate_for_log("明白。", 10), "明白。");
+        // 空串安全。
+        assert_eq!(truncate_for_log("", 3), "");
     }
 }

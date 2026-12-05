@@ -89,7 +89,7 @@ pub mod window;
 pub use clock::{AutoPageSpeed, AutoPageTimer, Deadline};
 pub use input::{to_game_coords, InputEvent, Viewport};
 pub use repeat::{KeyRepeat, RepeatKey, REPEAT_DELAY_MS, REPEAT_INTERVAL_MS};
-pub use renderer::{RenderError, Renderer, TextureId, Vertex, ViewTransform};
+pub use renderer::{CapturedFrame, RenderError, Renderer, TextureId, Vertex, ViewTransform};
 pub use window::{App, FrameFn, InputFn, SetupFn, SpriteDraw};
 
 /// 原版画面的**默认**逻辑分辨率（`docs/11` §6 的矩形都对得上 640×480）。
