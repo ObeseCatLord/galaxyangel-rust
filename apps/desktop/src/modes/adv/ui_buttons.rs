@@ -840,6 +840,55 @@ pub struct ButtonPlan<'a> {
     pub sprites: Vec<ButtonSprite<'a>>,
 }
 
+/// 一次点击命中的按钮（**纯数据**，不带生命周期，便于跨函数传递与单测）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hit {
+    /// 哪一组
+    pub group: Group,
+    /// 哪个图标
+    pub icon: Icon,
+    /// `Adv.tbl` 下标（日志用）
+    pub id: u32,
+    /// 命中的屏幕矩形 `(x, y, w, h)`（日志用）
+    pub rect: (i32, i32, u32, u32),
+}
+
+/// 点击 `(x, y)` 落在哪个按钮上；没命中返回 `None`。
+///
+/// # 为什么单独抽成自由函数而不是 `ButtonPlan` 的方法
+///
+/// `ButtonPlan<'a>` 借着 `ButtonSet`（内部有 `&'a str` 贴图名），
+/// 而 `AdvScene::handle()` 里同时还要可变借 `self`（改 `auto_mode` 等）。
+/// 返回一个**不带生命周期**的 [`Hit`]，借用就在函数内结束，
+/// 调用方拿着纯数据去做动作，不会与 `&mut self` 打架。
+///
+/// 命中区就是每张图 T32 头里的 `(pos_x, pos_y, width, height)` ——
+/// 与 `push_buttons`/`cursor_hot_rects` 用的是**同一份**数据，
+/// 不另写一套坐标常量（换高清 mod 时自动跟上）。
+///
+/// # 重叠时谁赢
+///
+/// `plan.sprites` 已按 `priority` **升序**排好（后者盖前者），
+/// 所以这里**逆序**找：先问最上面那个。三个 A 组按钮实际不重叠，
+/// 但 B/C 组与 A 组的位置关系没查清，输赢顺序至少要跟「看起来在最上面的」
+/// 一致，否则玩家点到的会和他看到的不是同一个。
+pub fn hit_test(plan: &ButtonPlan<'_>, x: f32, y: f32) -> Option<Hit> {
+    for s in plan.sprites.iter().rev() {
+        let (bx, by) = (s.x as f32, s.y as f32);
+        let (bw, bh) = (s.width as f32, s.height as f32);
+        // 左闭右开：和像素栅格化的习惯一致，避免相邻按钮在边界上双命中。
+        if x >= bx && x < bx + bw && y >= by && y < by + bh {
+            return Some(Hit {
+                group: s.group,
+                icon: s.icon,
+                id: s.id,
+                rect: (s.x, s.y, s.width, s.height),
+            });
+        }
+    }
+    None
+}
+
 impl<'a> ButtonPlan<'a> {
     /// 出一帧的画法。
     ///
@@ -2367,5 +2416,175 @@ mod tests {
              uibtn_groups_x_states_grid.png\n  uibtn_group_a_zoom.png",
             dir.display()
         );
+    }
+
+    // --------------------------------------------------------------- 点击命中
+    //
+    // # 为什么这批测试是「用户实测驱动」的
+    //
+    // 用户原话：「**点按钮没反应，但点画面空白处能推进**」。
+    // 实测（`target/click_real.ps1`，真实光标点击）确认了准确机制：
+    // 点 Auto 按钮和点 ✕ 按钮在日志里产生的都是 `[输入] Click` 然后**推进一页**，
+    // 完全没有按钮动作 —— 因为 `handle()` 里 `Click` 直接落进了推进分支。
+    //
+    // 下面这批钉住「命中判定」本身。判断逻辑一旦错位，
+    // 症状是「点 A 按钮触发了 B 动作」这种极难从截图看出来的问题。
+
+    /// 造一个只有 A 组三个按钮的 plan，几何取 `docs/80` §1.1 的实测值。
+    fn group_a_plan<'a>() -> ButtonPlan<'a> {
+        ButtonPlan {
+            sprites: vec![
+                ButtonSprite {
+                    group: Group::A,
+                    icon: Icon::Auto,
+                    state: State::Normal,
+                    id: 1,
+                    resource: "auto.t32",
+                    x: 534,
+                    y: 357,
+                    width: 40,
+                    height: 23,
+                    priority: 4384,
+                },
+                ButtonSprite {
+                    group: Group::A,
+                    icon: Icon::Toggle,
+                    state: State::Normal,
+                    id: 2,
+                    resource: "toggle.t32",
+                    x: 574,
+                    y: 360,
+                    width: 23,
+                    height: 23,
+                    priority: 4384,
+                },
+                ButtonSprite {
+                    group: Group::A,
+                    icon: Icon::Close,
+                    state: State::Normal,
+                    id: 3,
+                    resource: "close.t32",
+                    x: 597,
+                    y: 357,
+                    width: 23,
+                    height: 23,
+                    priority: 4384,
+                },
+            ],
+        }
+    }
+
+    /// 三个按钮的**中心**各自命中自己 —— 这是最基本的正确性。
+    #[test]
+    fn hit_test_finds_each_group_a_button_at_its_centre() {
+        let plan = group_a_plan();
+        for (cx, cy, want) in [
+            (554.0, 368.5, Icon::Auto),
+            (585.5, 371.5, Icon::Toggle),
+            (608.5, 368.5, Icon::Close),
+        ] {
+            let hit = hit_test(&plan, cx, cy)
+                .unwrap_or_else(|| panic!("({cx},{cy}) 应当命中 {want:?}，实际没命中任何按钮"));
+            assert_eq!(hit.icon, want, "({cx},{cy}) 命中了 {:?}", hit.icon);
+            assert_eq!(hit.group, Group::A);
+        }
+    }
+
+    /// 按钮**之间**的空隙不命中 —— 否则会「点空白却触发按钮」。
+    ///
+    /// Auto 右边界 574，Toggle 左边界 574；Toggle 右边界 597，Close 左边界 597。
+    /// 三个按钮横向紧邻，纵向 y 357..380 / 360..383。
+    #[test]
+    fn hit_test_misses_gaps_and_far_areas() {
+        let plan = group_a_plan();
+        for (x, y) in [
+            (200.0, 150.0), // 画面左上，远离按钮栏
+            (350.0, 300.0), // 正文中部
+            (533.0, 368.0), // Auto 左边一格
+            (620.0, 368.0), // Close 右边
+            (554.0, 340.0), // Auto 上方
+            (554.0, 385.0), // Auto 下方（略超）
+        ] {
+            assert!(
+                hit_test(&plan, x, y).is_none(),
+                "({x},{y}) 不该命中任何按钮，实际命中 {:?}",
+                hit_test(&plan, x, y)
+            );
+        }
+    }
+
+    /// 边界是**左闭右开**：左上角命中，右下角不命中。
+    #[test]
+    fn hit_test_bounds_are_half_open() {
+        let plan = group_a_plan();
+        // Auto: x 534..574, y 357..380
+        assert!(hit_test(&plan, 534.0, 357.0).is_some(), "左上角应当命中");
+        assert!(
+            hit_test(&plan, 573.99, 379.99).is_some(),
+            "右下角内侧应当命中"
+        );
+        assert!(
+            hit_test(&plan, 574.0, 368.0).is_none() || hit_test(&plan, 574.0, 368.0).unwrap().icon != Icon::Auto,
+            "x=574 已出 Auto 右边界（可能命中紧邻的 Toggle，但**不能**算 Auto）"
+        );
+    }
+
+    /// 重叠时**上层（priority 大）先赢**。
+    ///
+    /// `plan.sprites` 按 priority 升序，所以命中要从后往前找。
+    /// 如果写成从前向后，玩家点到的是「被盖住的那个」——
+    /// 现象是「点了没反应」或「触发了别的按钮」。
+    #[test]
+    fn hit_test_prefers_the_topmost_sprite() {
+        let plan = ButtonPlan {
+            sprites: vec![
+                ButtonSprite {
+                    group: Group::A,
+                    icon: Icon::Auto,
+                    state: State::Normal,
+                    id: 1,
+                    resource: "below",
+                    x: 100,
+                    y: 100,
+                    width: 50,
+                    height: 50,
+                    priority: 100, // 先画，压在下面
+                },
+                ButtonSprite {
+                    group: Group::A,
+                    icon: Icon::Close,
+                    state: State::Normal,
+                    id: 3,
+                    resource: "above",
+                    x: 110,
+                    y: 110,
+                    width: 50,
+                    height: 50,
+                    priority: 200, // 后画，盖在上面
+                },
+            ],
+        };
+        // (120,120) 同时在两者内：应当是后画的 Close 赢。
+        let hit = hit_test(&plan, 120.0, 120.0).expect("应当命中");
+        assert_eq!(hit.icon, Icon::Close, "重叠区应当由 priority 大的赢");
+        // 只有下层覆盖到的点，仍然命中下层。
+        let hit = hit_test(&plan, 105.0, 105.0).expect("应当命中下层");
+        assert_eq!(hit.icon, Icon::Auto);
+    }
+
+    /// 空 plan 不该 panic（按钮资源加载失败时就是这个状态）。
+    #[test]
+    fn hit_test_on_empty_plan_returns_none() {
+        let plan = ButtonPlan::default();
+        assert!(hit_test(&plan, 0.0, 0.0).is_none());
+        assert!(hit_test(&plan, 554.0, 368.0).is_none());
+    }
+
+    /// 负坐标与画面外不该 panic，也不该误命中。
+    #[test]
+    fn hit_test_handles_out_of_screen_coords() {
+        let plan = group_a_plan();
+        assert!(hit_test(&plan, -100.0, -100.0).is_none());
+        assert!(hit_test(&plan, 1e9, 1e9).is_none());
     }
 }

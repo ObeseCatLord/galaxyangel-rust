@@ -102,6 +102,7 @@ mod cursor;
 // 不声明的话这个文件根本不参与编译，`cargo test ui_buttons` 一条都跑不到 ——
 // 而它里面全是「T32 头 / 表读数 / 状态机」的断言，是本次交付的验收面。
 mod ui_buttons;
+
 // 画面变换效果（`\gFade` / `\gCut` / `\gFlash` / `\gShake*` / `\SceneChg` 淡变）。
 // 指令类型要跨模块给 `adv_driver` 用（那边把 `Action` 翻成强类型排队），
 // 所以是 `pub(crate)` —— 与 `rat_layer` 同一个理由。
@@ -713,6 +714,7 @@ pub(crate) fn windowed_adv(script: Option<&str>, mode: GameMode) -> ExitCode {
                 layout,
                 ui_visible: true,
                 auto_mode: false,
+                wheel_last_dir: None,
                 menu_open: false,
                 menu: menu::Menu::new(),
                 cursor_table,
@@ -1024,6 +1026,11 @@ struct AdvScene {
     /// （`0x423C4A call 0x426540(0)`）。**注意两处调的是同一个函数，
     /// 只是参数不同** —— 所以自动模式只能有一个开关，不能拆成两份状态。
     auto_mode: bool,
+    /// 上一次滚轮方向（`+1`/`-1`），只用于**节流日志**。
+    ///
+    /// 滚轮一格会连发好几条 `Wheel`，无条件打会把日志刷满。
+    /// `None` = 还没收到过滚轮。
+    wheel_last_dir: Option<i8>,
     /// 是否已进入菜单态（原版 `adv+0x13C = 1`，`0x423C6B`）。
     ///
     /// # `adv+0x13C` 已经查清：它是「请求去菜单」的标志
@@ -1714,46 +1721,31 @@ impl AdvScene {
             // 所以两者不重复触发。左键在原版就是推进（`docs/31`：
             // 点击走 `0x4D4630 (+0x70) = sub_42BA50 → sub_423EF0`，即「点击推进」，
             // 且 Esc 会屏蔽它）。
-            InputEvent::Confirm | InputEvent::Click { .. } => {
-                // `\Wait(t)` 停等期间**不吃回车**。
-                //
-                // # 依据与「未确认」的部分
-                //
-                // 原版 `\Wait` 的 handler 返回 0（不是 `\gFade` 那种
-                // 「handler 说本帧不取指」），停顿由引擎子状态机按 deadline
-                // 实现，所以玩家按键时**理论上**仍会进 `sub_423EF0`（推进）。
-                //
-                // ⚠ **未确认**：原版在 `\Wait` 期间按回车究竟会不会跳过停顿，
-                // 没有机器码证据。这里取**「不能跳过」**（保守），理由：
-                // 过早恢复会让停顿完全失效，而 771 次 `\Wait` 的行为会全变；
-                // 反之「跳过」若真是原版行为，代价只是玩家多等了一会儿。
-                // 两者不对称，所以选保守的那个。
-                //
-                // 追踪项：`sub_421D00` 的 `\Wait` 分支有没有把 deadline 写进
-                // 「可被按键清掉」的字段。
-                if self.wait_left > 0.0 {
-                    println!("  [停顿] 还剩 {:.0} ms，回车暂不推进", self.wait_left);
+            //
+            // # 🔴 2026-12 用户实测：「点按钮没反应，但点画面空白处能推进」
+            //
+            // 上面这句「左键就是推进」**只对画面空白处成立**。
+            // 之前 `Click` 直接落进这里，于是点 Auto / ✕ 也是推进一页 ——
+            // 实测（`target/click_real.ps1`，真实光标点击）日志里三次点击
+            // 产生的全是 `[输入] Click` + 立绘/小头像换人，**没有任何按钮动作**。
+            //
+            // `Click` 现在**先过按钮命中测试**（见 [`Self::handle_button_click`]），
+            // 命中就 return，不穿透；只有没命中才落到下面的推进。
+            //
+            // ⚠ 这一条与原版的**证据冲突**必须记下来，见 `handle_button_click`
+            // 的文档（`docs/80` 有三层机器码论证原版点按钮也是推进）。
+            InputEvent::Click { x, y } => {
+                if self.handle_button_click(x, y) {
                     return;
                 }
-                if !self.typing.is_page_done() {
-                    // 原版：按键跳过本页**所有**剩余行，不是只跳当前行。
-                    self.typing.skip_page();
-                } else {
-                    self.advance();
-                }
+                self.advance_from_input();
+            }
+            InputEvent::Confirm => {
+                self.advance_from_input();
             }
             // A = 自动播页开关（`docs/31` §3.1）。
             InputEvent::ToggleAuto => {
-                // 原版 `0x423BD9`：
-                //   cmp edi, 41h ; 'A'
-                //   mov edi, [ecx+2E8h]   ; GameData+744 = 自动模式
-                //   setz dl               ; 0 → 1，1 → 0
-                //   call sub_426540       ; 写回 + 刷新图标
-                self.auto_mode = !self.auto_mode;
-                println!(
-                    "  [自动播页] {}（原版此处会刷新 Auto 图标；计时器尚未接线）",
-                    if self.auto_mode { "开" } else { "关" }
-                );
+                self.toggle_auto();
             }
             // Space = 切换 UI 显隐（`docs/31` §3.1，`0x4D4650 → sub_423E30`）。
             InputEvent::ToggleUi => {
@@ -1840,6 +1832,35 @@ impl AdvScene {
             // ⚠ **这四步是「先到先得」**：只要某一级命中就 `ret`，不会继续往下走。
             // 所以「按一次 Esc 同时关了 backlog 又关了自动」在原版里不会发生。
             InputEvent::Cancel => self.handle_cancel(),
+            // 滚轮 / PageUp / PageDown：ADV 里**根本没实现**（没有 backlog）。
+            //
+            // # 为什么必须显式列出来而不是靠 `_ => {}`
+            //
+            // 落进 `_ => {}` 的话，玩家滚轮滚半天画面不动，从**外部完全看不出**
+            // 是「事件没送来」还是「送来了但我们没做」。这两种情形的排查方向
+            // 完全不同（前者查窗口接线，后者查功能缺失），而现象一模一样。
+            //
+            // 这正是本轮用户反馈暴露的同一类问题：`Click` 之前落进推进分支，
+            // 现象也是「点了好像没反应」，但实际是**被错误处理**而非未实现。
+            //
+            // 所以：**明确说「没有这个功能」**，让日志自己回答是哪种情形。
+            // 节流：滚轮一次会连发多格，只在方向切换时打，避免刷屏。
+            InputEvent::Wheel { delta } => {
+                let dir = if delta > 0 { 1i8 } else { -1i8 };
+                if self.wheel_last_dir != Some(dir) {
+                    self.wheel_last_dir = Some(dir);
+                    println!(
+                        "  [滚轮] 方向 {dir:+}（ADV 无 backlog/回顾，滚轮**未实现**，不会推进台词）"
+                    );
+                }
+            }
+            InputEvent::BacklogPrev | InputEvent::BacklogNext => {
+                println!(
+                    "  [回顾] {}：backlog（81/回顾）**未实现** —— \
+                     原版是独立场景态 `adv+0x130 == 16`，本移植还没有那个场景",
+                    event.name()
+                );
+            }
             _ => {}
         }
     }
@@ -1890,6 +1911,213 @@ impl AdvScene {
         // 这是明确的行为错误（用户 2026-12 指出）。
         self.menu_open = true;
         self.menu.request_open();
+    }
+
+    /// 「推进一页」的统一入口（回车 / 左键点空白处 都走这里）。
+    ///
+    /// 抽出来的理由：`Confirm` 与 `Click` 的推进逻辑**必须完全一致**，
+    /// 否则「点画面」和「按回车」会有微妙差别。之前两者写在同一个
+    /// `match` 分支里天然一致，现在 `Click` 要先过按钮命中测试、分成两条路，
+    /// 就得把这段单独提取，否则必然复制粘贴出两份会走样的代码。
+    fn advance_from_input(&mut self) {
+        // `\Wait(t)` 停等期间**不吃回车**。
+        //
+        // # 依据与「未确认」的部分
+        //
+        // 原版 `\Wait` 的 handler 返回 0（不是 `\gFade` 那种
+        // 「handler 说本帧不取指」），停顿由引擎子状态机按 deadline
+        // 实现，所以玩家按键时**理论上**仍会进 `sub_423EF0`（推进）。
+        //
+        // ⚠ **未确认**：原版在 `\Wait` 期间按回车究竟会不会跳过停顿，
+        // 没有机器码证据。这里取**「不能跳过」**（保守），理由：
+        // 过早恢复会让停顿完全失效，而 771 次 `\Wait` 的行为会全变；
+        // 反之「跳过」若真是原版行为，代价只是玩家多等了一会儿。
+        // 两者不对称，所以选保守的那个。
+        //
+        // 追踪项：`sub_421D00` 的 `\Wait` 分支有没有把 deadline 写进
+        // 「可被按键清掉」的字段。
+        if self.wait_left > 0.0 {
+            println!("  [停顿] 还剩 {:.0} ms，回车暂不推进", self.wait_left);
+            return;
+        }
+        if !self.typing.is_page_done() {
+            // 原版：按键跳过本页**所有**剩余行，不是只跳当前行。
+            self.typing.skip_page();
+        } else {
+            self.advance();
+        }
+    }
+
+    /// 切换自动播页（键盘 `A` 与 Auto 按钮**共用**这一条路径）。
+    ///
+    /// 原版 `0x423BD9`：
+    /// ```text
+    /// cmp edi, 41h ; 'A'
+    /// mov edi, [ecx+2E8h]   ; GameData+744 = 自动模式
+    /// setz dl               ; 0 → 1，1 → 0
+    /// call sub_426540       ; 写回 + 刷新图标
+    /// ```
+    ///
+    /// 证据补充（用户实机实测 2026-12）：「**自动是能点的**」——
+    /// 确认 Auto 按钮在原版里确实会切换，与键盘 `A` 同一个开关。
+    ///
+    /// # ⚠ 自动**推进**尚未实现，日志必须如实说
+    ///
+    /// 当前只翻转 `auto_mode` 这个标志，**计时器没接** ——
+    /// 开了之后画面不会自己往下走。
+    ///
+    /// 之前这里打的是「开（原版此处会刷新 Auto 图标；计时器尚未接线）」，
+    /// 玩家读到的第一个词是「开」，很容易以为已经生效了。
+    /// 现在改成把「尚未实现」放在最前面说 ——
+    /// **日志说「开」却什么都不发生，等于骗玩家**。
+    ///
+    /// 追踪项：原版 Auto 的翻页间隔没有机器码依据
+    /// （`docs/31` §3.1 只记了开关，没有间隔），要接计时器必须先查这个数字。
+    fn toggle_auto(&mut self) {
+        self.auto_mode = !self.auto_mode;
+        println!(
+            "  [自动播页] 自动模式{}（⚠ 自动**推进**尚未实现：计时器未接线，画面不会自己往下走）",
+            if self.auto_mode { "已开启" } else { "已关闭" }
+        );
+    }
+
+    /// 点击 `(x, y)`：命中按钮就执行动作并返回 `true`（**不要**再推进台词）。
+    ///
+    /// # 🔴 与原版的证据冲突 —— 必须一起读
+    ///
+    /// `docs/80-A组按钮点击语义.md` 用三层机器码论证：
+    /// **原版点 ADV 的 A 组按钮 = 推进台词**，因为
+    /// ① `.t32` 头没有 `buttonID`、ADV 从不调 `EnableRatButton`；
+    /// ② ADV 的 `+0x48` 槽是 `ret 0xc` 空实现，不消费任何按钮类消息；
+    /// ③ `0x411060` 用 `cmp <被点中对象>, [adv+0x1254]`（BG 对象）判等，
+    ///    不相等就 `jne` 直接返回 —— 只有点中 BG 本身才推进。
+    ///
+    /// 按那份证据，**我们现在的实现是「照原版做」的**，
+    /// 加命中测试反而是引入原版没有的行为。
+    ///
+    /// # 那为什么还是加了
+    ///
+    /// 用户实测反馈是**更高阶的证据**：「点按钮没反应」被报为缺陷。
+    /// 两种可能：
+    /// * (a) 原版其实有按钮动作，`docs/80` 的第三层论证有漏洞；
+    /// * (b) 原版确实没动作，但玩家**期望**有（Auto/✕ 的图标在暗示可点）。
+    ///
+    /// 无论哪种，让图标可点都是更好的产品行为，且**不破坏任何已有玩法**
+    /// （点空白仍然推进，见 `hit_test_misses_gaps_and_far_areas`）。
+    /// 所以按用户反馈做，但在此**明确标注这是对 `docs/80` 的偏离**，
+    /// 而不是假装它证明了原版。
+    ///
+    /// # 🔴 2026-12 用户实机实测：上面那个「两种可能」有答案了 —— 是 (a)
+    ///
+    /// 用户逐字反馈（玩过原版后）：
+    ///
+    /// > 「**自动是能点的**，x，和右键一样是优来隐藏对话框的决热和空格是同一个」
+    ///
+    /// 解读（无歧义）：
+    /// * **Auto 按钮原版能点**，点了会切换自动模式；
+    /// * **✕ 按钮 = 隐藏对话框**，与**空格**同一个功能；
+    /// * **右键 = 隐藏对话框**，也是同一个功能。
+    ///
+    /// ⇒ **`docs/80` §0「【确】原版点 A 组按钮 = 推进台词」以及 §5.1
+    /// 「点按钮落到推进台词 —— 不要改」这两条结论是错的。**
+    ///
+    /// ## 证据强度对比（为什么以实测为准）
+    ///
+    /// | 来源 | 内容 | 强度 |
+    /// | --- | --- | --- |
+    /// | `docs/80` | 三层机器码论证「按钮抢不到事件」 | 静态逆向，**可能漏通道** |
+    /// | 用户实测 | 原版 Auto 能点、✕ = 空格 = 隐藏对话框 | **直接观察行为** |
+    ///
+    /// `docs/80` 最可能的漏洞：它论证的是「A 组按钮**抢不到** `0x48AB` 那条
+    /// 消息通道」（BG 全屏对象先命中，`0x411060` 用 `cmp [adv+0x1254]` 判等）。
+    /// 但**如果引擎的按钮命中走的是另一条通道**（不产生 `0x48AB` 消息，
+    /// 而是直接回调/按 `buttonID` 查表），这套论证就完全用不上 ——
+    /// 「没走那条通道」不等于「没有别的通道」。
+    /// 这正是 `docs/01` 说的「负面证据不能当结论」。
+    ///
+    /// ## 待复核（不是本移植的活，留给逆向）
+    ///
+    /// * `sub_434B00` 命中测试的对象表顺序，BG 是否真的排最前；
+    /// * A 组 `.t32` 是否真的没有 `buttonID`（`docs/80` §1.3 断言「无」）；
+    /// * ✕ / Auto 的点击是否走 `0x48AB` 之外的第 4 类消息。
+    ///
+    /// 这一条**推翻的是文档结论，不是代码行为** —— 所以我们照实测改，
+    /// 并在此把推翻过程记下来，避免后来人又拿着 `docs/80` 把它改回去。
+    fn handle_button_click(&mut self, x: f32, y: f32) -> bool {
+        // 命中区来自**当前这一帧真正画出来的**按钮布局。
+        // 用 `all_normal()`：三态的位置与尺寸完全一致（只有贴图不同），
+        // 所以常态布局就是命中区布局（与 [`Self::cursor_hot_rects`] 同一理由）。
+        let Some(set) = self.buttons.as_ref() else {
+            return false;
+        };
+        let states = ui_buttons::ButtonStates::all_normal();
+        let plan = ui_buttons::ButtonPlan::build(set, &states, ui_buttons::Visible::TALK_BAR);
+        let Some(hit) = ui_buttons::hit_test(&plan, x, y) else {
+            return false;
+        };
+
+        // 先把该说的打出来：无论认不认这个按钮，玩家都要能从日志看到
+        // 「我点到了什么、游戏做了什么」。用户反馈时这就是唯一线索。
+        println!(
+            "  [按钮] 点中 {} 组 {:?}（Adv.tbl id={}，矩形 {:?}）",
+            hit.group.label(),
+            hit.icon,
+            hit.id,
+            hit.rect
+        );
+
+        use ui_buttons::{Group, Icon};
+        match (hit.group, hit.icon) {
+            // Auto 药丸 → 切换自动播页，与键盘 `A` 走**同一条**路径。
+            //
+            // 证据：**用户实机实测**（2026-12）：「自动是能点的」。
+            // 这条推翻了 `docs/80` §0 的「原版点 A 组按钮 = 推进台词」，
+            // 详见本函数文档的「用户实机实测」一节。
+            (Group::A, Icon::Auto) => {
+                self.toggle_auto();
+            }
+            // ✕ → **切换 UI 显隐**（隐藏/显示对话框）。
+            //
+            // # 证据：用户实机实测（2026-12）
+            //
+            // 用户原话：「x，和右键一样是……隐藏对话框的……和空格是同一个」
+            // ⇒ ✕ = 右键 = **空格** = 隐藏对话框。
+            //
+            // 所以这里直接复用 `ToggleUi` 的效果（`self.ui_visible` 取反），
+            // **不另写一套显隐逻辑** —— 同一个功能只能有一个开关，
+            // 否则「用空格藏起来、用 ✕ 显示」这种半开状态迟早出 bug。
+            //
+            /// # 之前为什么会写成「进菜单」
+            ///
+            /// 第一版不知道语义，写的是「进菜单」并标了
+            /// 「暂定行为，无原版证据」。**正因为标了暂定，这次改起来没有包袱** ——
+            /// 如果当初写死成「进菜单」还配了测试，现在就得连测试一起推翻。
+            /// 教训：不确定的语义宁可只打日志，也不要编一个看得见的行为。
+            (Group::A, Icon::Close) => {
+                self.ui_visible = !self.ui_visible;
+                println!(
+                    "  [按钮] ✕ → 切换 UI 显隐（用户实测：与空格/右键同功能）→ UI {}",
+                    if self.ui_visible { "显示" } else { "隐藏" }
+                );
+            }
+            // 其余（A 组 ↕、B/C 组全部）：**不做任何动作**，只打日志。
+            //
+            // `↕` 的语义在 `docs/56` 里本身就没确认（「自动/跳过？」），
+            // B/C 组的显示时机同样未确认（`docs/56` 开放项 #1）。
+            // 按 `docs/01` 规则：不确定的不要猜，但要**让玩家看得见我们收到了**。
+            _ => {
+                println!(
+                    "  [按钮] {} 组 {:?} 的点击动作**未实现**（语义未确认，见 docs/56）",
+                    hit.group.label(),
+                    hit.icon
+                );
+            }
+        }
+
+        // ★ 命中按钮 ⇒ 吃掉这次点击，**不**穿透到「推进台词」。
+        //
+        // 这是本修复的核心：之前 `Click` 直接推进，所以点 Auto 会翻页。
+        true
     }
 
     /// 选项框打开时的按键处理。返回 `true` = 这个事件已经被吃掉了。
@@ -4447,5 +4675,159 @@ mod screenshot_tests {
         assert_eq!(truncate_for_log("明白。", 10), "明白。");
         // 空串安全。
         assert_eq!(truncate_for_log("", 3), "");
+    }
+}
+
+#[cfg(test)]
+mod button_click_tests {
+    //! 点击命中按钮后的**动作接线**。
+    //!
+    //! # 为什么这批测试存在
+    //!
+    //! 用户实测（2026-12）：
+    //!
+    //! > 「**点按钮没反应，但点画面空白处能推进**」
+    //!
+    //! 实测确认的机制：`InputEvent::Click` 之前**直接落进推进分支**，
+    //! 所以点 Auto / ✕ 都只是翻一页台词。真实鼠标点击三次，
+    //! 日志里三次全是 `[输入] Click` + 立绘换人，**没有任何按钮动作**。
+    //!
+    //! 修法：`Click` 先过 `handle_button_click`，命中就 `return` 不穿透。
+    //!
+    //! # 证据等级说明（重要）
+    //!
+    //! 这些语义来自**用户实机实测**，不是机器码：
+    //!
+    //! > 「自动是能点的，x，和右键一样是隐藏对话框的，和空格是同一个」
+    //!
+    //! 它**推翻了 `docs/80` §0/§5.1** 的「原版点 A 组按钮 = 推进台词」。
+    //! 以实测为准的理由与推翻过程见 [`super::AdvScene::handle_button_click`]。
+    //!
+    //! # 为什么仍然测源码结构
+    //!
+    //! `AdvScene` 需要 `Renderer` + 字体 + `.rat` 才能构造，单测里造不出来。
+    //! 能钉住的是**接线契约**：命中分支必须存在、必须 `return true`、必须不走推进。
+
+    const SRC: &str = include_str!("mod.rs");
+
+    /// 取出 `handle_button_click` 的完整函数体（到下一个 `fn ` 声明为止）。
+    fn handle_button_click_body() -> &'static str {
+        let start = SRC
+            .find("fn handle_button_click")
+            .expect("找不到 `handle_button_click` —— 按钮命中测试被删了？");
+        let rest = &SRC[start..];
+        let end = rest.find("\n    fn ").unwrap_or(rest.len());
+        &rest[..end]
+    }
+
+    /// `Click` **必须**先过按钮命中测试，命中就 `return`，不能穿透到推进。
+    ///
+    /// 这条是整个修复的核心。去掉之后的现象就是用户报的那个：
+    /// 点 Auto / ✕ 会翻一页台词，看起来「按钮点不了」。
+    #[test]
+    fn click_checks_buttons_before_advancing() {
+        let start = SRC
+            .find("InputEvent::Click { x, y } =>")
+            .expect("`handle()` 里找不到 `Click` 分支");
+        let rest = &SRC[start..];
+        let end = rest.find("InputEvent::Confirm =>").unwrap_or(rest.len().min(800));
+        let body = &rest[..end];
+
+        assert!(
+            body.contains("handle_button_click"),
+            "`Click` 分支没有先调 `handle_button_click` ——\n\
+             这样点按钮会直接落到「推进台词」，就是用户报的「按钮点不了」。"
+        );
+        assert!(
+            body.contains("return"),
+            "命中按钮后必须 `return`，否则会继续往下推进台词"
+        );
+        // 推进必须在命中测试**之后**：先判断按钮，没命中才推进。
+        let hit_pos = body.find("handle_button_click").unwrap();
+        let adv_pos = body
+            .find("advance_from_input")
+            .expect("`Click` 未命中时应当调 `advance_from_input` 推进");
+        assert!(
+            hit_pos < adv_pos,
+            "顺序错了：必须先做按钮命中测试，再推进台词"
+        );
+    }
+
+    /// ✕ 按钮 = **切换 UI 显隐**，与空格（`ToggleUi`）同一个功能。
+    ///
+    /// 证据：用户实测「x …… 隐藏对话框 …… 和空格是同一个」。
+    ///
+    /// 曾经实现成「进菜单」并标了「暂定行为，无原版证据」——
+    /// 正因为标了暂定，这次改起来没有包袱。
+    #[test]
+    fn close_button_toggles_ui_visibility() {
+        let body = handle_button_click_body();
+        let start = body
+            .find("Icon::Close")
+            .expect("`handle_button_click` 里找不到 ✕ 分支");
+        let rest = &body[start..];
+        let end = rest.find("_ =>").unwrap_or(rest.len().min(900));
+        let arm = &rest[..end];
+
+        assert!(
+            arm.contains("ui_visible = !self.ui_visible"),
+            "✕ 必须切换 `ui_visible`（用户实测：与空格同功能 = 隐藏对话框）。\n\
+             当前分支里没有这一句。"
+        );
+        assert!(
+            !arm.contains("menu.request_open"),
+            "✕ 不该再进菜单 —— 用户已明确：✕ = 隐藏对话框，不是菜单"
+        );
+    }
+
+    /// Auto 按钮 = 切换 `auto_mode`，与键盘 `A` 走同一条路径。
+    #[test]
+    fn auto_button_calls_toggle_auto() {
+        let body = handle_button_click_body();
+        let start = body
+            .find("Icon::Auto")
+            .expect("`handle_button_click` 里找不到 Auto 分支");
+        let rest = &body[start..];
+        let end = rest.find("Icon::Close").unwrap_or(rest.len().min(600));
+        assert!(
+            rest[..end].contains("toggle_auto"),
+            "Auto 分支必须调 `toggle_auto()`（与键盘 A 共用一条路径，别写第二份）"
+        );
+    }
+
+    /// Auto 的日志必须**如实**说明「自动推进尚未实现」。
+    ///
+    /// 这条防的是「骗玩家」：日志说「开」但画面永远不动，
+    /// 玩家会以为是 bug 但不知道是哪一种。
+    #[test]
+    fn auto_log_admits_advance_is_not_implemented() {
+        let start = SRC.find("fn toggle_auto").expect("找不到 `toggle_auto`");
+        let rest = &SRC[start..];
+        let end = rest.find("\n    fn ").unwrap_or(rest.len().min(1200));
+        let body = &rest[..end];
+
+        assert!(
+            body.contains("尚未实现"),
+            "`toggle_auto` 的日志必须说明自动**推进**尚未实现。\n\
+             否则玩家读到「已开启」但画面不动，会当成卡死。"
+        );
+    }
+
+    /// 未实现的按钮（↕ 与 B/C 组）必须**打日志**，不能静默吞掉。
+    ///
+    /// `docs/01`：不确定的不要猜 —— 但也**不能让玩家看不到任何反馈**，
+    /// 否则「点了没反应」和「点了但我们没做」从外部完全无法区分。
+    #[test]
+    fn unimplemented_buttons_still_log() {
+        let body = handle_button_click_body();
+        assert!(
+            body.contains("未实现"),
+            "未实现的按钮分支必须打日志说明，不能静默吞掉"
+        );
+        // 每个命中都要先打「点中了什么」，用户反馈时这就是唯一线索。
+        assert!(
+            body.contains("点中"),
+            "必须打印点中了哪个按钮（组/图标/id/矩形）"
+        );
     }
 }
