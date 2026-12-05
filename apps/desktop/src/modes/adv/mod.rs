@@ -1863,7 +1863,7 @@ impl AdvScene {
         }
     }
 
-    /// 推进自动播页计时器，接入当前语音通道播放状态（`sub_424D4A -> sub_422230`）。
+    /// 推进自动播页计时器，接入当前语音通道播放状态（`0x00424D4A: call sub_422230`）。
     fn tick_auto_advance(&mut self, dt: f32) {
         let voice_playing = self.driver.is_voice_playing();
         self.tick_auto_advance_with_voice(dt, voice_playing);
