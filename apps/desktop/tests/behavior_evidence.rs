@@ -519,7 +519,7 @@ pub const BEHAVIORS: &[Behavior] = &[
     // 三、ADV 模式（`apps/desktop/src/modes/adv/mod.rs`）
     // =====================================================================
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:1496",
+        location: "apps/desktop/src/modes/adv/mod.rs:1540",
         what: "ADV：Confirm / 左键 Click → 跳过打字机或推进一页",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
@@ -673,7 +673,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:1687",
+        location: "apps/desktop/src/modes/adv/mod.rs:1731",
         what: "ADV 选项框：Up → 光标上移（到顶回绕到末项）",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
@@ -1205,32 +1205,32 @@ pub const PAGE_KEY_EDGE_SITES: &[Behavior] = &[
 ///
 /// - `modes/adv/mod.rs` 里**没有任何 A 组按钮的点击命中判定** ——
 ///   `grep 'pabtn'` 只命中文档注释，没有分派代码。
-/// - 唯一的输入入口是 `mod.rs:1496` 的
+/// - 唯一的输入入口是 `mod.rs:1540` 的
 ///   `InputEvent::Confirm | InputEvent::Click { .. }`，
 ///   它对**任何坐标**都走同一条「推进台词」路径。
 ///
 /// ⇒ **点 A 组按钮现在等于点画面任意位置 = 推进台词。**
 ///   这不是「实现了但没证据」，而是「**根本还没实现**」。
 ///
-/// 所以 `location` 指向 `mod.rs:1496`（唯一相关的输入分派点），
+/// 所以 `location` 指向 `mod.rs:1540`（唯一相关的输入分派点），
 /// 而不是瞎指一个 `}`。`what` 里如实写「未实现」，不写「点击 → 切自动播页」。
 pub const ADV_A_GROUP_CLICK_ACTIONS: &[Behavior] = &[
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:1496",
+        location: "apps/desktop/src/modes/adv/mod.rs:1540",
         what: "ADV：A 组 `Auto` 按钮（pabtn03）点击 —— **尚未实现**，当前落到「推进台词」",
         evidence: Evidence::Unverified {
-            reason: "docs/56:39 只证明了 pabtn03 这张 40x23 的图在 (534,357)、priority 4384、属于 A 组 Auto 常态，但从没证明「点它会切自动播页」。更要紧的是：代码里**没有按钮命中的判定**——mod.rs:1496 的 `InputEvent::Confirm | InputEvent::Click{..}` 对任何坐标都走「推进台词」，所以点这个按钮的当前效果与点空白处完全相同。docs/56 全篇没有从按钮点击到动作的调用链。",
+            reason: "docs/56:39 只证明了 pabtn03 这张 40x23 的图在 (534,357)、priority 4384、属于 A 组 Auto 常态，但从没证明「点它会切自动播页」。更要紧的是：代码里**没有按钮命中的判定**——mod.rs:1540 的 `InputEvent::Confirm | InputEvent::Click{..}` 对任何坐标都走「推进台词」，所以点这个按钮的当前效果与点空白处完全相同。docs/56 全篇没有从按钮点击到动作的调用链。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:1496",
+        location: "apps/desktop/src/modes/adv/mod.rs:1540",
         what: "ADV：A 组 `↕` 按钮（pabtn02）点击 —— **尚未实现**，当前落到「推进台词」",
         evidence: Evidence::Unverified {
             reason: "docs/56:40 只证明 pabtn02 的几何（(574,360) 23x23 priority 4384 A 组 ↕ 常态），点击后执行什么没有证据，代码里也没有命中判定。ADV 里打开 backlog 的已知入口是 PageUp（docs/31:149），都不经过这个按钮。当前点击它等于推进台词。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:1496",
+        location: "apps/desktop/src/modes/adv/mod.rs:1540",
         what: "ADV：A 组 `✕` 按钮（pabtn01）点击 —— **尚未实现**，当前落到「推进台词」",
         evidence: Evidence::Unverified {
             reason: "docs/56:41 只证明 pabtn01 的几何（(597,357) 23x23 priority 4384 A 组 ✕ 常态），点击后做什么没有证据，代码里也没有命中判定。隐藏 UI 的确切入口是 Space（docs/31:148 的 0x423A47，且 docs/71 进一步确认它在 WM_KEYUP），没有文档说这个按钮走同一条路。当前点击它等于推进台词。",
@@ -1254,7 +1254,7 @@ pub const NON_BEHAVIOR_SITES: &[(&str, &str)] = &[(
     "apps/desktop/src/modes/adv/mod.rs:1457",
     "这是输入诊断日志的**过滤名单**（`if !matches!(event, Confirm | Up | Down)` 才打印），\
      作用是避免按住方向键时刷屏，不改变任何行为：被列出的三个事件照常往下面的 match 走。\
-     真正的按键行为在 `mod.rs:1496`（Confirm/Click 推进）与 `mod.rs:1687`/`1622`（选项框方向键），\
+     真正的按键行为在 `mod.rs:1540`（Confirm/Click 推进）与 `mod.rs:1731`/`1622`（选项框方向键），\
      两条都已单独登记。",
 )];
 
@@ -1321,7 +1321,7 @@ pub const DOC_CONFLICTS: &[DocConflict] = &[DocConflict {
 /// 所以再加一道：**HEAD 变了，台账就必须由人确认一次**。确认的动作就是
 /// 把 `LEDGER_BASELINE_COMMIT` 改成新 commit —— 改动本身出现在 diff 里，
 /// 审阅的人一眼就能看到「哦，他核对过了」。
-pub const LEDGER_BASELINE_COMMIT: &str = "cedb68f";
+pub const LEDGER_BASELINE_COMMIT: &str = "3578f5c";
 
 /// 仓库根目录（`apps/desktop` 往上两级）。
 fn repo_root() -> PathBuf {

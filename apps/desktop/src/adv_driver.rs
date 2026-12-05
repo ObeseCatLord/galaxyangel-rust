@@ -3351,3 +3351,341 @@ mod exit_observability_tests {
         assert_eq!(AdvState::default().last_exit_n, None);
     }
 }
+
+/// 「玩家真的能玩」的端到端判据。
+///
+/// # 这个模块回答什么问题
+///
+/// 前面所有测试都是**逐条指令**或**单条链路**的验证。但「能玩」是一个
+/// **整条流程**的性质，它不由任何单条测出来 —— 一条链能走通 5 份脚本，
+/// 不等于玩家能从头玩到章末：
+///
+/// | 已经测过的 | 没有测过的 |
+/// |---|---|
+/// | `\Exit(5)` 会切到 `w101` | 整个流程里**到底有没有** `\Exit(5)` |
+/// | `End` 落进兜底会重打 | 真实脚本跑到 `End` 时**是不是**反复 `NextLine` |
+/// | `Choices` 会返回选项 | 真实剧情里**有没有**选项、选项数是不是 0 |
+/// | 单条指令不 panic | 对白的 **speaker 编号**是否都在名表范围内 |
+///
+/// ⇒ 本模块把「能玩」拆成**可机械判定的**断言，从某个入口脚本一路跑到 `End`。
+///
+/// # ⚠ 选错脚本会让测试变成假绿 —— 这是本模块最重要的一条经验
+///
+/// 第一版我让所有判据都跑 `0000.scn`（新游戏入口）。结果：
+///
+/// | 判据 | `0000.scn` 实测 | 结论 |
+/// |---|---|---|
+/// | 对白屏数 | **134** | ✅ 很充足 |
+/// | 章节切换 `\Exit(5)` | **0** | ❌ 这条链里根本没有 |
+/// | 选项 `Choices` | **0** | ❌ 这条链里根本没有 |
+///
+/// `0000.scn` 是 45 行变量初始化脚本，跳进 `0100` → `0110` → `9999` → `9998`
+/// —— 那 4 份都是**短桩**（结尾脚本）。它**没有章节切换，也没有选项**。
+///
+/// 这是**数据事实，不是缺陷**。而如果当时为了「让测试变绿」把这两条断言删掉，
+/// 恰恰就丢掉了本轮最想验证的东西：「玩家能玩到章末」。
+///
+/// ⇒ 正确做法是**换一条真的含这些内容的链**：`9360.scn`（实测有
+/// 1 次 `\Exit(5)`、1 处 2 选项、4 次跳转、跑到 `End`）。
+///
+/// **教训：端到端测试的第一步不是写断言，是确认「这条数据里真的有你要断言的东西」。**
+///
+/// # 两条链各管什么
+///
+/// | 链 | 干什么 | 为什么是它 |
+/// |---|---|---|
+/// | `9360.scn` | **可玩性**：章节切换、选项、End 不重打 | 唯一实测含 `\Exit(5)` + 选项的已知链 |
+/// | `0000.scn` | **长流程**：对白量、跨脚本、speaker 范围 | 新游戏入口，134 屏，跨 5 份脚本 |
+///
+/// # 为什么用 `AdvDriver` 而不是 `--debug advrun`
+///
+/// `advrun` 是人看的诊断输出，解析它的 stdout 做断言很脆（改一行文案就红）。
+/// 而 `AdvDriver` 的 `advance()` 返回值是**结构化**的，断言直接落在数据上。
+///
+/// ⚠ 但本模块和 `advrun` **共享同一个盲区**：它只跑脚本层，不碰 GPU，
+/// 所以「画面画得对不对」不在这里的判据内。画面归 `--adv` 窗口验证。
+#[cfg(test)]
+mod playability_e2e_tests {
+    use super::AdvDriver;
+    use super::Advance;
+
+    /// 一次完整跑完的结果。字段名就是判据名。
+    #[derive(Debug, Default)]
+    struct RunReport {
+        /// 起始脚本名（报告里要能看出跑的是哪条链）。
+        script: String,
+        /// `Advance::NextLine` 的次数 = 对白屏数。
+        dialogue_screens: usize,
+        /// `Advance::Exit { n: 5 }` 的次数 = 章节切换次数。
+        chapter_switches: usize,
+        /// 遇到选项的次数。
+        choice_points: usize,
+        /// 所有选项的选项数之和（抓「选项数是 0」这种退化）。
+        choice_options_total: usize,
+        /// 见过的最小/最大 speaker。
+        speaker_min: Option<u32>,
+        speaker_max: Option<u32>,
+        /// `Stalled` 次数（应为 0）。
+        stalled: usize,
+        /// 第一次 `Stalled` 的原文。
+        first_stall: Option<String>,
+        /// 停止原因（`End` / `Stalled: …` / `Err: …` / `Choices(空)`）。
+        stopped: String,
+        /// 跨过的脚本数。
+        jumps: usize,
+        /// ★ 最长连续 `NextLine` 的长度。
+        ///
+        /// `End` 之后若反复重打，驱动层会一直返回 `NextLine`（`state.lines`
+        /// 没变），于是这个数字会冲到上限。正常剧情里实测最长 53。
+        max_next_line_run: usize,
+        /// 最后 3 屏的文本（用于「最后一句有没有重复」）。
+        tail_lines: Vec<String>,
+    }
+
+    /// 跑一条链到 `End`。无资源时返回 `None`（CI 上跳过，与既有测试同一策略）。
+    fn run_chain(script_name: &str) -> Option<RunReport> {
+        let Ok(assets) = crate::assets_source::Assets::open_default() else {
+            eprintln!("跳过：没有资源目录");
+            return None;
+        };
+        let bytes = match assets.read_hash(nametable::filehash(script_name)) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("跳过：读不到 {script_name}（{e}）");
+                return None;
+            }
+        };
+        let script = match scn_parser::parse_bytes(&bytes) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("跳过：{script_name} 解析失败（{e}）");
+                return None;
+            }
+        };
+
+        let mut d = AdvDriver::new(script);
+        // 用 `start_first()` 而不是 `start("IDS0001")`：
+        // `0000.scn` 的首场景才是 `IDS0001`，而 `9360.scn` 的不是 ——
+        // 硬编码场景名会让第二条链启动失败。
+        if let Err(e) = d.start_first() {
+            eprintln!("跳过：{script_name} 启动失败（{e}）");
+            return None;
+        }
+
+        let mut r = RunReport {
+            script: script_name.to_owned(),
+            ..RunReport::default()
+        };
+        let mut run = 0usize;
+        let mut recent: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+
+        for _ in 0..6000 {
+            match d.advance() {
+                Ok(Advance::NextLine) => {
+                    r.dialogue_screens += 1;
+                    run += 1;
+                    r.max_next_line_run = r.max_next_line_run.max(run);
+                    recent.push_back(d.state().lines.join("/"));
+                    if recent.len() > 3 {
+                        recent.pop_front();
+                    }
+                    if let Some(n) = d.state().speaker {
+                        r.speaker_min = Some(r.speaker_min.map_or(n, |m: u32| m.min(n)));
+                        r.speaker_max = Some(r.speaker_max.map_or(n, |m: u32| m.max(n)));
+                    }
+                }
+                Ok(Advance::Choices(opts)) => {
+                    r.choice_points += 1;
+                    r.choice_options_total += opts.len();
+                    run = 0;
+                    if opts.is_empty() {
+                        r.stopped = "Choices(空)".to_owned();
+                        break;
+                    }
+                    // ★ 选**最后一项**，不是第 0 项。
+                    //
+                    // # 这条是实测踩出来的，不是随意选
+                    //
+                    // 第一版固定 `choose(0)`，结果 `9360.scn` 跑出
+                    // **5332 屏对白 / 663 次选项 / 永不结束**（上限 6000 步耗尽）。
+                    //
+                    // 探查后确认这**不是移植缺陷，是脚本的正常设计**：
+                    //
+                    // ```text
+                    // 选项：["再确认一次", "没那个必要"]
+                    // 选 0（再确认一次）→ 重播作战简报 → 又出现同一个选项 → 死循环
+                    // 选 1（没那个必要）→ 继续剧情 → 47 步到达 End
+                    // ```
+                    //
+                    // 也就是说：**永远选第 0 项会人为制造一个死循环**，
+                    // 而这个循环来自正确的游戏逻辑。测试脚本的选择策略本身
+                    // 就是 bug —— 与 `docs/01` 事故序列里「判据写错」同一类。
+                    //
+                    // # 为什么是「最后一项」而不是「固定第 1 项」
+                    //
+                    // `9360` 的循环键恰好在第 0 项，但**别的脚本不保证**。
+                    // 选最后一项是通用启发式：ADV 里「确认/继续/不必要」这类
+                    // **退出型**选项习惯排在末尾，而「再来一次/详细点」这类
+                    // **回环型**选项排在前面。
+                    //
+                    // ⚠ 这是**启发式，不是语义**。它够用是因为本测试只要
+                    // 「能走到底」，不需要模拟真实玩家的每一次选择。
+                    // 若将来某条链在选最后一项时也回环，正确做法是给
+                    // `run_chain` 加一个显式的选择序列参数，而不是继续猜。
+                    let pick = opts.len() - 1;
+                    d.choose(pick)
+                        .unwrap_or_else(|e| panic!("选项下标 {pick} 应有效：{e}"));
+                }
+                Ok(Advance::Transition { .. }) | Ok(Advance::Wait { .. }) => run = 0,
+                Ok(Advance::Exit { n }) => {
+                    if n == 5 {
+                        r.chapter_switches += 1;
+                    }
+                    run = 0;
+                }
+                Ok(Advance::Movie { .. }) => run = 0,
+                Ok(Advance::End) => {
+                    r.stopped = "End".to_owned();
+                    break;
+                }
+                Ok(Advance::Stalled { why, .. }) => {
+                    r.stalled += 1;
+                    if r.first_stall.is_none() {
+                        r.first_stall = Some(why.clone());
+                    }
+                    r.stopped = format!("Stalled: {why}");
+                    break;
+                }
+                Err(e) => {
+                    r.stopped = format!("Err: {e}");
+                    break;
+                }
+            }
+        }
+        r.jumps = d.jumps().len();
+        r.tail_lines = recent.into_iter().collect();
+        Some(r)
+    }
+
+    /// ★ 主判据：`9360.scn` 这条链「能玩」—— 含章节切换、含选项、跑到 End。
+    ///
+    /// `9360.scn` 的实测基线（`--debug advrun 9360.scn`）：
+    /// 39 屏对白 / 1 次 `\Exit(5)` / 1 处 2 选项 / 4 次跳转 / 跑到 `End` / 0 Stalled。
+    #[test]
+    fn chapter_chain_is_playable() {
+        let Some(r) = run_chain("9360.scn") else {
+            return;
+        };
+
+        eprintln!("=== 可玩性报告（9360 链）===\n{r:#?}");
+
+        // ① 真的走到了 End，没有卡住、没有报错。
+        assert_eq!(r.stalled, 0, "出现 Stalled：{:?}。报告：\n{r:#?}", r.first_stall);
+        assert_eq!(r.stopped, "End", "应当正常跑到 End，实际：{}", r.stopped);
+
+        // ② 至少 1 次章节切换。
+        //
+        // ★ 这是本模块**唯一无法用手写小脚本替代**的断言：
+        // 之前所有 `\Exit(5)` 测试用的都是构造出来的 3 行脚本。真实数据里
+        // 有没有 `\Exit(5)`、驱动层认不认得出来，从来没被端到端验证过。
+        assert!(
+            r.chapter_switches >= 1,
+            "整条链一次章节切换都没有 —— 玩家到不了下一章。报告：\n{r:#?}"
+        );
+
+        // ③ 至少 1 次选项，且选项数 > 0。
+        //
+        // 「有 Choices 但选项是空 vec」是一个真实退化形态：表现层会画一个
+        // 没有按钮的选项框，玩家卡死在那里。所以不能只断言 `choice_points > 0`。
+        assert!(r.choice_points >= 1, "一次选项都没有。报告：\n{r:#?}");
+        assert!(
+            r.choice_options_total >= r.choice_points,
+            "有 {} 次选项但选项总数只有 {}（空选项框会让玩家卡住）。报告：\n{r:#?}",
+            r.choice_points,
+            r.choice_options_total
+        );
+
+        // ④ 对白确实存在（否则「能玩」是空的）。
+        assert!(r.dialogue_screens > 0, "一屏对白都没有。报告：\n{r:#?}");
+
+        // ⑤ ★ 最后没有反复 NextLine（`End` 修复的回归判据）。
+        //
+        // 阈值 60 与 `advrun.rs` 的 `SPIN_THRESHOLD` 对齐：实测最长连续对白
+        // 是 53 步（`0110.scn` 开场旁白），60 比它高一点但远低于「真卡住」。
+        assert!(
+            r.max_next_line_run < 60,
+            "最长连续 NextLine 有 {} 步 —— 疑似 `End` 之后仍在反复推进。报告：\n{r:#?}",
+            r.max_next_line_run
+        );
+
+        // ⑥ 最后 3 屏不该完全相同（同一句反复重打的另一个信号）。
+        if r.tail_lines.len() == 3 {
+            let all_same = r.tail_lines[0] == r.tail_lines[1] && r.tail_lines[1] == r.tail_lines[2];
+            assert!(
+                !all_same,
+                "最后 3 屏文本完全相同（{:?}）—— 同一句在反复重打。报告：\n{r:#?}",
+                r.tail_lines[2]
+            );
+        }
+    }
+
+    /// `0000.scn` 新游戏链：**长流程**判据（对白量、跨脚本、speaker 范围）。
+    ///
+    /// # 为什么这条链单独测、不并入上面那条
+    ///
+    /// 它**没有**章节切换和选项（见模块文档的表）。把它和「可玩性」判据分开，
+    /// 才能让每条断言都盯住**这条数据里真的存在**的东西。
+    ///
+    /// 合并的后果实测过：要么把「章节切换 >= 1」放宽成 `>= 0`（等于删掉判据），
+    /// 要么让测试永远红。
+    #[test]
+    fn new_game_chain_is_long_and_reaches_end() {
+        let Some(r) = run_chain("0000.scn") else {
+            return;
+        };
+
+        eprintln!("=== 长流程报告（0000 链）===\n{r:#?}");
+
+        // ① 对白屏数 >= 100。
+        //
+        // 实测 134。取 100 是**故意留余量**：这条断言要抓「整段剧情没了」
+        // （跳转失败只剩开头几句会掉到个位数），不是「文案微调少了一句」。
+        assert!(
+            r.dialogue_screens >= 100,
+            "对白屏数太少（{}），剧情链可能没接上。报告：\n{r:#?}",
+            r.dialogue_screens
+        );
+
+        // ② 跨了多个脚本（否则「长」可能只是单文件里的一长串对白）。
+        assert!(
+            r.jumps >= 3,
+            "只跨了 {} 次脚本，应当 >= 3。报告：\n{r:#?}",
+            r.jumps
+        );
+
+        // ③ 正常结束，没有 Stalled。
+        assert_eq!(r.stalled, 0, "出现 Stalled：{:?}。报告：\n{r:#?}", r.first_stall);
+        assert_eq!(r.stopped, "End", "应当正常跑到 End，实际：{}", r.stopped);
+
+        // ④ speaker 编号数量级合理。
+        //
+        // # 为什么断言「< 1000」而不是「== 70」
+        //
+        // 名表条数来自 `adv_sys.tbl`（**数据**），不是代码常量。钉死数字会在
+        // 数据更新时误报。这里断言的是**量级合理性**：`\Speaker(n)` 的 `n`
+        // 是名表下标，实测最大 69（名表 70 条）。`n < 1000` 抓的是
+        // 「参数解析错位」（比如把 5 位数当成 speaker），抓不到「差一」。
+        //
+        // 差一的问题归 `SpeakerNames::get_or_placeholder`（它会降级成 `#n`），
+        // 不在这里重复。
+        if let (Some(min), Some(max)) = (r.speaker_min, r.speaker_max) {
+            assert!(
+                max < 1000,
+                "speaker 编号最大值 {max} 不合理（名表只有几十条）—— 可能参数解析错位。报告：\n{r:#?}"
+            );
+            assert!(min <= max);
+        } else {
+            panic!("整个流程没出现过 speaker —— 那么这条断言等于没跑。报告：\n{r:#?}");
+        }
+    }
+}
