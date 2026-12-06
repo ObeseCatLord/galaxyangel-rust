@@ -125,17 +125,30 @@
 //!    顶点色由 `pqscr00.rat` `obj0` 关键帧 `diffuse` 驱动：入场从 `0x00000000` 渐黑至
 //!    `0x7F000000`（alpha 127），退场淡回 `0x00000000`。
 //!    本模块为它上传 1×1 纯黑贴图并以 `640×480` 交由 `plan_frame` 插值绘制。
-//! 3. **选中态没有视觉。** `pqscr00.rat` 里五个按钮的贴图与关键帧完全同构，
-//!    `.rat` 内没有光标对象、没有高亮层。原版靠什么表现当前选中（改 `diffuse`
-//!    还是另画一张）**未逆向**，所以这里只打印、不改画面 —— 与
-//!    [`crate::modes::title`] 的取向一致。
+//! 3. **选中态视觉 = `%sf` 变体贴图（第 1 层 B 已接上）。** `.rat` 内没有光标
+//!    对象、也没有单独的高亮层；高亮是引擎层 `CGRatBtnMgr` 在**焦点**按钮上
+//!    切到 `%sf%s` 那张派生贴图（`0x62092710` 派生、`SetFocus` `0x62093A70`
+//!    切换，`docs/97` §1.1/§1.2/§1.3）。所以这里不再「只打印不改画面」：
+//!    [`MenuScene::sprites`] 按 [`RatButtonManager::visual_for`] 换图。
+//!    实测 `gadat032.pak` 里 `pqbtn00f.t32`..`pqbtn04f.t32` 全在，
+//!    而 `%sl` 一张都没有（`%sb` 只有前三个按钮有）。
+//!
+//!    悬停 / 确认音效同样按 `docs/97` §2 接上（`0x484A` → `PlaySysSE`）：
+//!    焦点**新**落到带 `notify_flags & 0x1000` 的按钮上时播 `se_id=0`
+//!    （`ses_0001.wav`），点击提交时按 `click_sound_index(notify_flags)` 播
+//!    `se_id=1`（`ses_0003.wav`）。**`Esc` 不播取消音** —— 文档 §2.3 的
+//!    `MENU` 行明说那条 ESC 路径没有直呼 `PlaySysSE(2)`，与 `SAVELOAD` 不同。
 //!
 //! [`docs/31-输入映射.md`]: ../../../../../../docs/31-输入映射.md
 
 use rt_gfx::{InputEvent, Renderer, SpriteDraw};
-use rt_rat_scene::{collect_textures, plan_frame, RatButtonManager, TextureTable};
+use rt_rat_scene::{
+    click_sound_index, collect_textures, plan_frame, FocusChange, RatButtonManager, TextureTable,
+    VisualAvailability, NOTIFY_HOVER_SOUND,
+};
 
 use crate::assets_source::Assets;
+use crate::audio::sys_sfx::SysSfx;
 use crate::modes::router;
 use crate::modes::router::{SceneKind, SceneRequest};
 
@@ -146,6 +159,16 @@ use crate::modes::router::{SceneKind, SceneRequest};
 /// `const`，跨模块拿不到；把它改成 `pub(super)` 会动到 `rat_layer.rs`，
 /// 那不在本任务的写作用域里，所以这里重抄一份。
 const NON_TEXTURE_EXTENSIONS: [&str; 2] = ["prm", "tan"];
+
+/// 按钮四态变体要额外尝试的后缀（顺序 = `docs/97` §1.1 的 `Focus` / `Locked` / `Blocked`）。
+///
+/// 只穷举**后缀字符**而不写三个具名常量：名字的拼法只有一处真相
+/// （[`rt_rat_scene::variant_name`]），多一层映射只会多一处能写错的地方。
+///
+/// 与 `title::load::BUTTON_VARIANT_SUFFIXES` 是同一个名单；那边是
+/// `pub(super)`（`modes::title` 内可见），`modes::adv` 拿不到，所以这里重抄一份
+/// **并写明来源** —— 改一处要同步另一处。
+const BUTTON_VARIANT_SUFFIXES: [char; 3] = ['f', 'l', 'b'];
 
 // ---------------------------------------------------------------------------
 // 按钮 → 动作（纯数据，可单测）
@@ -259,6 +282,16 @@ struct MenuScene {
     table: TextureTable,
     /// 与 [`collect_textures`] 同下标：GPU 句柄
     ids: Vec<Option<rt_gfx::TextureId>>,
+    /// 按钮四态变体贴图（`%sf` / `%sl` / `%sb`）。
+    ///
+    /// 键：`(base 贴图名小写, 变体后缀)`——与 `title::load::LoadedScene::variant_ids`
+    /// **同一个形状与同一个理由**：变体名是从**贴图名**派生的（`"%sf%s"` 只吃
+    /// 主干 + 扩展名，根本不知道 `button_id`，`docs/97` §1.2），所以「这个按钮
+    /// 有没有高亮图」本来就是贴图名层面的问题。
+    ///
+    /// 容器里没有的变体**不进表**（静默跳过），`button_mgr` 的
+    /// [`VisualAvailability`] 就是按这张表填的。
+    variant_ids: std::collections::BTreeMap<(String, char), (rt_gfx::TextureId, u32, u32)>,
     /// 每帧毫秒（`rat.millis_per_frame`），0 时按 16 兜底
     ms_per_frame: u32,
     /// 入场动画停驻 tick（`rat.fade_in` = 11，0 时兜底 [`rest_tick`]）
@@ -317,20 +350,93 @@ impl MenuScene {
     }
 
     /// 这一帧要画的精灵。
+    ///
+    /// # 按钮四态贴图（第 1 层 B）
+    ///
+    /// 按钮对象的贴图**不再固定是 `.rat` 里那个名字**：先问
+    /// [`RatButtonManager::visual_for`]（`Blocked > Locked > Focus > Normal`），
+    /// 再取对应的 `%sf` / `%sl` / `%sb` 变体（[`Self::button_draw`]）。
+    /// 变体在容器里不存在时**回退常态** —— 这不是「兜底代码」，而是原版行为：
+    /// `OpenGObj` 找不到就把该态降级（`docs/97` §1.2 的三次 `test eax, eax / je`）。
     fn sprites(&self) -> Vec<SpriteDraw> {
         let plan = plan_frame(&self.rat, self.tick, &self.table);
         let mut out = Vec::with_capacity(plan.quads.len());
         for quad in plan.visible_quads() {
-            let Some(Some(id)) = self.ids.get(quad.texture) else {
+            let Some(Some(base_id)) = self.ids.get(quad.texture) else {
                 continue;
             };
+            // 变体命中就用变体（位置同样是 dest 的左上角，尺寸见 `button_draw`）
+            let (id, w, h) = self
+                .button_draw(quad)
+                .unwrap_or((*base_id, quad.dest.w, quad.dest.h));
             out.push(SpriteDraw {
-                size: Some((quad.dest.w as f32, quad.dest.h as f32)),
-                ..SpriteDraw::new(*id, quad.dest.x as f32, quad.dest.y as f32)
-                    .with_alpha(quad.alpha)
+                size: Some((w as f32, h as f32)),
+                ..SpriteDraw::new(id, quad.dest.x as f32, quad.dest.y as f32).with_alpha(quad.alpha)
             });
         }
         out
+    }
+
+    /// 已加载的某个后缀变体贴图张数（诊断用：终端里能看出「这套变体到底有没有」）。
+    fn variant_count(&self, suffix: char) -> usize {
+        self.variant_ids
+            .keys()
+            .filter(|(_, s)| *s == suffix)
+            .count()
+    }
+
+    /// 这个四边形该用哪张贴图、画多大。返回 `None` = 用常态贴图与 `dest` 原尺寸。
+    ///
+    /// # 判据链（每一环都有出处）
+    ///
+    /// ```text
+    /// quad.source_object → 对象 → button_id < 0 ?                → None（不是按钮）
+    ///                    → button_mgr.visual_for(button_id)      → docs/97 §1.1 四态
+    ///                    → ButtonVisual::suffix()                → 'f' / 'l' / 'b'
+    ///                    → variant_ids[(base, suffix)]           → 容器里有没有这张图
+    /// ```
+    ///
+    /// # 尺寸为什么按「同样的 stretch 百分比」重算，而不是直接用 `dest`
+    ///
+    /// `%sf` 是**独立贴图**，尺寸可以和常态不同（实测 `pobtn01.t32` 68×25、
+    /// `pobtn01f.t32` 78×35 —— 高亮版带一圈金框）。若把变体硬塞进常态的
+    /// `dest`，它会被压扁成错的形状（看起来像「图没对齐」）。
+    ///
+    /// 但变体的**锚点仍是 `ptX/ptY`**：`plan_frame` 的几何就是「左上角锚定的
+    /// 贴图尺寸 × 关键帧 stretch%」，而动态换图时 `ApplyVisual`（`0x62092C60`）
+    /// 也是**复制变换矩阵并调整位置**而不是重新读关键帧。所以按同一比例缩放
+    /// 是最贴近证据的做法。具体的「复制矩阵」细节（是否居中偏移）**未确认**，
+    /// 这里不做偏移。
+    fn button_draw(&self, quad: &rt_rat_scene::SceneQuad) -> Option<(rt_gfx::TextureId, u32, u32)> {
+        let obj = self.rat.objects().get(quad.source_object)?;
+        if obj.button_id < 0 {
+            return None;
+        }
+        let suffix = self.button_mgr.visual_for(obj.button_id).suffix()?;
+        let base_name =
+            &self.rat.objects()[rt_rat_scene::pixel_source(&self.rat, quad.source_object)].name;
+        if base_name.is_empty() {
+            return None;
+        }
+        let (id, vw, vh) = *self
+            .variant_ids
+            .get(&(base_name.to_ascii_lowercase(), suffix))?;
+        // 尺寸：**同一关键帧的 `stretch%`** 乘到变体自己的宽高上。
+        //
+        // 不套用 base 的 `quad.dest`：`%sf` 是独立贴图，尺寸可以和常态不同
+        // （实测 `pobtn01.t32` 68×25、`pobtn01f.t32` 78×35，高亮版带一圈金框），
+        // 硬塞进常态的 dest 会被压扁成错的形状 —— 那种错看起来像「图没对齐」，
+        // 极难从画面反推到「尺寸算错」。
+        //
+        // 不自己反解比例（`dest.w / base_w`）而是直接读关键帧的 `stretch_x/y`：
+        // 反解会丢精度（`scaled_side` 是 `base * percent / 100` **向下取整**，
+        // 反解再乘回去会差 1 像素），而关键帧就在手边。
+        let key = self.rat.sample(quad.source_object, self.tick)?;
+        let (w, h) = (
+            rt_rat_scene::scaled_side(vw, key.stretch_x),
+            rt_rat_scene::scaled_side(vh, key.stretch_y),
+        );
+        Some((id, w, h))
     }
 
     /// 屏幕点 `(x, y)` 命中了哪个按钮 → 它的 `buttonID`（经 `RatButtonManager` / `CGMan::PtCanClick`）。
@@ -360,9 +466,24 @@ impl MenuScene {
     }
 
     /// 指针移动：经 `RatButtonManager::on_mouse_move` 更新焦点按钮。
+    #[cfg(test)]
     fn on_pointer_move(&mut self, x: f32, y: f32) -> Option<i32> {
+        self.on_pointer_move_reported(x, y);
+        self.button_mgr.focused_id()
+    }
+
+    /// 指针移动，并把**焦点变化**交出去（`SetFocus` `0x62093A70` 的后果）。
+    ///
+    /// # 为什么用 `_reported` 那个入口
+    ///
+    /// 悬停音效的判据是「焦点**新**落到某个按钮上」（`docs/97` §1.3(1)），
+    /// 而那件事只有 `RatButtonManager` 自己知道（`on_mouse_move_reported` 返回
+    /// [`FocusChange`]）。上层若存一份「上一次焦点」再自己对比，就是同一个判据
+    /// 写两遍 —— `docs/01` 事故 7 的形状。
+    fn on_pointer_move_reported(&mut self, x: f32, y: f32) -> FocusChange {
         let plan = plan_frame(&self.rat, self.tick, &self.table);
-        self.button_mgr.on_mouse_move(&plan, &self.rat, x, y, false)
+        self.button_mgr
+            .on_mouse_move_reported(&plan, &self.rat, x, y, false)
     }
 
     /// 鼠标点击：经 `RatButtonManager::click_at`（down + move + up）提交命中的按钮 ID。
@@ -445,6 +566,19 @@ pub(super) struct Menu {
     buttons: Vec<(i32, MenuAction)>,
     /// 当前选中的下标。
     selected: usize,
+    /// 系统音效（悬停 / 确认 / 取消）。
+    ///
+    /// `None` = 没有音频（容器打不开 / 单测 / 无设备）。
+    /// 所有播放入口都过 [`Self::play_hover_sfx`] 一类的小函数，所以「没有声音」
+    /// 不会让每个调用点都变成一个 `if let` 分支。
+    ///
+    /// # 为什么由 [`super::AdvScene`] 借进来而不是自己开
+    ///
+    /// `SysSfx::open()` 会去开容器（十几毫秒 + 12 个索引），而菜单是
+    /// **反复开关**的（每按一次 Esc 一次）。每开一次菜单就重开一遍设备是
+    /// 错的：音效播放器在原版里属于**主窗口**（`CApp +0x338`，`docs/97` §2.2），
+    /// 不是属于某个菜单场景。所以实例挂在 [`super::AdvScene`] 上，这里只**借用**。
+    sfx: Option<SysSfx>,
 }
 
 impl Default for Menu {
@@ -462,7 +596,31 @@ impl Menu {
             scene: None,
             buttons: Vec::new(),
             selected: 0,
+            sfx: None,
         }
+    }
+
+    /// 把系统音效实例换成 `sfx`，返回**换下来的那个**。
+    ///
+    /// # 为什么是「取走再交回」而不是共享引用
+    ///
+    /// `SysSfx` 没有 `Clone`（一个实例 = 三条播放线程），而播放要 `&mut`。
+    /// 原版的播放器属于主窗口（`CApp +0x338`），所以所有权应当在
+    /// [`super::AdvScene`] 手上；打开菜单时**借**过去，事件处理完再交回。
+    ///
+    /// 返回值就是「交回」那一步的接口：
+    ///
+    /// ```text
+    /// let handed = menu.set_sfx(self.sfx.take());  // 交出去（handed 应为 None）
+    /// let outcome = menu.handle(event);
+    /// self.sfx = menu.set_sfx(None);               // 拿回来
+    /// ```
+    ///
+    /// 用「返回旧值」而不是「返回 bool」：前者让「交回」只多一行，
+    /// 后者会逼调用方再加一个 `take` 方法 —— 两个方法的顺序没有类型保护，
+    /// 漏调一次就是「菜单关掉后 ADV 再也没有音效」这种极难查的 bug。
+    pub(super) fn set_sfx(&mut self, sfx: Option<SysSfx>) -> Option<SysSfx> {
+        std::mem::replace(&mut self.sfx, sfx)
     }
 
     /// 菜单是否开着（含「已请求但还没加载完」）。
@@ -491,6 +649,75 @@ impl Menu {
         self.scene = None;
         self.buttons.clear();
         self.selected = 0;
+    }
+
+    // ---- 系统音效（`docs/97` §2）------------------------------------------
+
+    /// 播悬停 / 键盘焦点切换音效（`se_id = 0` → `ses_0001.wav`）。
+    fn play_hover_sfx(&mut self) {
+        if let Some(sfx) = self.sfx.as_mut() {
+            sfx.play_hover();
+        }
+    }
+
+    /// 按按钮提交时的 `notify_flags` 决定该播哪个音效。
+    ///
+    /// 判据只有一处（[`click_sound_index`]，对应 `0x62093D15` / `0x404AC6`），
+    /// 这里只是把 `Option<u8>` 翻成哪个播放方法：
+    /// `Some(1)` → 确认（`ses_0003.wav`），`Some(2)` → 取消（`ses_0002.wav`）。
+    ///
+    /// 走**命名入口**（`play_confirm` / `play_cancel`）而不是 `play(se_id)`：
+    /// 那样 `SysSfx::play_counts()` 才分得清「确认响了几次 / 取消响了几次」，
+    /// 而验收时要问的恰恰是那个（听感不可断言）。编号到入口的映射仍以
+    /// [`click_sound_index`] 为唯一判据 —— 这里只是把它翻成方法调用。
+    ///
+    /// 返回实际用的 `se_id`（`None` = 这个按钮没配点击音效）。
+    fn play_commit_sfx(&mut self, button_id: i32) -> Option<u8> {
+        let notify_flags = self
+            .scene
+            .as_ref()?
+            .button_mgr
+            .button(button_id)
+            .map(|e| e.notify_flags)
+            .unwrap_or(0);
+        let se_id = click_sound_index(notify_flags)?;
+        if let Some(sfx) = self.sfx.as_mut() {
+            match se_id {
+                crate::audio::sys_sfx::SYS_SE_CONFIRM => sfx.play_confirm(),
+                crate::audio::sys_sfx::SYS_SE_CANCEL => sfx.play_cancel(),
+                // 表外的编号（原版 `PlaySysSE` 对越界 `se_id` 也是直接返回）
+                other => sfx.play(other),
+            }
+        }
+        Some(se_id)
+    }
+
+    /// 悬停焦点变化 → 按需播悬停音效。
+    ///
+    /// 两道判据，缺一不可：
+    /// 1. **焦点真的新落到某个按钮上**（[`FocusChange::entered`]）——
+    ///    `KillFocus` 不发 `0x484A`（`docs/97` §1.3(1) 的 `0x62093AE0` 分支）；
+    /// 2. 那个按钮的 `notify_flags & 0x1000`（`test ah, 0x10` @ `0x62093AAF`）。
+    ///
+    /// 第 2 条不能省：「悬停就响」会让不带 `0x1000` 的按钮也出声，而那正是
+    /// `bit4/5/6`（`0x1000`/`0x2000`/`0x4000`）这套通知位存在的理由。
+    ///
+    /// 返回**是否播了**（单测用）。
+    fn handle_focus_change(&mut self, change: FocusChange) -> bool {
+        let Some(button_id) = change.entered() else {
+            return false;
+        };
+        let notify_flags = self
+            .scene
+            .as_ref()
+            .and_then(|s| s.button_mgr.button(button_id))
+            .map(|e| e.notify_flags)
+            .unwrap_or(0);
+        if notify_flags & NOTIFY_HOVER_SOUND == 0 {
+            return false;
+        }
+        self.play_hover_sfx();
+        true
     }
 
     /// 若有待加载的打开请求，就现在加载。返回 `true` = 状态变了。
@@ -523,8 +750,11 @@ impl Menu {
                     println!("           buttonID {id} → {}", action.label());
                 }
                 println!(
-                    "         选中态视觉未实现（`.rat` 内没有高亮层，原版做法未逆向）；\
-                     只打印不改画面"
+                    "         选中态视觉：焦点按钮切 `%sf` 变体贴图（docs/97 §1.1..§1.3）；\
+                     已载入变体 f/l/b = {}/{}/{}",
+                    scene.variant_count('f'),
+                    scene.variant_count('l'),
+                    scene.variant_count('b')
                 );
                 self.scene = Some(scene);
                 self.buttons = buttons;
@@ -548,7 +778,11 @@ impl Menu {
             None => false,
         };
         if exit_done {
-            println!("  [菜单] 退场动画完成（t={}/{})，恢复 ADV", self.scene.as_ref().map_or(0, |s| s.tick), self.scene.as_ref().map_or(0, |s| s.exit_end));
+            println!(
+                "  [菜单] 退场动画完成（t={}/{})，恢复 ADV",
+                self.scene.as_ref().map_or(0, |s| s.tick),
+                self.scene.as_ref().map_or(0, |s| s.exit_end)
+            );
             self.close();
         }
     }
@@ -566,6 +800,19 @@ impl Menu {
     ///
     /// 菜单开着时**所有**事件都归这里，不再往下传给 ADV ——
     /// 原版此刻 ADV 场景已经不存在了，任何穿透都是无意义的。
+    ///
+    /// # 音效（`docs/97` §2.3 `MENU` 那一行）
+    ///
+    /// * 悬停 / 键盘焦点切到某个按钮 → `0x484A(0,0)` → `PlaySysSE(0)`
+    ///   （`ses_0001.wav`），**只看焦点是否新落到按钮上**且该按钮带
+    ///   `notify_flags & 0x1000`（判据在 [`Self::handle_focus_change`]）；
+    /// * 点击 / 回车提交命中按钮 → 按该按钮的 `notify_flags` 选
+    ///   `PlaySysSE(1)`（`ses_0003.wav`）或 `PlaySysSE(2)`（`ses_0002.wav`）
+    ///   （判据在 [`Self::play_commit_sfx`]）；
+    /// * **`Esc` 只淡出返回 ADV，不直呼 `PlaySysSE(2)`** ——
+    ///   文档 §2.3 明说 `0x00412D20..0x00412D50` 那条 ESC 路径
+    ///   「未直接调 `PlaySysSE(2)`」，与 `SAVELOAD`（虚表 `[13]` 直呼）不同。
+    ///   这一条**不能**照抄 `title::state::request_cancel`，那边是 TITLE。
     pub(super) fn handle(&mut self, event: InputEvent) -> MenuEvent {
         // 还没加载完（GPU 那一帧还没到），或正在播退场动画（防重入）：吞掉事件
         if self.scene.is_none()
@@ -591,11 +838,18 @@ impl Menu {
             }
             // 键盘确认：执行当前选中项。
             InputEvent::Confirm => self.confirm(),
-            // 指针移动：同步给菜单按钮管理器更新悬停焦点（不穿透到 ADV）。
+            // 指针移动：同步给菜单按钮管理器更新悬停焦点（不穿透到 ADV），
+            // 再按焦点变化决定要不要播悬停音效。
+            //
+            // 顺序不能换：`on_mouse_move_reported` 既改状态又返回「从谁变到谁」，
+            // 先拿结论再播放，判据只有它一处（不让上层存一份「上一次焦点」再对比 ——
+            // 那是 `docs/01` 事故 7 的形状）。
             InputEvent::PointerMove { x, y } => {
-                if let Some(scene) = self.scene.as_mut() {
-                    scene.on_pointer_move(x, y);
-                }
+                let change = match self.scene.as_mut() {
+                    Some(scene) => scene.on_pointer_move_reported(x, y),
+                    None => FocusChange::None,
+                };
+                self.handle_focus_change(change);
                 MenuEvent::Ignored
             }
             // 鼠标点击：**必须命中按钮**才执行，点空白处什么也不做。
@@ -613,12 +867,19 @@ impl Menu {
                         if let Some(idx) = self.buttons.iter().position(|(b, _)| *b == id) {
                             self.selected = idx;
                         }
+                        // 点击音效在 `confirm()` 里按**同一个** `notify_flags` 播，
+                        // 不在这里播 —— 两处都播就会「点一下响两声」。
                         self.confirm()
                     }
                     None => MenuEvent::Ignored,
                 }
             }
-            // 菜单里的 Esc = 先播退场动画再关闭菜单（`docs/95` §1.4 `sub_412D20`）
+            // 菜单里的 Esc = 先播退场动画再关闭菜单（`docs/95` §1.4 `sub_412D20`）。
+            //
+            // ⚠ **这里不播取消音效**：`docs/97` §2.3 的 `MENU` 行写着
+            // 「ESC 淡出（`[0x4d30b8]`）返标题，未直接调 `PlaySysSE(2)`」，
+            // 机器码 `0x00412D20..0x00412D50` 里也没有那个调用。
+            // TITLE / SAVELOAD 才有那一声（各自的直呼点不同），不要串过来。
             InputEvent::Cancel => {
                 println!("  [菜单] Esc → 开始退场动画（t=11..23，原版 `sub_412D20`）");
                 if let Some(scene) = self.scene.as_mut() {
@@ -634,11 +895,19 @@ impl Menu {
         }
     }
 
-    /// 选中项移动 `delta` 格，绕回两端。
+    /// 选中项移动 `delta` 格，绕回两端，并**同步按钮焦点**（键盘导航）。
     ///
     /// 原版光标移动由框架层处理（`sub_410AF0` 的方向键分支），
     /// 越界是否回绕**没有直接证据**；这里取回绕，与
     /// [`crate::modes::title::SceneState::select`] 保持一致。
+    ///
+    /// # 高亮与音效跟着走（`docs/97` §1.3(4)）
+    ///
+    /// 方向键在原版里走 `0x620934C0(dir)` → 找到下一个 `CanFocus` 按钮 →
+    /// `SetFocus`（`0x62093A70`）→ 切 `%sf` + 发 `0x484A(0,0)`。
+    /// 所以键盘导航与鼠标悬停**是同一件事的两种输入**，焦点变化也必须
+    /// 由同一个入口（[`Self::handle_focus_change`]）处理 ——
+    /// 否则「用鼠标划过有声、用键盘换没声」，而那差别没有依据。
     fn select(&mut self, delta: isize) {
         let n = self.buttons.len();
         if n == 0 {
@@ -647,8 +916,14 @@ impl Menu {
         let cur = self.selected as isize;
         self.selected = (((cur + delta) % n as isize + n as isize) % n as isize) as usize;
         let (id, action) = self.buttons[self.selected];
+        // 焦点 → `%sf` 高亮 + 悬停音效（`0x620934C0` → `SetFocus`）。
+        let change = match self.scene.as_mut() {
+            Some(scene) => scene.button_mgr.focus_button(id),
+            None => FocusChange::None,
+        };
+        self.handle_focus_change(change);
         println!(
-            "  [菜单] 选中 [{}/{}] → buttonID {id} {}（无高亮视觉，见模块文档）",
+            "  [菜单] 选中 [{}/{}] → buttonID {id} {}（焦点按钮切 %sf）",
             self.selected + 1,
             n,
             action.label()
@@ -662,6 +937,11 @@ impl Menu {
             return MenuEvent::Ignored;
         };
         println!("  [菜单] 确定 buttonID {id} → {}", action.label());
+        // 确认 / 取消音效：按**这个按钮自己的** `notify_flags`（`.rat` 的
+        // `state & 0x7000`）选，而不是「按了回车就响一声」。
+        // `pqscr00.rat` 实测按钮 `state = 0x3003`（`0x1000|0x2000`），
+        // 所以走 `Some(1)` → `ses_0003.wav`（`docs/97` §2.2）。
+        self.play_commit_sfx(id);
         match action.target() {
             None => {
                 println!("         原版：95 触发 SetEffect(2) 退场动画，结束后 `state = 5` 回 ADV（`0x412DE7`）");
@@ -687,6 +967,19 @@ impl Menu {
         }
     }
 
+    /// 至今请求过的 (悬停, 确认, 取消) 次数（测试用；没挂音效时全是 0）。
+    ///
+    /// `SysSfx::open_with(Err(..))` 打不开容器 ⇒ **不会真的起播放线程**，
+    /// 但 `play_counts()` 会如实累加 —— 于是「哪个事件应该播哪个音效」能被
+    /// 精确断言，不需要声卡、也不会在 CI 上真的发出声音。
+    #[cfg(test)]
+    fn sfx_play_counts_for_test(&self) -> (u64, u64, u64) {
+        match self.sfx.as_ref() {
+            Some(sfx) => sfx.play_counts(),
+            None => (0, 0, 0),
+        }
+    }
+
     /// 当前选中的按钮（诊断/测试用）。
     #[cfg(test)]
     fn selected_action(&self) -> Option<MenuAction> {
@@ -703,6 +996,7 @@ impl Menu {
             scene: None,
             buttons,
             selected: 0,
+            sfx: None,
         }
     }
 }
@@ -761,6 +1055,54 @@ fn load_menu(
         }
     }
 
+    // 按钮四态变体贴图：`%sf` / `%sl` / `%sb`（`docs/97` §1.1 / §1.2）。
+    //
+    // 原版 `AddButton`（`0x62092710`）在 `button_id != -1` 时对每个按钮的
+    // 基础贴图名做三次 `sprintf`（`"%sf%s"` / `"%sl%s"` / `"%sb%s"`）+ 名字查找，
+    // 找到就一起打开、并**预先隐藏**（`0x62092814` `push 1,1`）。容器里没有的
+    // 那几张静默跳过 —— 原版 `OpenGObj` 返回 `NULL` 时不报错，只降级。
+    //
+    // 变体名一律走 `rt_rat_scene::variant_name`：名字的拼法只有一处真相
+    // （最后一个 `.` 拆分主干与扩展名），上层不许自己 `format!("{stem}f{ext}")`。
+    let mut variant_ids: std::collections::BTreeMap<(String, char), (rt_gfx::TextureId, u32, u32)> =
+        std::collections::BTreeMap::new();
+    for index in 0..rat.num_objects() {
+        if rat.objects()[index].button_id < 0 {
+            continue;
+        }
+        // 像素来源要沿 `lMaster` 解析（`pixel_source`）：分组子对象抄的是父对象的图，
+        // 用对象自己的名字会去找一张不存在的贴图。
+        let base_name = rat.objects()[rt_rat_scene::pixel_source(&rat, index)]
+            .name
+            .clone();
+        if base_name.is_empty() {
+            continue;
+        }
+        for suffix in BUTTON_VARIANT_SUFFIXES {
+            let Some(variant) = rt_rat_scene::variant_name(&base_name, suffix) else {
+                // 没有 `.` → 原版也派生不出名字（`docs/97` §1.2 扫不到分隔符）
+                continue;
+            };
+            // 不是贴图（`.prm` / `.tan` 变体）或容器里没有：**静默跳过**。
+            // 原版 `OpenGObj` 返回 `NULL` 时也是这个效果（`docs/97` §1.2 的
+            // 三次 `test eax, eax / je`），不报错、不降级成一整块缺失。
+            if let Ok(Some((w, h, id))) = load_texture(assets, renderer, &variant) {
+                // `ids` 与 `table` 必须同下标（`SceneQuad::texture` 是下标）。
+                // 正常情况下变体名不在 `collect_textures` 里，插入即追加；
+                // 万一某个 `.rat` 真有个贴图恰好叫 `xxxf.t32`，这里回填到
+                // 已有下标而不是盲目 `push` —— 否则 ids 与 table 会错位，
+                // 画出来的东西「尺寸对、内容错」，极难查。
+                let slot = table.insert(&variant, w, h);
+                if slot == ids.len() {
+                    ids.push(Some(id));
+                } else if let Some(entry) = ids.get_mut(slot) {
+                    *entry = Some(id);
+                }
+                variant_ids.insert((base_name.to_ascii_lowercase(), suffix), (id, w, h));
+            }
+        }
+    }
+
     // 按钮列表：按 buttonID 升序，只留表里认得的那几个。
     let mut buttons: Vec<(i32, MenuAction)> = rat
         .objects()
@@ -774,6 +1116,32 @@ fn load_menu(
         RatButtonManager::from_rat_filtered(&rat, |o| action_for_button(o.button_id).is_some());
     button_mgr.set_exclusive_mode(true);
     button_mgr.set_focus();
+    // 告诉按钮管理器「这个按钮在容器里到底有哪几张变体贴图」。
+    //
+    // 这**不是**可选的优化：`visual_for` 的回退链（`Blocked` → `Locked` →
+    // `Normal`，见 `docs/97` §1.3(3) 的 `%sb` 缺失分支）就靠这三个布尔。
+    // 全都当 `true` 会让「容器里没有 `%sb`」退化成「画一张不存在的图」。
+    //
+    // 实测 `pqscr00.rat` 的五个按钮**只有** `%sf`（`pqbtn00l.t32` / `pqbtn00b.t32`
+    // 根本不在 `gadat032.pak` 里），所以 lock / block 都是 `false`。
+    for index in 0..rat.num_objects() {
+        let obj = &rat.objects()[index];
+        if obj.button_id < 0 {
+            continue;
+        }
+        let base_name = rat.objects()[rt_rat_scene::pixel_source(&rat, index)]
+            .name
+            .to_ascii_lowercase();
+        let has = |suffix: char| variant_ids.contains_key(&(base_name.clone(), suffix));
+        button_mgr.set_available_visuals(
+            obj.button_id,
+            VisualAvailability {
+                focus: has('f'),
+                lock: has('l'),
+                block: has('b'),
+            },
+        );
+    }
 
     let enter_end = if rat.fade_in > 0 {
         u32::from(rat.fade_in)
@@ -792,6 +1160,7 @@ fn load_menu(
         rat,
         table,
         ids,
+        variant_ids,
         button_mgr,
     };
     Ok((scene, buttons))
@@ -947,7 +1316,9 @@ mod tests {
     /// 只装 `.rat` 几何、不上传贴图的场景构造器 —— 命中测试只需要
     /// `plan_frame` 算出的 `dest` 矩形，不需要 GPU。
     fn scene_without_gpu(assets: &Assets, rest: u32) -> MenuScene {
-        let raw = assets.read_path("pqscr00.rat").expect("pqscr00.rat 必须在容器里");
+        let raw = assets
+            .read_path("pqscr00.rat")
+            .expect("pqscr00.rat 必须在容器里");
         let rat = fmt_rat::Rat::parse(&raw).expect(".rat 必须能解析");
         let names = collect_textures(&rat);
         let mut table = TextureTable::with_capacity(names.len());
@@ -965,6 +1336,57 @@ mod tests {
             RatButtonManager::from_rat_filtered(&rat, |o| action_for_button(o.button_id).is_some());
         button_mgr.set_exclusive_mode(true);
         button_mgr.set_focus();
+        // 变体贴图**不上传**（没有 GPU），但把「容器里有没有这张」如实填进
+        // `variant_ids` 与 `available_visuals` —— 这两件事正是 `%sf` 高亮的判据，
+        // 而且都不需要 GPU。句柄用记录号自增的假 `TextureId` 代替，
+        // 于是 `sprites()` 提交了哪张贴图可以被精确断言。
+        let mut variant_ids: std::collections::BTreeMap<
+            (String, char),
+            (rt_gfx::TextureId, u32, u32),
+        > = std::collections::BTreeMap::new();
+        let mut next_handle = 1000u32;
+        for index in 0..rat.num_objects() {
+            if rat.objects()[index].button_id < 0 {
+                continue;
+            }
+            let base = rat.objects()[rt_rat_scene::pixel_source(&rat, index)]
+                .name
+                .clone();
+            for suffix in BUTTON_VARIANT_SUFFIXES {
+                let Some(variant) = rt_rat_scene::variant_name(&base, suffix) else {
+                    continue;
+                };
+                let Ok(bytes) = assets.read_path(&variant) else {
+                    continue;
+                };
+                let Ok(header) = fmt_image::Header::parse(&bytes) else {
+                    continue;
+                };
+                next_handle += 1;
+                variant_ids.insert(
+                    (base.to_ascii_lowercase(), suffix),
+                    (rt_gfx::TextureId(next_handle), header.width, header.height),
+                );
+            }
+        }
+        for index in 0..rat.num_objects() {
+            let id = rat.objects()[index].button_id;
+            if id < 0 {
+                continue;
+            }
+            let base = rat.objects()[rt_rat_scene::pixel_source(&rat, index)]
+                .name
+                .to_ascii_lowercase();
+            let has = |suffix: char| variant_ids.contains_key(&(base.clone(), suffix));
+            button_mgr.set_available_visuals(
+                id,
+                VisualAvailability {
+                    focus: has('f'),
+                    lock: has('l'),
+                    block: has('b'),
+                },
+            );
+        }
         MenuScene {
             exit_end: rat.end_tick().max(rest),
             enter_end: rest,
@@ -972,6 +1394,7 @@ mod tests {
             rat,
             table,
             ids,
+            variant_ids,
             ms_per_frame: 16,
             tick: rest,
             remainder_ms: 0,
@@ -1128,7 +1551,9 @@ mod tests {
         let Some(assets) = real_assets() else {
             return;
         };
-        let raw = assets.read_path("pqscr00.rat").expect("pqscr00.rat 必须在容器里");
+        let raw = assets
+            .read_path("pqscr00.rat")
+            .expect("pqscr00.rat 必须在容器里");
         let rat = fmt_rat::Rat::parse(&raw).expect(".rat 必须能解析");
         let mut found: Vec<(i32, MenuAction)> = rat
             .objects()
@@ -1146,7 +1571,9 @@ mod tests {
         let Some(assets) = real_assets() else {
             return;
         };
-        let raw = assets.read_path("pqscr00.rat").expect("pqscr00.rat 必须在容器里");
+        let raw = assets
+            .read_path("pqscr00.rat")
+            .expect("pqscr00.rat 必须在容器里");
         let rat = fmt_rat::Rat::parse(&raw).expect(".rat 必须能解析");
 
         // 只需要尺寸，不需要 GPU：用贴图头填表
@@ -1169,7 +1596,10 @@ mod tests {
 
         // 那一帧必须真的画得出东西
         let plan = plan_frame(&rat, rest, &table);
-        assert!(plan.visible_quads().count() >= 5, "定格帧至少要有 5 个可见四边形");
+        assert!(
+            plan.visible_quads().count() >= 5,
+            "定格帧至少要有 5 个可见四边形"
+        );
     }
 
     #[test]
@@ -1228,7 +1658,10 @@ mod tests {
 
         // t=11 时 pqeff00.prm 遮罩 640x480 alpha=127，按钮 100% 展开
         let plan11 = plan_frame(&scene.rat, scene.tick, &scene.table);
-        assert_eq!(plan11.quads[0].dest, rt_rat_scene::Rect::new(0, 0, 640, 480));
+        assert_eq!(
+            plan11.quads[0].dest,
+            rt_rat_scene::Rect::new(0, 0, 640, 480)
+        );
         assert_eq!(plan11.quads[0].alpha, 127);
 
         // 触发退场：从 t=11 开始，防重入
@@ -1304,6 +1737,7 @@ mod tests {
             rat,
             table,
             ids: vec![None],
+            variant_ids: std::collections::BTreeMap::new(),
             button_mgr,
         };
         let mut menu = Menu {
@@ -1312,10 +1746,14 @@ mod tests {
             scene: Some(scene),
             buttons: vec![(95, MenuAction::Close)],
             selected: 0,
+            sfx: None,
         };
 
         // 入场期间（tick < 11）点击按钮应被屏蔽（SetEffect(1) 禁用点击）
-        assert_eq!(menu.handle(InputEvent::Click { x: 250.0, y: 220.0 }), MenuEvent::Ignored);
+        assert_eq!(
+            menu.handle(InputEvent::Click { x: 250.0, y: 220.0 }),
+            MenuEvent::Ignored
+        );
         assert!(menu.is_open());
 
         // 推进入场到 Ready（11 帧 × 16ms = 176ms，分步喂入）
@@ -1326,8 +1764,14 @@ mod tests {
         assert_eq!(menu.scene.as_ref().unwrap().tick, 11);
 
         // Ready 后点 95 按钮：触发退场而非立刻关闭，is_open() 仍为 true
-        assert_eq!(menu.handle(InputEvent::Click { x: 250.0, y: 220.0 }), MenuEvent::Close);
-        assert!(menu.is_open(), "退场期间菜单必须保持打开以便播放 11..23 动画");
+        assert_eq!(
+            menu.handle(InputEvent::Click { x: 250.0, y: 220.0 }),
+            MenuEvent::Close
+        );
+        assert!(
+            menu.is_open(),
+            "退场期间菜单必须保持打开以便播放 11..23 动画"
+        );
         assert_eq!(menu.scene.as_ref().unwrap().phase, MenuPhase::Exiting);
 
         // 退场期间再按 Esc 应防重入（忽略）
@@ -1338,5 +1782,443 @@ mod tests {
             menu.tick(0.05);
         }
         assert!(!menu.is_open(), "退场到达 t=23 后必须关闭菜单");
+    }
+
+    // ------------------------------------------------------------------
+    // 第 1 层 B：`%sf` 高亮 + 系统音效
+    // ------------------------------------------------------------------
+
+    /// 挂一个「没有容器」的 `SysSfx`（不会真的起播放线程，但计数照累加）。
+    fn silent_sfx() -> SysSfx {
+        SysSfx::open_with(Err("测试用：没有容器".to_owned()))
+    }
+
+    /// 真实 `pqscr00.rat` 的定格场景 + 静音音效。资源不在时 `None`（静默跳过）。
+    fn real_menu_at_rest() -> Option<Menu> {
+        let assets = real_assets()?;
+        let scene = scene_without_gpu(&assets, 10);
+        let mut menu = Menu {
+            open: true,
+            pending_open: false,
+            scene: Some(scene),
+            buttons: MENU_BUTTON_FORWARD.to_vec(),
+            selected: 0,
+            sfx: Some(silent_sfx()),
+        };
+        menu.set_sfx(Some(silent_sfx()));
+        Some(menu)
+    }
+
+    /// 某按钮矩形中心的屏幕坐标（用**当前这一帧**的 `dest`，与命中测试同源）。
+    fn button_center(menu: &Menu, button_id: i32) -> Option<(f32, f32)> {
+        let scene = menu.scene.as_ref()?;
+        let plan = plan_frame(&scene.rat, scene.tick, &scene.table);
+        let quad = plan
+            .visible_quads()
+            .find(|q| scene.rat.objects()[q.source_object].button_id == button_id)?;
+        Some((
+            quad.dest.x as f32 + quad.dest.w as f32 / 2.0,
+            quad.dest.y as f32 + quad.dest.h as f32 / 2.0,
+        ))
+    }
+
+    /// 容器里 `pqbtn00f.t32`..`pqbtn04f.t32` 全都在（`%sf` 是实测存在的那一套）。
+    ///
+    /// 这条是「悬停切 `%sf`」这条能力能成立的**数据前提**：
+    /// 若容器里没有 `%sf`，`available_visuals.focus` 会是 `false`，
+    /// `visual_for` 永远回退 `Normal` —— 那时「没高亮」是数据而不是 bug。
+    #[test]
+    fn all_five_buttons_have_an_f_variant_in_the_container() {
+        let Some(assets) = real_assets() else {
+            return;
+        };
+        let raw = assets
+            .read_path("pqscr00.rat")
+            .expect("pqscr00.rat 必须在容器里");
+        let rat = fmt_rat::Rat::parse(&raw).expect(".rat 必须能解析");
+        let mut found = 0;
+        for index in 0..rat.num_objects() {
+            if action_for_button(rat.objects()[index].button_id).is_none() {
+                continue;
+            }
+            let base = &rat.objects()[rt_rat_scene::pixel_source(&rat, index)].name;
+            let variant = rt_rat_scene::variant_name(base, 'f').expect("有扩展名");
+            let bytes = assets
+                .read_path(&variant)
+                .unwrap_or_else(|e| panic!("{variant} 应在容器里：{e}"));
+            let header = fmt_image::Header::parse(&bytes).expect("应是合法 T32");
+            assert!(header.width > 0 && header.height > 0);
+            found += 1;
+        }
+        assert_eq!(found, 5, "pqscr00.rat 应有 5 个带 %sf 变体的按钮");
+
+        // 反向：`%sl` 在容器里**没有**、`%sb` **有**（实测 `pqbtn00b.t32` 存在）。
+        //
+        // 这两条一起说明「`VisualAvailability` 不能按后缀名写死，
+        // 必须交给容器说话」—— 写死 `lock: false, block: true` 也会碰巧对，
+        // 但下一个界面（`poscr01.rat` 有 `%sl` 没 `%sb`，见 `title/state.rs`
+        // 的注释）就错了。
+        let base = rat.objects()[rt_rat_scene::pixel_source(&rat, 2)]
+            .name
+            .clone();
+        let lock = rt_rat_scene::variant_name(&base, 'l').expect("有扩展名");
+        assert!(
+            assets.read_path(&lock).is_err(),
+            "{lock} 不该存在（pqscr00 没有 %sl）"
+        );
+        // `%sb` 是**逐按钮**的：91..93 有、94/95 没有（见
+        // `available_visuals_reflect_the_container_per_button` 的实测表）。
+        let block = rt_rat_scene::variant_name(&base, 'b').expect("有扩展名");
+        assert!(
+            assets.read_path(&block).is_ok(),
+            "{block} 应当存在（pqscr00 的前三个按钮带 %sb，docs/97 §1.1 的 bit3）"
+        );
+    }
+
+    /// 悬停切 `%sf`：`visual_for` 变 Focus，且这一帧提交的是**变体贴图句柄**。
+    ///
+    /// `scene_without_gpu` 把变体句柄按「读到的顺序」编号 ≥1000，
+    /// 常态句柄全是 `None`，所以「提交了哪张贴图」可以被精确断言。
+    #[test]
+    fn hovering_a_button_switches_it_to_the_f_variant() {
+        let Some(mut menu) = real_menu_at_rest() else {
+            return;
+        };
+        assert_eq!(
+            menu.scene.as_ref().unwrap().button_mgr.visual_for(91),
+            rt_rat_scene::ButtonVisual::Normal,
+            "初态没有焦点"
+        );
+
+        let (x, y) = button_center(&menu, 91).expect("91 必须可见");
+        menu.handle(InputEvent::PointerMove { x, y });
+
+        let scene = menu.scene.as_ref().unwrap();
+        assert_eq!(
+            scene.button_mgr.visual_for(91),
+            rt_rat_scene::ButtonVisual::Focus,
+            "悬停必须切 %sf（docs/97 §1.3(1) SetFocus 置 bit1 并切 0x10）"
+        );
+        // 高亮只影响悬停的那个按钮
+        for other in [92, 93, 94, 95] {
+            assert_eq!(
+                scene.button_mgr.visual_for(other),
+                rt_rat_scene::ButtonVisual::Normal,
+                "buttonID {other} 不该被高亮"
+            );
+        }
+
+        // 提交的是变体句柄，尺寸按变体自己的 T32 头 × 同一 stretch%
+        let plan = plan_frame(&scene.rat, scene.tick, &scene.table);
+        let quad = plan
+            .visible_quads()
+            .find(|q| scene.rat.objects()[q.source_object].button_id == 91)
+            .expect("91 可见");
+        let (handle, w, h) = scene.button_draw(quad).expect("悬停态应给出变体贴图");
+        assert!(handle.0 >= 1000, "应是变体句柄，实际 {}", handle.0);
+        assert!(w > 0 && h > 0);
+        // 常态时没有变体可用 → `button_draw` 返回 None（回退基地贴图）
+        menu.handle(InputEvent::PointerMove { x: 0.0, y: 0.0 });
+        let scene = menu.scene.as_ref().unwrap();
+        assert_eq!(
+            scene.button_mgr.visual_for(91),
+            rt_rat_scene::ButtonVisual::Normal
+        );
+        assert!(scene.button_draw(quad).is_none(), "常态不该换图");
+    }
+
+    /// 悬停音效：**焦点新落到按钮上**才播一次，同一按钮上继续移动不再播。
+    ///
+    /// 依据 `docs/97` §1.3(1)：`SetFocus` 在 `flags & 0x1000` 时发
+    /// `0x484A(0, 0)` → `PlaySysSE(0)`；而 `OnMouseMove` 在「命中已是焦点」时
+    /// 直接返回、不再调 `SetFocus`（否则悬停音会变成持续的）。
+    #[test]
+    fn hover_sound_plays_once_per_focus_entry() {
+        let Some(mut menu) = real_menu_at_rest() else {
+            return;
+        };
+        assert_eq!(menu.sfx_play_counts_for_test(), (0, 0, 0));
+
+        let (x, y) = button_center(&menu, 91).expect("91 可见");
+        menu.handle(InputEvent::PointerMove { x, y });
+        assert_eq!(
+            menu.sfx_play_counts_for_test(),
+            (1, 0, 0),
+            "第一次悬停到按钮上应播一次悬停音（se_id=0 → ses_0001.wav）"
+        );
+
+        // 在同一个按钮内继续移动：不该再播（`cur == new` 分支）
+        menu.handle(InputEvent::PointerMove {
+            x: x + 1.0,
+            y: y + 1.0,
+        });
+        assert_eq!(menu.sfx_play_counts_for_test(), (1, 0, 0));
+
+        // 移到另一个按钮：又播一次
+        let (x2, y2) = button_center(&menu, 92).expect("92 可见");
+        menu.handle(InputEvent::PointerMove { x: x2, y: y2 });
+        assert_eq!(menu.sfx_play_counts_for_test(), (2, 0, 0));
+
+        // 移到空白处：KillFocus **不发** `0x484A`，所以计数不变
+        menu.handle(InputEvent::PointerMove { x: 0.0, y: 0.0 });
+        assert_eq!(
+            menu.sfx_play_counts_for_test(),
+            (2, 0, 0),
+            "移出按钮（KillFocus）不发音效"
+        );
+    }
+
+    /// 确认音效：点击命中按钮 → 按该按钮的 `notify_flags` 播 `se_id = 1`。
+    ///
+    /// `pqscr00.rat` 的按钮 `state = 0x3003`（`0x1000 | 0x2000`），
+    /// 所以走 `0x484A(1, 1)` → `PlaySysSE(1)` → `ses_0003.wav`（`docs/97` §2.2）。
+    #[test]
+    fn clicking_a_button_plays_the_confirm_sound() {
+        let Some(mut menu) = real_menu_at_rest() else {
+            return;
+        };
+        let (x, y) = button_center(&menu, 95).expect("95 可见");
+        // 先悬停（会播一次悬停音），再点击
+        menu.handle(InputEvent::PointerMove { x, y });
+        assert_eq!(menu.sfx_play_counts_for_test(), (1, 0, 0));
+
+        let outcome = menu.handle(InputEvent::Click { x, y });
+        assert_eq!(outcome, MenuEvent::Close, "95 是「关闭」");
+        assert_eq!(
+            menu.sfx_play_counts_for_test(),
+            (1, 1, 0),
+            "点击命中按钮应播确认音（se_id=1 → ses_0003.wav），且只有一声"
+        );
+
+        // 点空白处：不播任何音效（命中测试失败 ⇒ 没有 commit）
+        let mut menu = real_menu_at_rest().expect("场景");
+        let before = menu.sfx_play_counts_for_test();
+        assert_eq!(
+            menu.handle(InputEvent::Click { x: 0.0, y: 0.0 }),
+            MenuEvent::Ignored
+        );
+        assert_eq!(menu.sfx_play_counts_for_test(), before);
+    }
+
+    /// **Esc 淡出不播取消音**（`docs/97` §2.3 的 `MENU` 行）。
+    ///
+    /// 这一条与 `TITLE` / `SAVELOAD` 不同：那两处的虚表 `[13]` 里**直呼**
+    /// `PlaySysSE(2)`，而 `MENU` 的 `0x00412D20..0x00412D50` 只有淡出。
+    /// 照抄 `title::state::request_cancel` 会让菜单按键多出一声原版没有的音。
+    #[test]
+    fn escape_fades_out_without_playing_the_cancel_sound() {
+        let Some(mut menu) = real_menu_at_rest() else {
+            return;
+        };
+        assert_eq!(menu.sfx_play_counts_for_test(), (0, 0, 0));
+        assert_eq!(menu.handle(InputEvent::Cancel), MenuEvent::Close);
+        assert_eq!(
+            menu.sfx_play_counts_for_test(),
+            (0, 0, 0),
+            "MENU 的 Esc 只淡出，不直呼 PlaySysSE(2)（docs/97 §2.3）"
+        );
+        // 菜单仍在（等退场动画播完），且处于 Exiting
+        assert!(menu.is_open());
+        assert_eq!(
+            menu.scene.as_ref().unwrap().phase,
+            MenuPhase::Exiting,
+            "Esc 应先播退场动画"
+        );
+    }
+
+    /// 键盘导航与鼠标悬停**走同一条焦点路径**：方向键换选中 → 焦点切 `%sf`
+    /// + 播悬停音（`0x620934C0` → `SetFocus` → `0x62093A70`）。
+    #[test]
+    fn keyboard_navigation_moves_focus_and_plays_the_hover_sound() {
+        let Some(mut menu) = real_menu_at_rest() else {
+            return;
+        };
+        // 初态：选中第 0 项（91），但没有焦点（鼠标还没动过）
+        assert_eq!(menu.selected_action(), Some(MenuAction::Load));
+        assert_eq!(menu.scene.as_ref().unwrap().button_mgr.focused_id(), None);
+
+        menu.handle(InputEvent::Down);
+        assert_eq!(menu.selected_action(), Some(MenuAction::Save));
+        assert_eq!(
+            menu.scene.as_ref().unwrap().button_mgr.focused_id(),
+            Some(92),
+            "方向键换选中时焦点要跟着走（否则高亮还停在旧按钮上）"
+        );
+        assert_eq!(
+            menu.scene.as_ref().unwrap().button_mgr.visual_for(92),
+            rt_rat_scene::ButtonVisual::Focus
+        );
+        assert_eq!(
+            menu.sfx_play_counts_for_test(),
+            (1, 0, 0),
+            "键盘切到按钮上也要播悬停音（与鼠标同一条判据）"
+        );
+
+        // 连按 Down 绕回第 0 项：每一格都播一次
+        for _ in 0..4 {
+            menu.handle(InputEvent::Down);
+        }
+        assert_eq!(menu.selected_action(), Some(MenuAction::Load));
+        assert_eq!(menu.sfx_play_counts_for_test(), (5, 0, 0));
+    }
+
+    /// 没有挂音效（`sfx = None`）时一切照旧，不 panic。
+    ///
+    /// 这条守的是「无声卡 / 无容器也要能按按钮」这条铁律：
+    /// 播放路径不能因为 `sfx` 是 `None` 就短路掉菜单逻辑本身。
+    #[test]
+    fn menu_works_without_any_audio_player() {
+        let Some(assets) = real_assets() else {
+            return;
+        };
+        let mut menu = Menu {
+            open: true,
+            pending_open: false,
+            scene: Some(scene_without_gpu(&assets, 10)),
+            buttons: MENU_BUTTON_FORWARD.to_vec(),
+            selected: 0,
+            sfx: None,
+        };
+        let (x, y) = button_center(&menu, 91).expect("91 可见");
+        assert_eq!(
+            menu.handle(InputEvent::PointerMove { x, y }),
+            MenuEvent::Ignored
+        );
+        assert_eq!(
+            menu.scene.as_ref().unwrap().button_mgr.visual_for(91),
+            rt_rat_scene::ButtonVisual::Focus
+        );
+        assert_eq!(
+            menu.handle(InputEvent::Click { x, y }),
+            MenuEvent::Chosen(MenuAction::Load)
+        );
+        assert_eq!(menu.sfx_play_counts_for_test(), (0, 0, 0));
+    }
+
+    /// `set_sfx` 是「取走再交回」：交出去要拿得回来，否则关掉菜单后
+    /// ADV 这边再也出不了声（一类极难查的 bug）。
+    #[test]
+    fn set_sfx_hands_the_player_over_and_back() {
+        let mut menu = Menu::new();
+        assert!(menu.sfx.is_none());
+        assert!(
+            menu.set_sfx(Some(silent_sfx())).is_none(),
+            "交出去时手上没有旧的"
+        );
+        assert!(menu.sfx.is_some());
+        let back = menu.set_sfx(None).expect("必须能拿回来");
+        assert!(menu.sfx.is_none());
+        assert_eq!(back.play_counts(), (0, 0, 0));
+    }
+
+    /// 变体尺寸按**同一关键帧的 stretch%** 算，不套用常态 dest。
+    ///
+    /// 这条单独钉住是因为「高亮图被压扁」在画面上看起来像「图没对齐」，
+    /// 极难从截图反推到尺寸公式。
+    #[test]
+    fn variant_size_follows_the_keyframe_stretch_not_the_base_dest() {
+        let Some(assets) = real_assets() else {
+            return;
+        };
+        let mut scene = scene_without_gpu(&assets, 10);
+        // 悬停 91，让它切到变体
+        let plan = plan_frame(&scene.rat, scene.tick, &scene.table);
+        let quad = plan
+            .visible_quads()
+            .find(|q| scene.rat.objects()[q.source_object].button_id == 91)
+            .expect("91 可见");
+        scene.button_mgr.focus_button(91);
+        let (_, vw, vh) = scene
+            .variant_ids
+            .get(&("pqbtn00.t32".to_owned(), 'f'))
+            .copied()
+            .expect("pqbtn00f.t32 应在容器里");
+        let key = scene
+            .rat
+            .sample(quad.source_object, scene.tick)
+            .expect("有关键帧");
+        let (w, h) = scene
+            .button_draw(quad)
+            .map(|(_, w, h)| (w, h))
+            .expect("应换图");
+        assert_eq!(
+            (w, h),
+            (
+                rt_rat_scene::scaled_side(vw, key.stretch_x),
+                rt_rat_scene::scaled_side(vh, key.stretch_y)
+            ),
+            "变体尺寸 = 变体自身宽高 × 同一 stretch%（stretch={},{})",
+            key.stretch_x,
+            key.stretch_y
+        );
+    }
+
+    /// `VisualAvailability` 必须**逐按钮**按容器实况填，不能按后缀名写死。
+    ///
+    /// `pqscr00.rat` 的实测分布（`gadat032.pak`）：
+    ///
+    /// | 按钮 | `%sf` | `%sl` | `%sb` |
+    /// |---|---|---|---|
+    /// | 91 `pqbtn00` | 有 | 无 | 有 |
+    /// | 92 `pqbtn01` | 有 | 无 | 有 |
+    /// | 93 `pqbtn02` | 有 | 无 | 有 |
+    /// | 94 `pqbtn03` | 有 | 无 | **无** |
+    /// | 95 `pqbtn04` | 有 | 无 | **无** |
+    ///
+    /// 后两个没有 `%sb` 正是这条测试的意义：同一次加载里三个布尔**不是常数**。
+    /// 全填 `true` 会让「容器里没有 `%sb`」退化成「画一张不存在的图」
+    /// （`docs/97` §1.3(3) 的回退链就是靠这三个布尔）。
+    #[test]
+    fn available_visuals_reflect_the_container_per_button() {
+        let Some(assets) = real_assets() else {
+            return;
+        };
+        let scene = scene_without_gpu(&assets, 10);
+        let mut saw_block = false;
+        let mut saw_no_block = false;
+        for index in 0..scene.rat.num_objects() {
+            let id = scene.rat.objects()[index].button_id;
+            if action_for_button(id).is_none() {
+                continue;
+            }
+            let base = &scene.rat.objects()[rt_rat_scene::pixel_source(&scene.rat, index)].name;
+            // 期望值**直接问容器**，不从别处抄 —— 这样「加载器读到的」
+            // 与「容器里真有的」必须一致，任一边错都会红。
+            let exists = |suffix: char| {
+                rt_rat_scene::variant_name(base, suffix)
+                    .is_some_and(|n| assets.read_path(&n).is_ok())
+            };
+            let avail = scene
+                .button_mgr
+                .button(id)
+                .map(|e| e.available_visuals)
+                .expect("按钮必须注册");
+            assert_eq!(avail.focus, exists('f'), "buttonID {id} 的 %sf");
+            assert_eq!(avail.lock, exists('l'), "buttonID {id} 的 %sl");
+            assert_eq!(avail.block, exists('b'), "buttonID {id} 的 %sb");
+            if avail.block {
+                saw_block = true;
+            } else {
+                saw_no_block = true;
+            }
+        }
+        assert!(
+            saw_block && saw_no_block,
+            "实测应有「有 %sb」也有「没有 %sb」的按钮 —— 否则这条测试退化成常数断言"
+        );
+
+        // 「有 %sb」不等于「现在是 Blocked」：`pqscr00.rat` 的按钮
+        // `state = 0x3003` 里没有 bit3（`0x08`），所以它们都是启用态。
+        for id in [91, 92, 93, 94, 95] {
+            assert!(
+                scene.button_mgr.button(id).expect("注册过").enabled,
+                "buttonID {id} 应是启用态（state=0x3003 不含 0x08）"
+            );
+            assert_eq!(
+                scene.button_mgr.visual_for(id),
+                rt_rat_scene::ButtonVisual::Normal,
+                "没有焦点时不该显示 %sb（禁用位没置）"
+            );
+        }
     }
 }
