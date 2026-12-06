@@ -1190,6 +1190,7 @@ fn sprites_switch_to_the_focused_variant_and_fall_back_when_missing() {
         priorities: BTreeMap::new(),
         origins: BTreeMap::new(),
         tan_anims: BTreeMap::new(),
+        additive_textures: Default::default(),
     };
 
     let mut state = SceneState::new(scene_focus_only, None, false);
@@ -1241,6 +1242,7 @@ fn sprites_switch_to_the_focused_variant_and_fall_back_when_missing() {
         priorities: BTreeMap::new(),
         origins: BTreeMap::new(),
         tan_anims: BTreeMap::new(),
+        additive_textures: Default::default(),
     };
     let mut state2 = SceneState::new(scene_both, None, false);
     let rat2 = state2.rat_test();
@@ -1407,6 +1409,7 @@ fn real_title_scene_switches_to_focus_texture_on_hover() {
         priorities: BTreeMap::new(),
         origins: BTreeMap::new(),
         tan_anims: BTreeMap::new(),
+        additive_textures: Default::default(),
         rat: fmt_rat::Rat::parse(&raw).unwrap(),
     };
     let mut state = SceneState::new(scene, None, false);
@@ -1548,6 +1551,7 @@ fn synthetic_scene_with_buttons_state(button_state: u32) -> super::load::LoadedS
         priorities: BTreeMap::new(),
         origins: BTreeMap::new(),
         tan_anims: BTreeMap::new(),
+        additive_textures: Default::default(),
     }
 }
 
@@ -1877,6 +1881,7 @@ fn synthetic_loaded_scene(name: &str, button_ids: &[i32]) -> super::load::Loaded
         priorities: BTreeMap::new(),
         origins: BTreeMap::new(),
         tan_anims: BTreeMap::new(),
+        additive_textures: Default::default(),
     }
 }
 

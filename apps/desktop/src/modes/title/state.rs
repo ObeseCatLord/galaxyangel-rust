@@ -3426,16 +3426,14 @@ fn push_scene_sprites(
         let Some(Some(base_id)) = scene.ids.get(quad.texture) else {
             continue;
         };
-        let prio = scene
-            .object_texture_name(quad.source_object)
+        let tex_name = scene.object_texture_name(quad.source_object);
+        let prio = tex_name
             .and_then(|n| scene.priority_of(n))
             .unwrap_or(scene.rat.priority);
+        let additive = tex_name.is_some_and(|n| scene.is_additive(n));
         let seq = out.len();
         let (id, w, h, dx, dy) = overlay_button_draw(scene, buttons, quad).unwrap_or_else(|| {
-            if let Some(frame) = scene
-                .object_texture_name(quad.source_object)
-                .and_then(|n| scene.current_tan_frame(n))
-            {
+            if let Some(frame) = tex_name.and_then(|n| scene.current_tan_frame(n)) {
                 (frame.id, quad.dest.w, quad.dest.h, 0.0, 0.0)
             } else {
                 (*base_id, quad.dest.w, quad.dest.h, 0.0, 0.0)
@@ -3448,6 +3446,7 @@ fn push_scene_sprites(
                 size: Some((w as f32, h as f32)),
                 ..SpriteDraw::new(id, quad.dest.x as f32 + dx, quad.dest.y as f32 + dy)
                     .with_alpha(quad.alpha)
+                    .with_additive(additive)
             },
         ));
     }

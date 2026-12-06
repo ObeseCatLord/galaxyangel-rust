@@ -398,9 +398,20 @@ impl Globals {
 /// 顶点缓冲的初始容量（顶点数），不够会自动扩容。
 const INITIAL_VERTEX_CAP: usize = 4096;
 
-/// 一次 draw call 的内容：用哪张纹理、顶点区间。
+/// 混合模式（对应 `Iks2DGrp.c:11829` `D3DRS_DESTBLEND`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BlendMode {
+    /// 标准非预乘 alpha 混合（`SrcAlpha, InvSrcAlpha`，对应 `flags & 2 == 0`）。
+    #[default]
+    Alpha,
+    /// 加法混合（`SrcAlpha, One`，对应 `flags & 2 != 0` 如 `pfeff01..06.tbm` / `pteff01.prm`）。
+    Additive,
+}
+
+/// 一次 draw call 的内容：用哪张纹理、混合模式、顶点区间。
 struct Batch {
     texture: TextureId,
+    blend: BlendMode,
     range: Range<u32>,
 }
 
@@ -422,6 +433,7 @@ pub struct Renderer {
     config: wgpu::SurfaceConfiguration,
 
     pipeline: wgpu::RenderPipeline,
+    additive_pipeline: wgpu::RenderPipeline,
     globals_buffer: wgpu::Buffer,
     globals_bind_group: wgpu::BindGroup,
     /// 截图那条离屏重画路径要自己造一份 globals bind group，
@@ -645,6 +657,24 @@ impl Renderer {
         });
 
         let pipeline = build_pipeline(&device, &globals_layout, &texture_layout, format);
+        let additive_pipeline = build_pipeline_with_blend(
+            &device,
+            &globals_layout,
+            &texture_layout,
+            format,
+            wgpu::BlendState {
+                color: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::SrcAlpha,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Add,
+                },
+                alpha: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::One,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Add,
+                },
+            },
+        );
 
         // 逻辑分辨率默认 640×480（原版的画面尺寸），起始视口按当前表面算。
         // 表面尺寸此刻已确定（窗口刚建好），所以第一帧就是正确的铺法 ——
@@ -658,6 +688,7 @@ impl Renderer {
             surface,
             config,
             pipeline,
+            additive_pipeline,
             globals_buffer,
             globals_bind_group,
             globals_bind_group_layout: globals_layout,
@@ -900,11 +931,40 @@ impl Renderer {
         self.draw_uv_tinted(id, dest, uv, [1.0, 1.0, 1.0, alpha_to_factor(alpha)]);
     }
 
+    /// 指定混合模式画贴图的一部分并乘透明度（`BlendMode::Additive` 对应 `flags & 2 != 0`）。
+    pub fn draw_uv_alpha_blend(
+        &mut self,
+        id: TextureId,
+        dest: Rect,
+        uv: [f32; 4],
+        alpha: u8,
+        blend: BlendMode,
+    ) {
+        self.draw_uv_tinted_blend(
+            id,
+            dest,
+            uv,
+            [1.0, 1.0, 1.0, alpha_to_factor(alpha)],
+            blend,
+        );
+    }
+
     /// 画贴图的一部分，并乘一个 RGBA 颜色（各项 0..=1）。
     ///
     /// 颜色是**乘算**而非覆盖：`255` 白的贴图乘 `[1,0,0,1]` 得到红，
     /// 贴图自身的 alpha 仍然保留。未来的选中态高亮、整体淡出都走这里。
     pub fn draw_uv_tinted(&mut self, id: TextureId, dest: Rect, uv: [f32; 4], tint: [f32; 4]) {
+        self.draw_uv_tinted_blend(id, dest, uv, tint, BlendMode::Alpha);
+    }
+
+    fn draw_uv_tinted_blend(
+        &mut self,
+        id: TextureId,
+        dest: Rect,
+        uv: [f32; 4],
+        tint: [f32; 4],
+        blend: BlendMode,
+    ) {
         if self.frame.is_none() || id.0 as usize >= self.textures.len() {
             return;
         }
@@ -913,12 +973,13 @@ impl Renderer {
         let quad = Vertex::quad(dest, uv, tint);
         self.vertices.extend_from_slice(&quad);
 
-        // 与上一个批次同纹理就合并，减少 draw call。
+        // 与上一个批次同纹理且同混合模式就合并，减少 draw call。
         // 注意**不能**因为 tint 不同就断批次：tint 在顶点里，不是批次状态。
         match self.batches.last_mut() {
-            Some(last) if last.texture == id => last.range.end = base + 6,
+            Some(last) if last.texture == id && last.blend == blend => last.range.end = base + 6,
             _ => self.batches.push(Batch {
                 texture: id,
+                blend,
                 range: base..base + 6,
             }),
         }
@@ -964,11 +1025,20 @@ impl Renderer {
             });
 
             if !self.batches.is_empty() {
+                let mut cur_blend = BlendMode::Alpha;
                 pass.set_pipeline(&self.pipeline);
                 pass.set_bind_group(0, &self.globals_bind_group, &[]);
                 pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
 
                 for batch in &self.batches {
+                    if batch.blend != cur_blend {
+                        cur_blend = batch.blend;
+                        let p = match cur_blend {
+                            BlendMode::Alpha => &self.pipeline,
+                            BlendMode::Additive => &self.additive_pipeline,
+                        };
+                        pass.set_pipeline(p);
+                    }
                     if let Some(tex) = self.textures.get(batch.texture.0 as usize) {
                         pass.set_bind_group(1, &tex.bind_group, &[]);
                         pass.draw(batch.range.clone(), 0..1);
@@ -1140,10 +1210,19 @@ impl Renderer {
             });
 
             if !self.batches.is_empty() {
+                let mut cur_blend = BlendMode::Alpha;
                 pass.set_pipeline(&self.pipeline);
                 pass.set_bind_group(0, &capture_bind_group, &[]);
                 pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
                 for batch in &self.batches {
+                    if batch.blend != cur_blend {
+                        cur_blend = batch.blend;
+                        let p = match cur_blend {
+                            BlendMode::Alpha => &self.pipeline,
+                            BlendMode::Additive => &self.additive_pipeline,
+                        };
+                        pass.set_pipeline(p);
+                    }
                     if let Some(tex) = self.textures.get(batch.texture.0 as usize) {
                         pass.set_bind_group(1, &tex.bind_group, &[]);
                         pass.draw(batch.range.clone(), 0..1);
@@ -1319,6 +1398,22 @@ fn build_pipeline(
     texture_layout: &wgpu::BindGroupLayout,
     format: wgpu::TextureFormat,
 ) -> wgpu::RenderPipeline {
+    build_pipeline_with_blend(
+        device,
+        globals_layout,
+        texture_layout,
+        format,
+        wgpu::BlendState::ALPHA_BLENDING,
+    )
+}
+
+fn build_pipeline_with_blend(
+    device: &wgpu::Device,
+    globals_layout: &wgpu::BindGroupLayout,
+    texture_layout: &wgpu::BindGroupLayout,
+    format: wgpu::TextureFormat,
+    blend: wgpu::BlendState,
+) -> wgpu::RenderPipeline {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("rt-gfx sprite shader"),
         source: wgpu::ShaderSource::Wgsl(SHADER.into()),
@@ -1369,7 +1464,7 @@ fn build_pipeline(
                 // alpha 是 `BlendComponent::OVER` = One/OneMinusSrcAlpha/Add。
                 // 换成具名常量纯粹是让「我们本来就在混合」这件事显式化，
                 // **没有改变任何混合行为** —— 老画面不会因为这次改动变样。
-                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                blend: Some(blend),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
         }),

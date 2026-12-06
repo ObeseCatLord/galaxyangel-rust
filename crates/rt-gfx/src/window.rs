@@ -141,6 +141,8 @@ pub struct SpriteDraw {
     ///
     /// 默认 255 保证了改造前的所有调用点（只写 `new` / `clipped`）行为不变。
     pub alpha: u8,
+    /// 是否使用加法混合（`BlendMode::Additive`，对应 `Iks2DGrp.c:11829` `flags & 2 != 0`）。
+    pub additive: bool,
 }
 
 impl SpriteDraw {
@@ -153,6 +155,7 @@ impl SpriteDraw {
             size: None,
             uv: [0.0, 0.0, 1.0, 1.0],
             alpha: u8::MAX,
+            additive: false,
         }
     }
 
@@ -184,6 +187,7 @@ impl SpriteDraw {
             size: Some((dst_size.0 as f32, dst_size.1 as f32)),
             uv: [u0, v0, u1, v1],
             alpha: u8::MAX,
+            additive: false,
         }
     }
 
@@ -194,6 +198,12 @@ impl SpriteDraw {
     /// `SpriteDraw::new(t, x, y).with_alpha(k.alpha)`，读起来就是「再多一个属性」。
     pub fn with_alpha(mut self, alpha: u8) -> Self {
         self.alpha = alpha;
+        self
+    }
+
+    /// 设置加法混合（`true` = `SrcAlpha + One`，用于 `flags & 2 != 0` 的光效贴图）。
+    pub fn with_additive(mut self, additive: bool) -> Self {
+        self.additive = additive;
         self
     }
 }
@@ -1466,11 +1476,16 @@ impl ApplicationHandler for App {
                     // 设置的 UV 子区域才会生效（全图时 uv 就是 0..1，等价），
                     // 且 `SpriteDraw::with_alpha` 设的透明度才会落到顶点上
                     // （alpha 255 时换算系数精确是 1.0，与改造前逐位相同）。
-                    renderer.draw_uv_alpha(
+                    renderer.draw_uv_alpha_blend(
                         sprite.texture,
                         crate::renderer::Rect::new(sprite.x, sprite.y, gw, gh),
                         sprite.uv,
                         sprite.alpha,
+                        if sprite.additive {
+                            crate::renderer::BlendMode::Additive
+                        } else {
+                            crate::renderer::BlendMode::Alpha
+                        },
                     );
                 }
                 renderer.end_frame();

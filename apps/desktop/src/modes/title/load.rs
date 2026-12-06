@@ -18,7 +18,7 @@
 //! 变体名一律走 [`variant_name`]（`rt-rat-scene`）：名字的拼法只有一处真相，
 //! 上层不必（也不许）自己拼 `format!("{stem}f{ext}")`。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rt_gfx::{Renderer, TextureId};
 use rt_rat_scene::{collect_textures, variant_name, TextureTable};
@@ -98,6 +98,8 @@ pub(super) struct LoadedScene {
     pub(super) origins: BTreeMap<String, (i32, i32)>,
     /// 多帧 `.tan` 动画表（key = 小写资源名，如 `pxbtn01b.tan`）。
     pub(super) tan_anims: BTreeMap<String, TanAnim>,
+    /// 头部 `flags & 0x02 != 0` 的贴图名（小写），绘制时走 `BlendMode::Additive`（`Iks2DGrp.c:11829`）。
+    pub(super) additive_textures: BTreeSet<String>,
 }
 
 impl LoadedScene {
@@ -139,6 +141,10 @@ impl LoadedScene {
         self.tan_anims
             .get(&name.to_ascii_lowercase())
             .and_then(|anim| anim.current_frame())
+    }
+
+    pub(super) fn is_additive(&self, name: &str) -> bool {
+        self.additive_textures.contains(&name.to_ascii_lowercase())
     }
 
     /// 对象下标 `obj` 的像素来源贴图名（沿 `lMaster` 解析）。
@@ -241,6 +247,20 @@ pub(super) fn decode_prm(
 ///
 /// 返回 `Ok(None)` = **本来就不是贴图**（`.tan` 非动画帧等），不是错误；
 /// 返回 `Err` = 名字在容器里找不到，或是贴图却解不开（真错误，要说出来）。
+fn is_additive_texture(assets: &Assets, name: &str) -> bool {
+    let Ok(bytes) = assets.read_path(name) else {
+        return false;
+    };
+    let Some(flags) = bytes
+        .get(4..8)
+        .and_then(|s| s.try_into().ok())
+        .map(u32::from_le_bytes)
+    else {
+        return false;
+    };
+    (flags & 0x02) != 0
+}
+
 fn load_tan_anim(assets: &Assets, renderer: &mut Renderer, name: &str) -> Option<TanAnim> {
     if !name.to_ascii_lowercase().ends_with(".tan") {
         return None;
@@ -521,8 +541,12 @@ pub(super) fn load_scene(name: &str, renderer: &mut Renderer) -> Result<LoadedSc
     let mut textures = Vec::with_capacity(names.len());
     let mut priorities = BTreeMap::new();
     let mut origins = BTreeMap::new();
+    let mut additive_textures = BTreeSet::new();
 
     for tex_name in &names {
+        if is_additive_texture(&assets, tex_name) {
+            additive_textures.insert(tex_name.to_ascii_lowercase());
+        }
         match load_one_for_rat(&assets, renderer, tex_name, Some(&rat)) {
             Ok(Some((w, h, prio, id))) => {
                 table.insert(tex_name, w, h);
@@ -600,6 +624,7 @@ pub(super) fn load_scene(name: &str, renderer: &mut Renderer) -> Result<LoadedSc
         priorities,
         origins,
         tan_anims,
+        additive_textures,
     })
 }
 
