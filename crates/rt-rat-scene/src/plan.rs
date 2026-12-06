@@ -165,11 +165,17 @@ where
             continue;
         };
 
+        let dest_w = scaled_side(tw, key.stretch_x);
+        let dest_h = scaled_side(th, key.stretch_y);
+        // `Iks2DGrp.c:19516` (`CGObj::SetScale` + `sub_6208EF80` + `D3DXMatrixTransformation`):
+        // 缩放锚点为对象记录的 `(center_x, center_y)`（纹理局部坐标）；`stretch == 100` 时偏移为 0。
+        let ox = ((i64::from(objs[i].center_x) * i64::from(100 - key.stretch_x)) / 100) as i32;
+        let oy = ((i64::from(objs[i].center_y) * i64::from(100 - key.stretch_y)) / 100) as i32;
         let dest = Rect {
-            x: key.pt_x,
-            y: key.pt_y,
-            w: scaled_side(tw, key.stretch_x),
-            h: scaled_side(th, key.stretch_y),
+            x: key.pt_x + ox,
+            y: key.pt_y + oy,
+            w: dest_w,
+            h: dest_h,
         };
         let alpha = key.alpha();
         out.push(SceneQuad {

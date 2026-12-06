@@ -187,16 +187,15 @@ fn ptscr00_decoration_uses_texture_size_not_center() {
         "手写的旋转中心，不是 (300, 66)"
     );
 
-    // 首帧 stretch=(108,108) → 600*108/100 = 648、132*108/100 = 142.56 → 142
-    // （向下取整，与参考实现 probe_rat.py 的整除一致）
+    // `Iks2DGrp.c:19516` + `sub_6208EF80`: `SetScale` 以 `(center_x, center_y)` 为缩放中心，
+    // 所以首帧 stretch=(108,108) 时 x = 17 + 320*(100-108)/100 = -8, y = 88 + 240*(100-108)/100 = 69。
     let plan = plan_frame(&rat, 0, &table);
     let q = plan.quads.iter().find(|q| q.source_object == 1).unwrap();
-    assert_eq!(q.dest.x, 17, "pt_x（docs/28 §5.2 的实测值）");
-    assert_eq!(q.dest.y, 88, "pt_y");
+    assert_eq!(q.dest.x, -8, "pt_x + center_x * (100 - 108) / 100");
+    assert_eq!(q.dest.y, 69, "pt_y + center_y * (100 - 108) / 100");
     assert_eq!(q.dest.w, 648, "600 × 108% = 648");
     assert_eq!(q.dest.h, 142, "132 × 108% = 142.56 → 142");
-    // 中心对不上，正是「不能拿 center 算位置」的证据：
-    // 若按 center=(320,240) 居中摆放，x 会是 320-324 = -4，实测是 17。
+    // 仍不是按 center 居中摆放（320 - 324 = -4），而是按 D3DXMatrixTransformation 缩放中心偏移
     assert_ne!(q.dest.x, 320 - q.dest.w as i32 / 2, "不是按 center 居中的");
     // t=25 起 stretch 回到 100%，尺寸就是贴图原尺寸
     let plan25 = plan_frame(&rat, 25, &table);

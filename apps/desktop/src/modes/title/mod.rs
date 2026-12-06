@@ -733,7 +733,7 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
                             shot.flush(renderer);
                         }
                         sync_cursor_scene(&frame_cursor, state.scene_name());
-                        let mut sprites = state.frame_sprites(dt, renderer);
+                        let mut sprites = state.frame_sprites(dt.min(0.05), renderer);
                         if state.take_exit_request() {
                             frame_exiter.request_exit();
                         }

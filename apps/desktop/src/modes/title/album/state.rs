@@ -332,6 +332,11 @@ impl AlbumState {
         self.table.track(self.bgm_index)
     }
 
+    /// 按下标取曲目（用于 200ms 切歌淡出上一首的曲名贴图）。
+    pub(crate) fn track(&self, index: usize) -> Option<&super::table::AlbumBgmTrack> {
+        self.table.track(index)
+    }
+
     /// 处理一次按钮点击（`0x48AB` 的 `wParam = button_id`）。
     ///
     /// `Ignored` 表示「这条消息在本视图里没有意义」—— 与「按钮存在但点了不干事」
