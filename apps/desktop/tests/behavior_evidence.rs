@@ -1116,6 +1116,63 @@ pub const BEHAVIORS: &[Behavior] = &[
             reason: "Quit 事件在标题模式只被打印、不真正退出，而退出实际由 window.rs 的 exit_on_escape 完成。两者谁该负责退出没有文档规定，原版在根菜单的退出路径（docs/31:585 的 sub_412290 之后）也没逆向出来。",
         },
     },
+    Behavior {
+        location: "apps/desktop/src/modes/title/state.rs:2690",
+        what: "模态弹窗：Up / Left → 选项「是/否」焦点左移/上移",
+        evidence: Evidence::Unverified {
+            reason: "DIALOG 弹窗（0x0040DE20）原版主要通过鼠标点击 110/111 与 Esc 取消，方向键切换「是/否」沿用标题模式键盘习惯。",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/title/state.rs:2691",
+        what: "模态弹窗：Down / Right → 选项「是/否」焦点右移/下移",
+        evidence: Evidence::Unverified {
+            reason: "同上：沿用标题模式方向键移动选择习惯。",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/title/state.rs:2692",
+        what: "模态弹窗：Wheel → 选项「是/否」焦点移动",
+        evidence: Evidence::Unverified {
+            reason: "同上：沿用标题模式滚轮移动选择习惯。",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/title/state.rs:2693",
+        what: "模态弹窗：PointerMove → 独占更新弹窗 `RatButtonManager` 悬停态 `%sf` 与悬停音",
+        evidence: Evidence::MachineCode {
+            doc: "97-2D界面虚表与音效高亮逆向.md",
+            line: 73,
+            addr: "0x62093A70",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/title/state.rs:2701",
+        what: "模态弹窗：Click → 独占命中 `110/111/112` 并触发 `SetEffect(2)` 退场后执行结论",
+        evidence: Evidence::MachineCode {
+            doc: "97-2D界面虚表与音效高亮逆向.md",
+            line: 456,
+            addr: "0x0040DDD0",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/title/state.rs:2714",
+        what: "模态弹窗：Confirm → 确认当前选中的「是/否」按钮并播退场动画",
+        evidence: Evidence::MachineCode {
+            doc: "97-2D界面虚表与音效高亮逆向.md",
+            line: 456,
+            addr: "0x0040DDD0",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/title/state.rs:2721",
+        what: "模态弹窗：Cancel → 播取消音并等价「否」退场返回父场景",
+        evidence: Evidence::MachineCode {
+            doc: "97-2D界面虚表与音效高亮逆向.md",
+            line: 456,
+            addr: "0x0040DDD0",
+        },
+    },
 
     // =====================================================================
     // 六、interactive 调试模式（`apps/desktop/src/modes/interactive.rs`）
