@@ -748,7 +748,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:1718",
+        location: "apps/desktop/src/modes/adv/mod.rs:1719",
         what: "ADV：`button_visibility` 按 Story `@1(`→A / `@0(`→B / `ShipWalk`→无 与 `ui_visible` 解析按钮栏显隐",
         evidence: Evidence::MachineCode {
             doc: "93-BC组按钮显示条件逆向.md",
@@ -757,7 +757,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:3610",
+        location: "apps/desktop/src/modes/adv/mod.rs:3609",
         what: "ADV：`push_buttons` 按 `button_visibility` 与 `button_states` 绘制 A/B 组按钮（含悬停 `f` 态）",
         evidence: Evidence::MachineCode {
             doc: "93-BC组按钮显示条件逆向.md",
@@ -902,7 +902,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/menu.rs:794",
+        location: "apps/desktop/src/modes/adv/menu.rs:264",
         what: "菜单：加载 `pqeff00.prm` 640×480 半透明黑遮罩并随 `.rat` 关键帧插值 alpha（0→127→0），按钮按 `visual_for` 切 `%sf`",
         evidence: Evidence::MachineCode {
             doc: "95-菜单动画与存取档按钮逆向.md",
@@ -990,7 +990,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/title/state.rs:1699",
+        location: "apps/desktop/src/modes/title/state.rs:1701",
         what: "标题：buttonID 1 → `ConfirmAction::NewGame`（切模式，不是换场）",
         // ── 证据为什么是 `Resource` 而不是 `MachineCode` ─────────────
         //
@@ -1021,7 +1021,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/title/state.rs:1688",
+        location: "apps/desktop/src/modes/title/state.rs:1693",
         what: "标题：选中「退出」按钮（buttonID 5）→ 跳入 `pdscr00.rat`（`PendingDialog::Exit`）问「是/否」；确认 `110` 才置 `exit_requested`",
         evidence: Evidence::MachineCode {
             doc: "97-2D界面虚表与音效高亮逆向.md",
@@ -1303,7 +1303,7 @@ pub const ADV_A_GROUP_CLICK_ACTIONS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:2401",
+        location: "apps/desktop/src/modes/adv/mod.rs:2399",
         what: "ADV：A 组 `↕` 按钮（pabtn02）点击 —— 已命中并拦截穿透，但 Backlog 动作**尚未实现**（仅打日志）",
         evidence: Evidence::Unverified {
             reason: "docs/93:242（0x00424EA8）与实机观察已证实原版点 ↕ 调用 sub_425BA0 进入 Backlog（[adv+0x130]==0x10），且 docs/92 §4.3 证明 ADV 按钮走独立控件 PtCanClick；但本移植尚未实现 Backlog 场景态，当前命中后仅打印未实现日志而不穿透推进台词。",
