@@ -6,7 +6,7 @@
 
 use fmt_rat::Rat;
 
-use super::{plan_frame, plan_quads, scaled_side};
+use super::{plan_frame, plan_frame_dual, plan_quads, plan_quads_dual, scaled_side};
 use crate::{Rect, TextureTable};
 
 /// 一个手工构造对象记录的全部可变字段。
@@ -375,4 +375,79 @@ fn quad_area_is_the_pixel_count_of_the_target_rect() {
     let rat = build(&[Obj::plain("a.t32")]);
     let q = plan_quads(&rat, 0, |_| Some((640, 480)));
     assert_eq!(q[0].area(), 640 * 480);
+}
+
+// ---------------------------------------------------------------- 双时间轴采样
+
+fn build_with_keys(objs: &[(&str, u32, &[(i32, i32, i32)])]) -> Rat {
+    let mut b = Vec::new();
+    b.extend_from_slice(b"RAT ");
+    b.extend_from_slice(&60u16.to_le_bytes()); // fps
+    b.extend_from_slice(&0u16.to_le_bytes()); // state16
+    b.extend_from_slice(&100u32.to_le_bytes()); // frame
+    b.extend_from_slice(&10u16.to_le_bytes()); // fade_in
+    b.extend_from_slice(&20u16.to_le_bytes()); // fade_out
+    b.extend_from_slice(&0x8202u32.to_le_bytes()); // priority
+    b.extend_from_slice(&(objs.len() as u32).to_le_bytes());
+
+    for (name, state, _) in objs {
+        let mut rec = [0u8; 32];
+        let bytes = name.as_bytes();
+        let n = bytes.len().min(31);
+        rec[..n].copy_from_slice(&bytes[..n]);
+        b.extend_from_slice(&rec);
+        b.extend_from_slice(&(-1i32).to_le_bytes()); // parent
+        b.extend_from_slice(&(-1i32).to_le_bytes()); // master
+        b.extend_from_slice(&state.to_le_bytes()); // state
+        b.extend_from_slice(&(-1i32).to_le_bytes()); // buttonID
+        b.extend_from_slice(&0i32.to_le_bytes()); // center_x
+        b.extend_from_slice(&0i32.to_le_bytes()); // center_y
+    }
+
+    for (i, (_, _, keys)) in objs.iter().enumerate() {
+        b.extend_from_slice(&(i as u32).to_le_bytes()); // owner
+        b.extend_from_slice(&(keys.len() as u32).to_le_bytes()); // keyCount
+        for &(pos, pt_x, pt_y) in *keys {
+            let mut key = [0u8; 40];
+            key[0..4].copy_from_slice(&pos.to_le_bytes());
+            key[4..8].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+            key[20..24].copy_from_slice(&100i32.to_le_bytes());
+            key[24..28].copy_from_slice(&100i32.to_le_bytes());
+            key[28..32].copy_from_slice(&(-1i32).to_le_bytes());
+            key[32..36].copy_from_slice(&pt_x.to_le_bytes());
+            key[36..40].copy_from_slice(&pt_y.to_le_bytes());
+            b.extend_from_slice(&key);
+        }
+    }
+    Rat::parse(&b).expect("手工构造的双时间轴 RAT 必须合法")
+}
+
+#[test]
+fn plan_quads_dual_routes_state_bit_3_to_loop_tick_and_others_to_effect_tick() {
+    let rat = build_with_keys(&[
+        ("effect.t32", 0x3000, &[(0, 0, 0), (100, 100, 200)]),
+        ("looped.t32", 0x3008, &[(0, 0, 0), (100, 300, 400)]),
+    ]);
+
+    // effect_tick = 20 → effect.t32 在 (20, 40)
+    // loop_tick   = 50 → looped.t32 在 (150, 200)
+    let quads = plan_quads_dual(&rat, 20, 50, |_| Some((10, 10)));
+    assert_eq!(quads.len(), 2);
+    assert_eq!(quads[0].dest, Rect::new(20, 40, 10, 10));
+    assert_eq!(quads[1].dest, Rect::new(150, 200, 10, 10));
+}
+
+#[test]
+fn plan_frame_dual_routes_state_bit_3_to_loop_tick_and_others_to_effect_tick() {
+    let rat = build_with_keys(&[
+        ("effect.t32", 0x3000, &[(0, 0, 0), (100, 100, 200)]),
+        ("looped.t32", 0x3008, &[(0, 0, 0), (100, 300, 400)]),
+    ]);
+    let tb = table(&[("effect.t32", 16, 16), ("looped.t32", 32, 32)]);
+
+    let plan = plan_frame_dual(&rat, 25, 75, &tb);
+    assert_eq!(plan.textures, ["effect.t32", "looped.t32"]);
+    assert_eq!(plan.quads.len(), 2);
+    assert_eq!(plan.quads[0].dest, Rect::new(25, 50, 16, 16));
+    assert_eq!(plan.quads[1].dest, Rect::new(225, 300, 32, 32));
 }

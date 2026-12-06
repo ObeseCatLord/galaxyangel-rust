@@ -206,7 +206,7 @@ fn button_labels_map_to_the_five_chinese_buttons() {
     assert_eq!(label_for("pqscr00.rat", 1, "pqbtn00.t32"), "pqbtn00.t32");
 }
 
-/// `.prm` 必须被认成「不是贴图」，而不是走一遍失败的解码。
+/// `.prm` 已原生支持（`CGPrmObj`），不再在 `NON_TEXTURE_EXTENSIONS` 里跳过。
 #[test]
 fn prm_is_not_texture() {
     for name in ["pteff01.prm", "pteef02.prm", "PTEFF01.PRM"] {
@@ -215,11 +215,11 @@ fn prm_is_not_texture() {
             .map(|(_, e)| e.to_ascii_lowercase())
             .unwrap_or_default();
         assert!(
-            NON_TEXTURE_EXTENSIONS.contains(&ext.as_str()),
-            "{name} 应被判为非贴图"
+            !NON_TEXTURE_EXTENSIONS.contains(&ext.as_str()),
+            "{name} 不应再被当作非贴图跳过"
         );
     }
-    // 真贴图不能误判
+    // 真贴图也不能误判
     for name in ["ptbase.tbm", "ptbtn00.t32"] {
         let ext = name
             .rsplit_once('.')

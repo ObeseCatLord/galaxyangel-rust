@@ -9,8 +9,8 @@ use std::time::Instant;
 
 use rt_gfx::{InputEvent, Renderer, SpriteDraw, TextureId, SCREEN_HEIGHT, SCREEN_WIDTH};
 use rt_rat_scene::{
-    click_sound_index, plan_frame, FocusChange, RatButtonManager, SceneQuad, VisualAvailability,
-    NOTIFY_HOVER_SOUND,
+    click_sound_index, plan_frame, plan_frame_dual, FocusChange, RatButtonManager, SceneQuad,
+    VisualAvailability, NOTIFY_HOVER_SOUND,
 };
 
 use crate::audio::sys_sfx::SysSfx;
@@ -51,8 +51,12 @@ const TITLE_BUTTON_NEW: i32 = 1;
 pub(super) struct SceneState {
     /// 已加载的场景
     scene: LoadedScene,
-    /// 当前 tick
+    /// 当前 tick（`effect_tick`，对应 `CGRatObj +0xA0`）
     tick: u32,
+    /// 常驻循环对象时间轴（`loop_tick`，对应 `CGRatObj +0xA4`，`state & 0x08` 对象使用）
+    loop_tick: u32,
+    /// `loop_tick` 毫秒累加器
+    loop_secs: f32,
     /// 停在哪个 tick（冻结/推进的上限）
     rest_tick: u32,
     /// 是否随时间推进（`--play`）。默认 `false` = 定格在 `rest_tick`。
@@ -198,10 +202,12 @@ pub(super) struct SceneState {
     slot_glyphs: usize,
     /// 读档成功、待宿主消费的数据包（`main.rs` 看到它就切 ADV）。
     loaded_save: Option<saveload::LoadedSaveGame>,
-    /// 模态确认弹窗（`pdscrNN.rat`）打开时保留的父场景画面快照（背景不再黑屏）。
-    dialog_backdrop: Option<Vec<SpriteDraw>>,
-    /// 弹窗半透明黑幕（`pdeff00.prm`）用的 1×1 黑色纹理（全窗口只上传一次）。
-    dialog_dim_tex: Option<TextureId>,
+    /// 模态确认弹窗（`pdscrNN.rat`）待加载名（叠在当前父场景之上，不替换 `self.scene`）。
+    pending_modal: Option<String>,
+    /// 叠在当前父场景之上的实时模态确认弹窗（独立 `CGRatObj` 时间轴与按钮）。
+    modal: Option<Box<SceneState>>,
+    /// 弹窗点完「是/否」后待执行的结论（播完 `fade_out` 再执行并关闭弹窗）。
+    modal_resolution: Option<DialogResolution>,
     /// 测试开关：`true` = 不真的开音频容器（不建播放线程、不出声）。
     ///
     /// 生产路径恒为 `false`。测试里必须关掉它，否则「点一下音量格」真的会响。
@@ -434,7 +440,12 @@ impl SceneState {
     /// * 都不是（默认）：**定格在 `rest_tick`**，开窗即完整菜单。
     pub(super) fn new(scene: LoadedScene, tick: Option<u32>, play: bool) -> Self {
         let rest_tick = rest_tick_for(&scene.name, &scene.rat, &scene.table);
-        let fade_out_target = u32::from(scene.rat.fade_out).max(rest_tick);
+        let raw_fade_out = u32::from(scene.rat.fade_out);
+        let fade_out_target = if raw_fade_out == 0 {
+            scene.rat.end_tick()
+        } else {
+            raw_fade_out
+        };
         let (start_tick, playing) = initial_tick(tick, play, rest_tick);
         let scene_name = scene.name.clone();
 
@@ -478,6 +489,8 @@ impl SceneState {
         Self {
             scene,
             tick: start_tick,
+            loop_tick: start_tick,
+            loop_secs: 0.0,
             rest_tick,
             playing,
             play_anims: play && tick.is_none(),
@@ -507,8 +520,9 @@ impl SceneState {
             slot_glyphs: 0,
             gpu_prepared: false,
             loaded_save: None,
-            dialog_backdrop: None,
-            dialog_dim_tex: None,
+            pending_modal: None,
+            modal: None,
+            modal_resolution: None,
             audio_silent: false,
         }
     }
@@ -780,14 +794,6 @@ impl SceneState {
             return;
         }
         self.gpu_prepared = true;
-        if self.in_dialog() && self.dialog_dim_tex.is_none() {
-            let black = fmt_image::Surface {
-                width: 1,
-                height: 1,
-                pixels: vec![0, 0, 0, 255],
-            };
-            self.dialog_dim_tex = Some(renderer.upload(&black));
-        }
         if super::album::is_album_scene(&self.scene.name) {
             self.prepare_album_bar(renderer);
             self.prepare_album_bgm_thumb(renderer);
@@ -1210,6 +1216,18 @@ impl SceneState {
     /// 单调不减同样保留：`dt` 恒为正，但浮点误差理论上可能让
     /// `ticks` 算出比当前更小的值，`max` 挡住。
     pub(super) fn advance_by(&mut self, dt: f32) {
+        if let Some(modal) = self.modal.as_mut() {
+            modal.advance_by(dt);
+        }
+        // `CGRatObj::Update` (`0x62094A10`): `this[41]` (`loop_tick`) 永远按 `1000/fps`
+        // 在 `0..frame` 取模循环，供 `state & 0x08` 对象使用（如 `pfbase.tbm`）。
+        let frame_count = self.scene.rat.frame.max(1);
+        let ms_per_frame = self.scene.rat.millis_per_frame().unwrap_or(16).max(1);
+        self.loop_secs += dt.max(0.0);
+        let loop_steps = (self.loop_secs * 1000.0) / ms_per_frame as f32;
+        if loop_steps.is_finite() && loop_steps >= 0.0 {
+            self.loop_tick = (loop_steps as u32) % frame_count;
+        }
         if let Some(bar) = self.album_bar.as_mut() {
             if bar.playing {
                 let ms_per_frame = bar.scene.rat.millis_per_frame().unwrap_or(16).max(1);
@@ -1229,8 +1247,6 @@ impl SceneState {
         if !self.playing {
             return;
         }
-        // fps 为 0 的畸形数据：按 60fps 兜底，不除零
-        let ms_per_frame = self.scene.rat.millis_per_frame().unwrap_or(16).max(1);
         self.elapsed_secs += dt.max(0.0);
         let ticks = (self.elapsed_secs * 1000.0) / ms_per_frame as f32;
         // 负值（理论上不会）与超大值都挡住
@@ -1285,11 +1301,11 @@ impl SceneState {
         // 同 priority 按对象/场景加入顺序绘制。
         // 实测 `pfscr00.rat`：`pfbase`(0xD000) → `pfwin`(0xD080) → `pffbt`(0xD100) → `pfttl0` 读档(0xD110) → `pfbtn01` 关闭(0xD120)。
         let mut items: Vec<(u32, usize, SpriteDraw)> = Vec::with_capacity(64);
-        push_scene_sprites(&mut items, &self.scene, &self.button_mgr, self.tick);
+        push_scene_sprites(&mut items, &self.scene, &self.button_mgr, self.tick, self.loop_tick);
 
         if self.album_bar_visible() {
             if let Some(bar) = self.album_bar.as_ref() {
-                push_scene_sprites(&mut items, &bar.scene, &bar.buttons, bar.tick);
+                push_scene_sprites(&mut items, &bar.scene, &bar.buttons, bar.tick, bar.tick);
                 if let Some(album) = self.album.as_ref() {
                     if let Some(track) = album.current_track() {
                         if let Some(&(tex, x, y, w, h, prio)) = bar.bgm_thumbs.get(&track.thumb) {
@@ -1343,39 +1359,18 @@ impl SceneState {
                 }
                 if let Some(mask) = bar.mask.as_ref() {
                     let idle_mask_mgr = RatButtonManager::from_rat_filtered(&mask.rat, |_| false);
-                    push_scene_sprites(&mut items, mask, &idle_mask_mgr, self.tick);
+                    push_scene_sprites(&mut items, mask, &idle_mask_mgr, self.tick, self.loop_tick);
                 }
             }
         }
 
         items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
-        let mut out: Vec<SpriteDraw> = Vec::with_capacity(items.len() + 32);
-        if self.in_dialog() {
-            if let Some(backdrop) = self.dialog_backdrop.as_ref() {
-                out.extend_from_slice(backdrop);
-                if let Some(dim_tex) = self.dialog_dim_tex {
-                    let dim_alpha: u8 = self
-                        .scene
-                        .rat
-                        .objects()
-                        .iter()
-                        .enumerate()
-                        .find(|(_, o)| o.name.to_ascii_lowercase().ends_with(".prm"))
-                        .and_then(|(idx, _)| self.scene.rat.sample(idx, self.tick))
-                        .map(|k| ((k.diffuse >> 24) & 0xFF) as u8)
-                        .unwrap_or(0x7F);
-                    if dim_alpha > 0 {
-                        out.push(SpriteDraw {
-                            size: Some((640.0, 480.0)),
-                            ..SpriteDraw::new(dim_tex, 0.0, 0.0).with_alpha(dim_alpha)
-                        });
-                    }
-                }
-            }
-        }
-        out.extend(items.into_iter().map(|(_, _, s)| s));
+        let mut out: Vec<SpriteDraw> = items.into_iter().map(|(_, _, s)| s).collect();
         self.push_overlays(&mut out);
+        if let Some(modal) = self.modal.as_ref() {
+            out.extend(modal.sprites());
+        }
         out
     }
 
@@ -1844,12 +1839,12 @@ impl SceneState {
     // DIALOG 模态确认闭环（`pdscr00..05.rat`，按钮 110/111/112）
     // -----------------------------------------------------------------
 
-    /// 当前是否处于确认弹窗（宿主 / `on_input` 用得着）。
+    /// 当前是否处于确认弹窗（模态叠层或独立启动 `pdscrNN.rat`）。
     pub(super) fn in_dialog(&self) -> bool {
-        DialogKind::from_rat_name(&self.scene.name).is_some()
+        self.modal.is_some() || DialogKind::from_rat_name(&self.scene.name).is_some()
     }
 
-    /// 弹出确认框：挂上 [`PendingDialog`] 并排队换到对应的 `pdscrNN.rat`。
+    /// 弹出确认框：挂上 [`PendingDialog`] 并排队加载对应的 `pdscrNN.rat` 模态叠层。
     ///
     /// `return_scene` 是玩家点「否」后回的地方（原版是发起方的场景）。
     pub(super) fn open_dialog(
@@ -1868,7 +1863,7 @@ impl SceneState {
             dialog.return_scene
         );
         self.pending_dialog = Some(dialog);
-        self.pending = Some(PendingJump::Push(kind.rat_name().to_owned()));
+        self.pending_modal = Some(kind.rat_name().to_owned());
     }
 
     /// 弹窗上的一个按钮（`110`/`112` = 是，`111` = 否）。
@@ -2428,15 +2423,35 @@ impl SceneState {
     /// 失败时**保持当前场景不动**，并打印原因。半截换场（新场景没加载完
     /// 就把旧的丢掉）会留下一个空画面，比不换更糟。
     pub(super) fn apply_pending(&mut self, renderer: &mut Renderer) -> bool {
-        let Some(ref jump_ref) = self.pending else {
+        if let Some(modal) = self.modal.as_ref() {
+            if modal.fading_out && modal.tick >= modal.fade_out_target {
+                self.modal = None;
+                if let Some(res) = self.modal_resolution.take() {
+                    self.apply_dialog_resolution_modal(res);
+                }
+                return true;
+            }
+        }
+        if let Some(rat_name) = self.pending_modal.take() {
+            match load_scene(&rat_name, renderer) {
+                Ok(loaded) => {
+                    let mut m = SceneState::new(loaded, None, self.play_anims);
+                    m.play_anims = self.play_anims;
+                    m.started = Some(Instant::now());
+                    self.modal = Some(Box::new(m));
+                    return true;
+                }
+                Err(e) => {
+                    eprintln!("加载弹窗 {rat_name} 失败：{e}");
+                    self.pending_dialog = None;
+                }
+            }
+        }
+        let Some(ref _jump_ref) = self.pending else {
             return false;
         };
-        let target_name = match jump_ref {
-            PendingJump::Push(e) | PendingJump::Pop(e) | PendingJump::Replace(e) => e.as_str(),
-        };
-        // 启用原版 `.rat` 动画时：除「在父场景之上弹出确认框」外，切场景前先播完本场景的 `fade_out` 段。
-        let opening_dialog = DialogKind::from_rat_name(target_name).is_some() && !self.in_dialog();
-        if self.play_anims && !opening_dialog && self.fade_out_target > self.rest_tick {
+        // `CGRatObj::SetEffect(2)` (`0x620947B0`): 退场从 `fade_in` 跳起，播至 `fade_out`
+        if self.play_anims && self.fade_out_target > self.rest_tick {
             if !self.fading_out {
                 self.fading_out = true;
                 self.playing = true;
@@ -2473,6 +2488,19 @@ impl SceneState {
         }
     }
 
+    /// 模态弹窗播完 `SetEffect(2)` 后执行业务动作（取消则直接留在本父场景，不重播父场景淡入）。
+    fn apply_dialog_resolution_modal(&mut self, resolution: DialogResolution) {
+        match resolution {
+            DialogResolution::Cancelled { .. } => {
+                self.pending_dialog = None;
+            }
+            DialogResolution::Confirmed(action) => {
+                self.pending_dialog = None;
+                self.perform_dialog_action(action);
+            }
+        }
+    }
+
     /// 把一张**已经加载好**的场景接替当前场景（换场里不碰 GPU 的那一半）。
     ///
     /// # 为什么从 `apply_pending` 里抽出来
@@ -2492,21 +2520,10 @@ impl SceneState {
             }
             JumpKind::Replace => {}
         }
-        let was_dialog = self.in_dialog();
-        let is_dialog = DialogKind::from_rat_name(&loaded.name).is_some();
-        let dialog_backdrop = if is_dialog {
-            Some(self.sprites())
-        } else {
-            None
-        };
-        // 关闭确认框回到父场景时不重播父场景淡入；其他正常切换均按 `play_anims` 播放 `0..fade_in`。
-        let play_next = self.play_anims && !(was_dialog && !is_dialog);
-        let mut next = SceneState::new(loaded, None, play_next);
+        let mut next = SceneState::new(loaded, None, self.play_anims);
         next.play_anims = self.play_anims;
         next.history = next_history;
         next.started = Some(Instant::now());
-        next.dialog_backdrop = dialog_backdrop;
-        next.dialog_dim_tex = self.dialog_dim_tex;
         // 音频属于**窗口**而不是场景：换场不该重开设备（`SysSfx::open`
         // 要开 12 个容器的索引，而换场已经要上传一整套新贴图了）。
         // 所以把同一份实例搬过去，而不是 `SceneState::new` 里重建一个。
@@ -2657,9 +2674,91 @@ impl SceneState {
         true
     }
 
+    /// 模态确认弹窗的独占输入路由（对应 `CGMan::SetRatExclusiveMode`）。
+    fn handle_modal_input(&mut self, event: InputEvent, renderer: &mut Renderer) {
+        let Some(mut modal) = self.modal.take() else {
+            return;
+        };
+        modal.resample_tick();
+        if modal.fading_out {
+            self.modal = Some(modal);
+            let _ = self.apply_pending(renderer);
+            return;
+        }
+        let mut resolved_button: Option<i32> = None;
+        match event {
+            InputEvent::Up | InputEvent::Left => modal.select(-1),
+            InputEvent::Down | InputEvent::Right => modal.select(1),
+            InputEvent::Wheel { delta } => modal.select(if delta > 0 { 1 } else { -1 }),
+            InputEvent::PointerMove { x, y } => {
+                let plan = plan_frame_dual(&modal.scene.rat, modal.tick, modal.loop_tick, &modal.scene.table);
+                let change = modal
+                    .button_mgr
+                    .on_mouse_move_reported(&plan, &modal.scene.rat, x, y, false);
+                modal.sync_selected_to_focus_if_any();
+                self.handle_focus_change(change);
+            }
+            InputEvent::Click { x, y } => {
+                let plan = plan_frame_dual(&modal.scene.rat, modal.tick, modal.loop_tick, &modal.scene.table);
+                if modal.button_mgr.on_lbutton_down(false) {
+                    let change = modal
+                        .button_mgr
+                        .on_mouse_move_reported(&plan, &modal.scene.rat, x, y, false);
+                    self.handle_focus_change(change);
+                    if let Some(commit) = modal.button_mgr.on_lbutton_up(false) {
+                        self.play_commit_sfx(commit.notify_flags);
+                        resolved_button = Some(commit.button_id);
+                    }
+                }
+            }
+            InputEvent::Confirm => {
+                if let Some((button_id, _, _)) = modal.buttons.get(modal.selected).cloned() {
+                    let nf = modal.button_mgr.button(button_id).map(|e| e.notify_flags).unwrap_or(0);
+                    self.play_commit_sfx(nf);
+                    resolved_button = Some(button_id);
+                }
+            }
+            InputEvent::Cancel => {
+                self.play_cancel_sfx();
+                if let Some(dialog) = self.pending_dialog.clone() {
+                    self.modal_resolution = Some(DialogResolution::Cancelled {
+                        return_scene: dialog.return_scene,
+                    });
+                }
+            }
+            _ => {}
+        }
+        if let Some(bid) = resolved_button {
+            if let Some(dialog) = self.pending_dialog.clone() {
+                if let Some(res) = dialog.resolve(bid) {
+                    self.modal_resolution = Some(res);
+                }
+            }
+        }
+        if self.modal_resolution.is_some() {
+            if self.play_anims && modal.fade_out_target > modal.rest_tick {
+                modal.fading_out = true;
+                modal.playing = true;
+                modal.tick = modal.tick.max(modal.rest_tick);
+                let ms_per_frame = modal.scene.rat.millis_per_frame().unwrap_or(16).max(1);
+                modal.elapsed_secs = (modal.tick as f32) * (ms_per_frame as f32) / 1000.0;
+                self.modal = Some(modal);
+            } else if let Some(res) = self.modal_resolution.take() {
+                self.apply_dialog_resolution_modal(res);
+            }
+        } else {
+            self.modal = Some(modal);
+        }
+        let _ = self.apply_pending(renderer);
+    }
+
     pub(super) fn handle(&mut self, event: InputEvent, renderer: &mut Renderer) -> Vec<SpriteDraw> {
         // 先按墙钟把 tick 推到「此刻」，再处理事件
         self.resample_tick();
+        if self.modal.is_some() {
+            self.handle_modal_input(event, renderer);
+            return self.sprites();
+        }
 
         match event {
             InputEvent::Up | InputEvent::Left => self.select(-1),
@@ -2872,6 +2971,9 @@ impl SceneState {
 
     /// 排队中的换场目标场景名（测试用：`apply_pending` 要 GPU，这一步不要）。
     pub(super) fn pending_jump_for_test(&self) -> Option<&str> {
+        if let Some(m) = self.pending_modal.as_deref() {
+            return Some(m);
+        }
         match self.pending.as_ref()? {
             PendingJump::Push(e) | PendingJump::Pop(e) | PendingJump::Replace(e) => Some(e),
         }
@@ -2897,6 +2999,9 @@ impl SceneState {
     pub(super) fn clear_pending_for_test(&mut self) {
         self.pending = None;
         self.pending_dialog = None;
+        self.pending_modal = None;
+        self.modal = None;
+        self.modal_resolution = None;
     }
 
     /// 往场景返回栈里压一项（测试用：真实压栈发生在 `apply_pending` 里）。
@@ -2945,9 +3050,10 @@ fn push_scene_sprites(
     out: &mut Vec<(u32, usize, SpriteDraw)>,
     scene: &LoadedScene,
     buttons: &RatButtonManager,
-    tick: u32,
+    effect_tick: u32,
+    loop_tick: u32,
 ) {
-    let plan = plan_frame(&scene.rat, tick, &scene.table);
+    let plan = plan_frame_dual(&scene.rat, effect_tick, loop_tick, &scene.table);
     for quad in plan.visible_quads() {
         let Some(Some(base_id)) = scene.ids.get(quad.texture) else {
             continue;

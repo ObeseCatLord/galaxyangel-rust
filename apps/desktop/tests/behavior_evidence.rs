@@ -923,28 +923,28 @@ pub const BEHAVIORS: &[Behavior] = &[
     //     docs/26-标题菜单.md 全文 261 行对按键 / 鼠标 / 选择**一个字都没有**。
     // =====================================================================
     Behavior {
-        location: "apps/desktop/src/modes/title/state.rs:2665",
+        location: "apps/desktop/src/modes/title/state.rs:2764",
         what: "标题：Up / Left → 选中项上移",
         evidence: Evidence::Unverified {
             reason: "docs/26-标题菜单.md 全文 261 行对按键、鼠标、选择一个字都没有（方向键/回车/点击/鼠标/选择 全部 0 命中）。标题模式的输入处理在整个 docs/ 里没有证据，这一条是照 ADV 的习惯平移过来的。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/title/state.rs:2666",
+        location: "apps/desktop/src/modes/title/state.rs:2765",
         what: "标题：Down / Right → 选中项下移",
         evidence: Evidence::Unverified {
             reason: "同上：docs/26-标题菜单.md 没有任何按键证据。方向键在标题菜单里是否可用、上下与左右是否等价，都还没有查过，目前只是跟着 ADV 的写法走。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/title/state.rs:2667",
+        location: "apps/desktop/src/modes/title/state.rs:2766",
         what: "标题：Wheel → 选中项上下移动",
         evidence: Evidence::Unverified {
             reason: "docs/26-标题菜单.md 没有任何鼠标证据，滚轮更没提。这一条是在 ADV 侧确认滚轮被消费（docs/39:1103）之后顺手平移到标题模式的，标题模式本身没有对应证据。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/title/state.rs:2671",
+        location: "apps/desktop/src/modes/title/state.rs:2770",
         what: "标题：Confirm → 确认选中项",
         evidence: Evidence::Unverified {
             reason: "docs/26-标题菜单.md 里没有「回车」二字，确认键在标题菜单里落到哪个按钮没有逆向证据。目前实现是按按钮顺序执行，属于移植侧推断，连「标题菜单有没有键盘操作」都还没确认。",
@@ -990,7 +990,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/title/state.rs:398",
+        location: "apps/desktop/src/modes/title/state.rs:404",
         what: "标题：buttonID 1 → `ConfirmAction::NewGame`（切模式，不是换场）",
         // ── 证据为什么是 `Resource` 而不是 `MachineCode` ─────────────
         //
@@ -1021,7 +1021,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/title/state.rs:1919",
+        location: "apps/desktop/src/modes/title/state.rs:1914",
         what: "标题：选中「退出」按钮（buttonID 5）→ 跳入 `pdscr00.rat`（`PendingDialog::Exit`）问「是/否」；确认 `110` 才置 `exit_requested`",
         evidence: Evidence::MachineCode {
             doc: "97-2D界面虚表与音效高亮逆向.md",
@@ -1048,7 +1048,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/title/state.rs:2678",
+        location: "apps/desktop/src/modes/title/state.rs:2777",
         what: "标题/子画面：Cancel → 有上级历史（如 `pfscr00.rat` / `pfscr10.rat`）时返回上级场景（并先播 `ses_0002.wav`），否则请求退出",
         evidence: Evidence::MachineCode {
             doc: "95-菜单动画与存取档按钮逆向.md",
@@ -1057,42 +1057,42 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/title/state.rs:2686",
+        location: "apps/desktop/src/modes/title/state.rs:2785",
         what: "标题：ToggleUi → 只打印「本模式无 UI 层可切」",
         evidence: Evidence::Unverified {
             reason: "docs/26-标题菜单.md 没有空格键的任何记载，也没有说明标题模式有没有可切换的 UI 层。目前打一行日志了事，属于占位实现：既不是原版行为，也没有证据说原版这里什么都不做。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/title/state.rs:2689",
+        location: "apps/desktop/src/modes/title/state.rs:2788",
         what: "标题：ToggleAuto → 只打印「本模式无对白，忽略」",
         evidence: Evidence::Unverified {
             reason: "自动播页是 ADV 专有的东西（docs/31:158 的 0x423BD9 位于 ADV 的键处理函数里），它不在标题模式生效是可推的；但「按 A 在标题菜单里到底有没有反应」没有被逆向过，所以只算合理推断而非证据。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/title/state.rs:2690",
+        location: "apps/desktop/src/modes/title/state.rs:2789",
         what: "标题：SkipHeld → 只打印「快进 按住 / 松开」",
         evidence: Evidence::Unverified {
             reason: "Ctrl 快进的证据（docs/31:160、196 的 GetAsyncKeyState(17)）全部来自 ADV 的键处理函数 0x4239D0，标题菜单是否也读 Ctrl 没有查过。这里打印一行日志既不是实现也不是证据。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/title/state.rs:2693",
+        location: "apps/desktop/src/modes/title/state.rs:2792",
         what: "标题：BacklogPrev / BacklogNext → **挪用**成选中项上下移动",
         evidence: Evidence::Unverified {
             reason: "state.rs 自己写着「本模式无 backlog，改成移动选择」。PageUp/PageDown 在标题模式的原版行为没有任何文档记载（docs/31:149 的证据只覆盖 ADV 的 backlog），把翻页键挪用成选择键是移植侧改造。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/title/state.rs:2695",
+        location: "apps/desktop/src/modes/title/state.rs:2794",
         what: "标题：上面那条挪用里判断方向（BacklogPrev = -1，其余 +1）",
         evidence: Evidence::Unverified {
             reason: "同上：把 PageUp 当「上」、PageDown 当「下」是移植侧的约定，仓库里没有任何文档说过标题菜单的翻页键语义，也没说原版标题菜单认不认这两个键。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/title/state.rs:2702",
+        location: "apps/desktop/src/modes/title/state.rs:2801",
         what: "标题/子画面：PointerMove → 委托 `RatButtonManager::on_mouse_move_reported` 更新悬停焦点切 `%sf` 并播悬停音 `ses_0001.wav`",
         evidence: Evidence::MachineCode {
             doc: "97-2D界面虚表与音效高亮逆向.md",
@@ -1101,7 +1101,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/title/state.rs:2703",
+        location: "apps/desktop/src/modes/title/state.rs:2802",
         what: "标题/子画面：Click → 委托 `RatButtonManager`（`PtCanClick` 逆序命中按钮）并执行对应动作（含 `DIALOG` / `CONFIG` / `ALBUM` / `SAVELOAD`）",
         evidence: Evidence::MachineCode {
             doc: "92-CGMan按钮系统逆向.md",
@@ -1110,7 +1110,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/title/state.rs:2716",
+        location: "apps/desktop/src/modes/title/state.rs:2815",
         what: "标题：Quit → 只打印「收到 Quit」",
         evidence: Evidence::Unverified {
             reason: "Quit 事件在标题模式只被打印、不真正退出，而退出实际由 window.rs 的 exit_on_escape 完成。两者谁该负责退出没有文档规定，原版在根菜单的退出路径（docs/31:585 的 sub_412290 之后）也没逆向出来。",

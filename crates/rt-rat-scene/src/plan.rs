@@ -84,15 +84,23 @@ pub fn scaled_side(base: u32, percent: i32) -> u32 {
     v.clamp(0, i64::from(u32::MAX)) as u32
 }
 
-/// 不计贴图尺寸这一层、只按回调取尺寸，算出这一帧的四边形列表。
+/// 不计贴图尺寸这一层、只按回调取尺寸，按双时间轴（`effect_tick` / `loop_tick`）算出这一帧的四边形列表。
 ///
-/// 这是 [`plan_frame`] 的内核：拆出来是为了让「尺寸从哪来」变成一个可替换的入参，
+/// 对应 `CGRatObj::Update`（`Iks2DGrp.dll 0x62094A10`）的双时间轴采样规则：
+/// 对每个对象 `i`，若 `objs[i].state & 0x08 != 0` 则按 `loop_tick` 采样，否则按 `effect_tick` 采样。
+///
+/// 这是 [`plan_frame_dual`] 的内核：拆出来是为了让「尺寸从哪来」变成一个可替换的入参，
 /// 这样单测可以在不碰容器、不碰真实数据的情况下覆盖全部几何分支。
 ///
 /// `size_of` 对每个**像素来源**贴图名调用一次（同名的多个对象共用一次查询结果，
 /// 所以实现上先建了名字→尺寸的局部表）。返回 `None` 表示「这张图拿不到尺寸」
 /// —— 那时会产出一个面积 0、`visible == false` 的占位 quad，**不丢弃**。
-pub fn plan_quads<F>(rat: &Rat, t: u32, mut size_of: F) -> Vec<SceneQuad>
+pub fn plan_quads_dual<F>(
+    rat: &Rat,
+    effect_tick: u32,
+    loop_tick: u32,
+    mut size_of: F,
+) -> Vec<SceneQuad>
 where
     F: FnMut(&str) -> Option<(u32, u32)>,
 {
@@ -136,8 +144,14 @@ where
         }
         let (tw, th) = sizes[tex];
 
-        // 采样：与 fmt-rat 的插值规则完全一致，本层不重复实现数值逻辑
-        let Some(key) = rat.sample(i, t) else {
+        // 采样：按对象 state bit 3（0x08）选择 loop_tick 或 effect_tick，
+        // 与 fmt-rat 的插值规则完全一致，本层不重复实现数值逻辑
+        let tick = if objs[i].state & 0x08 != 0 {
+            loop_tick
+        } else {
+            effect_tick
+        };
+        let Some(key) = rat.sample(i, tick) else {
             // 轨道为空：真实数据 6440/6440 都至少有 1 帧，纯防御分支。
             // 没有位置信息可用，给一个不可见的零矩形，保证「对象数 == quad 数」可核对。
             out.push(SceneQuad {
@@ -172,6 +186,36 @@ where
     out
 }
 
+/// 不计贴图尺寸这一层、只按回调取尺寸，算出这一帧的四边形列表。
+///
+/// 等价于 `plan_quads_dual(rat, t, t, size_of)`。
+pub fn plan_quads<F>(rat: &Rat, t: u32, size_of: F) -> Vec<SceneQuad>
+where
+    F: FnMut(&str) -> Option<(u32, u32)>,
+{
+    plan_quads_dual(rat, t, t, size_of)
+}
+
+/// 给定 RAT 与双时间轴（`effect_tick` / `loop_tick`），算出这一帧要画什么。
+///
+/// 对每个对象 `i`，若 `objs[i].state & 0x08 != 0` 则按 `loop_tick` 采样，否则按 `effect_tick` 采样。
+/// 其余语义与 [`plan_frame`] 完全一致。
+pub fn plan_frame_dual(
+    rat: &Rat,
+    effect_tick: u32,
+    loop_tick: u32,
+    textures: &TextureTable,
+) -> ScenePlan {
+    // 先定名字表，再让几何按这张表取尺寸 —— 顺序不能反：
+    // SceneQuad::texture 是这张表的下标，表必须是唯一真相。
+    let names = collect_textures(rat);
+    let quads = plan_quads_dual(rat, effect_tick, loop_tick, |name| textures.size_of(name));
+    ScenePlan {
+        textures: names,
+        quads,
+    }
+}
+
 /// 给定 RAT 与 tick，算出这一帧要画什么。
 ///
 /// `textures` 是调用方预先填好的「贴图名 → 尺寸」表
@@ -189,12 +233,5 @@ where
 /// 没有建 `HashMap` 是因为 `usize` 下标的表本来就有序，
 /// 为 9 个元素引入一个哈希容器反而更慢也更难读。
 pub fn plan_frame(rat: &Rat, t: u32, textures: &TextureTable) -> ScenePlan {
-    // 先定名字表，再让几何按这张表取尺寸 —— 顺序不能反：
-    // SceneQuad::texture 是这张表的下标，表必须是唯一真相。
-    let names = collect_textures(rat);
-    let quads = plan_quads(rat, t, |name| textures.size_of(name));
-    ScenePlan {
-        textures: names,
-        quads,
-    }
+    plan_frame_dual(rat, t, t, textures)
 }

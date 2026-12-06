@@ -104,7 +104,7 @@ pub use buttons::{
     VisualAvailability, NOTIFY_CLICK_SOUND_1, NOTIFY_CLICK_SOUND_2, NOTIFY_HOVER_SOUND,
     NOTIFY_MASK,
 };
-pub use plan::{plan_frame, plan_quads, scaled_side};
+pub use plan::{plan_frame, plan_frame_dual, plan_quads, plan_quads_dual, scaled_side};
 pub use table::TextureTable;
 pub use text::{collect_textures, pixel_source};
 

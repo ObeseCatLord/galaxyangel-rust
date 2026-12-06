@@ -25,11 +25,9 @@ use rt_rat_scene::{collect_textures, variant_name, TextureTable};
 
 use crate::assets_source::Assets;
 
-/// 不是贴图的扩展名：`.prm` 是**特效参数**，`fmt-image` 解不出来。
-///
-/// 给它们填 0 面积，`plan_frame` 会把对应四边形标成 `visible == false`。
-/// （`.tan` 是动画贴图容器，`0x40` 偏移处内嵌首帧 `T32 `/`TBM `，由 [`decode_one`] 解码。）
-pub(super) const NON_TEXTURE_EXTENSIONS: [&str; 1] = ["prm"];
+/// 不是贴图的扩展名（目前为空：`.prm` 已由 [`decode_prm`] 原生解析，
+/// `.tan` 由 [`decode_one_for_rat`] 解码首帧）。
+pub(super) const NON_TEXTURE_EXTENSIONS: [&str; 0] = [];
 
 /// 按钮四态变体要额外尝试的后缀（顺序 = `docs/97` §1.1 的 `Focus` / `Locked` / `Blocked`）。
 ///
@@ -128,19 +126,68 @@ impl std::fmt::Display for SceneError {
 
 impl std::error::Error for SceneError {}
 
+/// 从 `.rat` 中查找同名对象的首帧 RGB（`diffuse & 0x00FFFFFF`），找不到或无关键帧时默认黑色。
+fn prm_rgb_from_rat(rat: Option<&fmt_rat::Rat>, name: &str) -> (u8, u8, u8) {
+    let Some(rat) = rat else {
+        return (0, 0, 0);
+    };
+    let diffuse = rat
+        .objects()
+        .iter()
+        .find(|o| o.name.eq_ignore_ascii_case(name))
+        .and_then(|o| o.keys.first())
+        .map(|k| k.diffuse)
+        .unwrap_or(0);
+    let r = ((diffuse >> 16) & 0xFF) as u8;
+    let g = ((diffuse >> 8) & 0xFF) as u8;
+    let b = (diffuse & 0xFF) as u8;
+    (r, g, b)
+}
+
+/// 解码 `.prm`（`CGPrmObj`，72 字节；对应 `Iks2DGrp.dll` `0x62091970`）。
+///
+/// 返回 `(width, height, priority, surface)`：其中 `(width, height)` 取自 `0x18..0x28`
+/// 的矩形 `(x1 - x0, y1 - y0)`，而 `surface` 是 1×1 的纯色纹理（由 `.rat` 首帧 RGB 决定）。
+pub(super) fn decode_prm(
+    bytes: &[u8],
+    rgb: (u8, u8, u8),
+) -> Result<(u32, u32, u32, fmt_image::Surface), String> {
+    if bytes.len() < 0x28 {
+        return Err(format!(".prm 长度不足（{} < 40）", bytes.len()));
+    }
+    if &bytes[0..4] != b"PRM " {
+        return Err(".prm 魔数不是 PRM ".to_owned());
+    }
+    let priority = u32::from_le_bytes([bytes[0x08], bytes[0x09], bytes[0x0A], bytes[0x0B]]);
+    let x0 = i32::from_le_bytes([bytes[0x18], bytes[0x19], bytes[0x1A], bytes[0x1B]]);
+    let y0 = i32::from_le_bytes([bytes[0x1C], bytes[0x1D], bytes[0x1E], bytes[0x1F]]);
+    let x1 = i32::from_le_bytes([bytes[0x20], bytes[0x21], bytes[0x22], bytes[0x23]]);
+    let y1 = i32::from_le_bytes([bytes[0x24], bytes[0x25], bytes[0x26], bytes[0x27]]);
+    let width = x1.saturating_sub(x0).max(1) as u32;
+    let height = y1.saturating_sub(y0).max(1) as u32;
+    let surface = fmt_image::Surface {
+        width: 1,
+        height: 1,
+        pixels: vec![rgb.0, rgb.1, rgb.2, 255],
+    };
+    Ok((width, height, priority, surface))
+}
+
 /// 按名字取一张贴图的尺寸与像素，填进表并上传。
 ///
-/// 返回 `Ok(None)` = **本来就不是贴图**（`.prm` / `.tan`），不是错误；
+/// 返回 `Ok(None)` = **本来就不是贴图**（`.tan` 非动画帧等），不是错误；
 /// 返回 `Err` = 名字在容器里找不到，或是贴图却解不开（真错误，要说出来）。
-///
-/// # 为什么 `.prm` 单独判一次
-///
-/// 不判也能工作（`Header::parse` 会失败、走同一条「填 0 尺寸」的路），
-/// 但那样终端里会显示一条「解码失败」，读的人会以为资源坏了。
-/// 先按扩展名分开，诊断输出才能诚实地说「这是特效参数，正常」。
 fn decode_one(
     assets: &Assets,
     name: &str,
+) -> Result<Option<(u32, u32, u32, fmt_image::Surface)>, String> {
+    decode_one_for_rat(assets, name, None)
+}
+
+fn decode_one_for_rat(
+    assets: &Assets,
+    name: &str,
+    rat: Option<&fmt_rat::Rat>,
 ) -> Result<Option<(u32, u32, u32, fmt_image::Surface)>, String> {
     let ext = name
         .rsplit_once('.')
@@ -153,6 +200,11 @@ fn decode_one(
     let bytes = assets
         .read_path(name)
         .map_err(|e| format!("容器里找不到它（{e}）"))?;
+
+    if ext == "prm" {
+        let rgb = prm_rgb_from_rat(rat, name);
+        return decode_prm(&bytes, rgb).map(Some);
+    }
 
     let (img_slice, tan_prio) = if ext == "tan" {
         if bytes.len() > 0x40 && &bytes[0..4] == b"TAN " {
@@ -184,7 +236,16 @@ fn load_one(
     renderer: &mut Renderer,
     name: &str,
 ) -> Result<Option<(u32, u32, u32, TextureId)>, String> {
-    let Some((width, height, priority, surface)) = decode_one(assets, name)? else {
+    load_one_for_rat(assets, renderer, name, None)
+}
+
+fn load_one_for_rat(
+    assets: &Assets,
+    renderer: &mut Renderer,
+    name: &str,
+    rat: Option<&fmt_rat::Rat>,
+) -> Result<Option<(u32, u32, u32, TextureId)>, String> {
+    let Some((width, height, priority, surface)) = decode_one_for_rat(assets, name, rat)? else {
         return Ok(None);
     };
     // 尺寸以**贴图自己的头**为准：`plan_frame` 的 dest.w/h 是
@@ -245,7 +306,7 @@ fn load_button_variants(
             .rsplit_once('.')
             .map(|(_, e)| e.to_ascii_lowercase())
             .unwrap_or_default();
-        if NON_TEXTURE_EXTENSIONS.contains(&ext.as_str()) {
+        if ext == "prm" || NON_TEXTURE_EXTENSIONS.contains(&ext.as_str()) {
             continue;
         }
         for suffix in BUTTON_VARIANT_SUFFIXES {
@@ -311,7 +372,7 @@ pub(super) fn load_scene(name: &str, renderer: &mut Renderer) -> Result<LoadedSc
     let mut priorities = BTreeMap::new();
 
     for tex_name in &names {
-        match load_one(&assets, renderer, tex_name) {
+        match load_one_for_rat(&assets, renderer, tex_name, Some(&rat)) {
             Ok(Some((w, h, prio, id))) => {
                 table.insert(tex_name, w, h);
                 ids.push(Some(id));
@@ -433,15 +494,33 @@ mod tests {
         assert!(variant_names_for("ptbtn00").is_empty());
     }
 
-    /// `.prm` 仍然被判为非贴图（原有断言的回归保护）。
+    /// `.prm` 不再被当作非贴图跳过，而是由 `decode_prm` 原生解析矩形、优先级与 1×1 颜色表面。
     #[test]
-    fn prm_stays_non_texture() {
+    fn decode_prm_parses_layout_and_color() {
         for name in ["pteff01.prm", "pteef02.prm", "PTEFF01.PRM"] {
             let ext = name
                 .rsplit_once('.')
                 .map(|(_, e)| e.to_ascii_lowercase())
                 .unwrap_or_default();
-            assert!(NON_TEXTURE_EXTENSIONS.contains(&ext.as_str()), "{name}");
+            assert!(!NON_TEXTURE_EXTENSIONS.contains(&ext.as_str()), "{name}");
         }
+
+        let mut buf = vec![0u8; 72];
+        buf[0..4].copy_from_slice(b"PRM ");
+        buf[0x08..0x0C].copy_from_slice(&42u32.to_le_bytes());
+        buf[0x18..0x1C].copy_from_slice(&0i32.to_le_bytes());
+        buf[0x1C..0x20].copy_from_slice(&0i32.to_le_bytes());
+        buf[0x20..0x24].copy_from_slice(&640i32.to_le_bytes());
+        buf[0x24..0x28].copy_from_slice(&480i32.to_le_bytes());
+
+        let (w, h, prio, surface) = decode_prm(&buf, (255, 255, 255)).expect("valid prm");
+        assert_eq!((w, h, prio), (640, 480, 42));
+        assert_eq!(surface.width, 1);
+        assert_eq!(surface.height, 1);
+        assert_eq!(surface.pixels, vec![255, 255, 255, 255]);
+
+        assert!(decode_prm(&buf[..16], (0, 0, 0)).is_err());
+        buf[0..4].copy_from_slice(b"BAD!");
+        assert!(decode_prm(&buf, (0, 0, 0)).is_err());
     }
 }
