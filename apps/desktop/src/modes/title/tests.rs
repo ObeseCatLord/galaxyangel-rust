@@ -1252,7 +1252,7 @@ fn sprites_switch_to_the_focused_variant_and_fall_back_when_missing() {
         locked[1].texture, ID_FOCUS,
         "启用态 Focus 应当压过 Locked（Blocked > Focus > Locked）"
     );
-    assert_eq!(locked[1].size, Some((42.0, 20.0)));
+    assert_eq!(locked[1].size, Some((78.0, 35.0)));
     // 移开焦点后才显 `%sl`
     state2
         .button_mgr_test()
