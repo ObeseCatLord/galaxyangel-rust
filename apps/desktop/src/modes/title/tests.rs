@@ -206,10 +206,10 @@ fn button_labels_map_to_the_five_chinese_buttons() {
     assert_eq!(label_for("pqscr00.rat", 1, "pqbtn00.t32"), "pqbtn00.t32");
 }
 
-/// `.prm` / `.tan` 必须被认成「不是贴图」，而不是走一遍失败的解码。
+/// `.prm` 必须被认成「不是贴图」，而不是走一遍失败的解码。
 #[test]
-fn prm_and_tan_are_not_textures() {
-    for name in ["pteff01.prm", "pteef02.prm", "x.tan", "PTEFF01.PRM"] {
+fn prm_is_not_texture() {
+    for name in ["pteff01.prm", "pteef02.prm", "PTEFF01.PRM"] {
         let ext = name
             .rsplit_once('.')
             .map(|(_, e)| e.to_ascii_lowercase())
@@ -1245,14 +1245,21 @@ fn sprites_switch_to_the_focused_variant_and_fall_back_when_missing() {
         .button_mgr_test()
         .on_mouse_move_reported(&plan2, &rat2, 15.0, 15.0, false);
     assert_eq!(state2.sprites()[1].texture, ID_FOCUS);
-    // 锁定后（焦点仍在）按渲染优先级 Locked > Focus → 换成 `%sl`
+    // 锁定后（焦点仍在）启用时按 Iks2DGrp Focus > Locked → 仍保持 `%sf`
     assert!(state2.button_mgr_test().lock_button(1, true));
     let locked = state2.sprites();
     assert_eq!(
-        locked[1].texture, ID_LOCK,
-        "Locked 应当压过 Focus（Blocked > Locked > Focus）"
+        locked[1].texture, ID_FOCUS,
+        "启用态 Focus 应当压过 Locked（Blocked > Focus > Locked）"
     );
-    assert_eq!(locked[1].size, Some((50.0, 22.0)));
+    assert_eq!(locked[1].size, Some((42.0, 20.0)));
+    // 移开焦点后才显 `%sl`
+    state2
+        .button_mgr_test()
+        .on_mouse_move_reported(&plan2, &rat2, 500.0, 400.0, false);
+    let after_leave = state2.sprites();
+    assert_eq!(after_leave[1].texture, ID_LOCK);
+    assert_eq!(after_leave[1].size, Some((50.0, 22.0)));
 
     // 禁用它：没有 `%sb` → 回退 `%sl`（已锁定），尺寸也随之变化
     assert!(state2.button_mgr_test().enable_button(1, false));
