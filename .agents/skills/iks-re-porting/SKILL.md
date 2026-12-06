@@ -72,3 +72,4 @@ description: >-
    - 先在 `GA_chs_window.c` 搜索该界面的 `18501` 分支、`SetEffect` 调用点、以及 `OnClose`/退出函数；
    - 再用 `probe_rat.py` 检查 `.rat` 内所有对象的 `flags`（`+0x04` 是否有 `0x02` 加法混合）、`center_xy`（缩放锚点）和 `fade_in`/`fade_out`；
    - 确认「入场前不可见 → `rest_tick` 后淡入 → 操作中反馈 → 退场同步淡出」四段闭环全覆盖后再提交。
+- **提交与维护规范**：提交代码、同步 `behavior_evidence.rs` 台账与署名 `Co-Authored-By` 时，必须遵守仓库根目录的 `CONTRIBUTING.md`（按本次实际使用的模型署名，禁用 `impl-m2@local` 等临时作者名）。
