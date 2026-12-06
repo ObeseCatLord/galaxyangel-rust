@@ -1187,6 +1187,7 @@ fn sprites_switch_to_the_focused_variant_and_fall_back_when_missing() {
         ids,
         textures: Vec::new(),
         variant_ids: focus_only,
+        priorities: BTreeMap::new(),
     };
 
     let mut state = SceneState::new(scene_focus_only, None, false);
@@ -1235,6 +1236,7 @@ fn sprites_switch_to_the_focused_variant_and_fall_back_when_missing() {
         ids: vec![Some(ID_BASE), Some(ID_BASE)],
         textures: Vec::new(),
         variant_ids: both,
+        priorities: BTreeMap::new(),
     };
     let mut state2 = SceneState::new(scene_both, None, false);
     let rat2 = state2.rat_test();
@@ -1391,6 +1393,7 @@ fn real_title_scene_switches_to_focus_texture_on_hover() {
         ids,
         textures: Vec::new(),
         variant_ids,
+        priorities: BTreeMap::new(),
         rat: fmt_rat::Rat::parse(&raw).unwrap(),
     };
     let mut state = SceneState::new(scene, None, false);
@@ -1529,6 +1532,7 @@ fn synthetic_scene_with_buttons_state(button_state: u32) -> super::load::LoadedS
         ids,
         textures: Vec::new(),
         variant_ids,
+        priorities: BTreeMap::new(),
     }
 }
 
@@ -1855,6 +1859,7 @@ fn synthetic_loaded_scene(name: &str, button_ids: &[i32]) -> super::load::Loaded
         ids: gpu_ids,
         textures: Vec::new(),
         variant_ids,
+        priorities: BTreeMap::new(),
     }
 }
 

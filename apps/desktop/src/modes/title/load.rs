@@ -62,9 +62,15 @@ pub(super) struct LoadedScene {
     /// 贴图名层面的问题。用 `button_id` 当键既会漏掉 `lMaster` 副本，
     /// 又会在两张 `.rat` 用同一个编号指向不同贴图时给出错答案。
     pub(super) variant_ids: BTreeMap<(String, char), (TextureId, u32, u32)>,
+    /// 各贴图头部的绘制优先级（`0x08` u32 LE，小写名为键；`CGMan` 按升序绘制）。
+    pub(super) priorities: BTreeMap<String, u32>,
 }
 
 impl LoadedScene {
+    /// 取某张贴图头部的绘制优先级（`0x08`）。
+    pub(super) fn priority_of(&self, name: &str) -> Option<u32> {
+        self.priorities.get(&name.to_ascii_lowercase()).copied()
+    }
     /// 取某张贴图某个变体的 `(GPU 句柄, 宽, 高)`。
     ///
     /// 返回 `None` = 容器里没有这张变体（或解码失败），调用方应回退到常态贴图。
@@ -137,7 +143,7 @@ impl std::error::Error for SceneError {}
 fn decode_one(
     assets: &Assets,
     name: &str,
-) -> Result<Option<(u32, u32, fmt_image::Surface)>, String> {
+) -> Result<Option<(u32, u32, u32, fmt_image::Surface)>, String> {
     let ext = name
         .rsplit_once('.')
         .map(|(_, e)| e.to_ascii_lowercase())
@@ -152,7 +158,7 @@ fn decode_one(
 
     let header = fmt_image::Header::parse(&bytes).map_err(|e| format!("头解析失败：{e}"))?;
     let surface = fmt_image::Surface::decode(&bytes).map_err(|e| format!("像素解码失败：{e}"))?;
-    Ok(Some((header.width, header.height, surface)))
+    Ok(Some((header.width, header.height, header.priority, surface)))
 }
 
 /// 「容器里读出来 + 解码」→「上传到 GPU」两半。
@@ -167,14 +173,14 @@ fn load_one(
     assets: &Assets,
     renderer: &mut Renderer,
     name: &str,
-) -> Result<Option<(u32, u32, TextureId)>, String> {
-    let Some((width, height, surface)) = decode_one(assets, name)? else {
+) -> Result<Option<(u32, u32, u32, TextureId)>, String> {
+    let Some((width, height, priority, surface)) = decode_one(assets, name)? else {
         return Ok(None);
     };
     // 尺寸以**贴图自己的头**为准：`plan_frame` 的 dest.w/h 是
     // 「贴图宽高 × stretch%」，填错了位置就全错（而且错得很像「图片没对齐」）
     let id = renderer.upload(&surface);
-    Ok(Some((width, height, id)))
+    Ok(Some((width, height, priority, id)))
 }
 
 /// 把一批按钮变体贴图也上传进场景。
@@ -223,7 +229,7 @@ fn load_button_variants(
                 continue;
             };
             match load_one(assets, renderer, &variant) {
-                Ok(Some((w, h, id))) => {
+                Ok(Some((w, h, _prio, id))) => {
                     // 变体贴图可能已经被 `collect_textures` 收过（装备成常态），
                     // 但更常见的是不在里面 —— `insert` 对同名是幂等的（更新尺寸）。
                     table.insert(&variant, w, h);
@@ -277,12 +283,14 @@ pub(super) fn load_scene(name: &str, renderer: &mut Renderer) -> Result<LoadedSc
     let mut table = TextureTable::with_capacity(names.len());
     let mut ids = Vec::with_capacity(names.len());
     let mut textures = Vec::with_capacity(names.len());
+    let mut priorities = BTreeMap::new();
 
     for tex_name in &names {
         match load_one(&assets, renderer, tex_name) {
-            Ok(Some((w, h, id))) => {
+            Ok(Some((w, h, prio, id))) => {
                 table.insert(tex_name, w, h);
                 ids.push(Some(id));
+                priorities.insert(tex_name.to_ascii_lowercase(), prio);
                 textures.push(TextureInfo {
                     name: tex_name.clone(),
                     size: (w, h),
@@ -334,6 +342,7 @@ pub(super) fn load_scene(name: &str, renderer: &mut Renderer) -> Result<LoadedSc
         ids,
         textures,
         variant_ids,
+        priorities,
     })
 }
 
@@ -349,7 +358,7 @@ pub(super) fn read_variant_texture(
 ) -> Result<Option<(String, u32, u32)>, String> {
     let name = variant_name(base, suffix).ok_or_else(|| format!("{base} 没有扩展名"))?;
     match decode_one(assets, &name)? {
-        Some((w, h, _surface)) => Ok(Some((name, w, h))),
+        Some((w, h, _prio, _surface)) => Ok(Some((name, w, h))),
         None => Ok(None),
     }
 }

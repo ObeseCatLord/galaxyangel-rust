@@ -1172,35 +1172,26 @@ impl SceneState {
     /// 这不是「兜底代码」，而是原版行为：`OpenGObj` 找不到就把该态降级
     /// （`docs/97` §1.2 的三次 `test eax, eax / je` 跳过分支）。
     pub(super) fn sprites(&self) -> Vec<SpriteDraw> {
-        // Iks2DGrp `CGRat` 层序规则：多个 `.rat` 同屏时按 `rat.priority`
-        // **升序**绘制（priority 数值越小越先画=底层背景，越大越后画=顶层遮罩）。
-        // 实测：ALBUM 中 `pxscr00`(41473, 含 pxbase.tbm 底图+底栏) → `pxscr02`(41489, 6 角色卡) → `pxscr01`(41985, 全屏淡入淡出遮罩)。
-        let mut layers: Vec<(u32, usize, &LoadedScene, &RatButtonManager, u32)> =
-            vec![(self.scene.rat.priority, 0, &self.scene, &self.button_mgr, self.tick)];
+        // Iks2DGrp `CGMan` 绘制规则（`sub_6208BC20` + `sub_6208DA00`）：
+        // 每个可视对象按其头部 `0x08` 处的 `priority` **升序**绘制（无头部时回退 `rat.priority`），
+        // 同 priority 按对象/场景加入顺序绘制。
+        // 实测 `pfscr00.rat`：`pfbase`(0xD000) → `pfwin`(0xD080) → `pffbt`(0xD100) → `pfttl0` 读档(0xD110) → `pfbtn01` 关闭(0xD120)。
+        let mut items: Vec<(u32, usize, SpriteDraw)> = Vec::with_capacity(64);
+        push_scene_sprites(&mut items, &self.scene, &self.button_mgr, self.tick);
 
-        let idle_mask_mgr;
         if self.album_bar_visible() {
             if let Some(bar) = self.album_bar.as_ref() {
-                layers.push((
-                    bar.scene.rat.priority,
-                    1,
-                    &bar.scene,
-                    &bar.buttons,
-                    self.tick,
-                ));
+                push_scene_sprites(&mut items, &bar.scene, &bar.buttons, self.tick);
                 if let Some(mask) = bar.mask.as_ref() {
-                    idle_mask_mgr = RatButtonManager::from_rat_filtered(&mask.rat, |_| false);
-                    layers.push((mask.rat.priority, 2, mask, &idle_mask_mgr, self.tick));
+                    let idle_mask_mgr = RatButtonManager::from_rat_filtered(&mask.rat, |_| false);
+                    push_scene_sprites(&mut items, mask, &idle_mask_mgr, self.tick);
                 }
             }
         }
 
-        layers.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
-        let mut out = Vec::with_capacity(64);
-        for (_, _, scene, buttons, tick) in layers {
-            push_scene_sprites(&mut out, scene, buttons, tick);
-        }
+        let mut out: Vec<SpriteDraw> = items.into_iter().map(|(_, _, s)| s).collect();
         self.push_overlays(&mut out);
         out
     }
@@ -2716,7 +2707,7 @@ impl SceneState {
 /// 界面的两层，原版由同一个 `Update` 推进；用各自的 `rest_tick` 会让
 /// 悬停命中矩形与画出来的位置错开）。
 fn push_scene_sprites(
-    out: &mut Vec<SpriteDraw>,
+    out: &mut Vec<(u32, usize, SpriteDraw)>,
     scene: &LoadedScene,
     buttons: &RatButtonManager,
     tick: u32,
@@ -2726,12 +2717,21 @@ fn push_scene_sprites(
         let Some(Some(base_id)) = scene.ids.get(quad.texture) else {
             continue;
         };
+        let prio = scene
+            .object_texture_name(quad.source_object)
+            .and_then(|n| scene.priority_of(n))
+            .unwrap_or(scene.rat.priority);
+        let seq = out.len();
         let (id, w, h) = overlay_button_draw(scene, buttons, quad)
             .unwrap_or((*base_id, quad.dest.w, quad.dest.h));
-        out.push(SpriteDraw {
-            size: Some((w as f32, h as f32)),
-            ..SpriteDraw::new(id, quad.dest.x as f32, quad.dest.y as f32).with_alpha(quad.alpha)
-        });
+        out.push((
+            prio,
+            seq,
+            SpriteDraw {
+                size: Some((w as f32, h as f32)),
+                ..SpriteDraw::new(id, quad.dest.x as f32, quad.dest.y as f32).with_alpha(quad.alpha)
+            },
+        ));
     }
 }
 
