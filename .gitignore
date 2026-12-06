@@ -80,3 +80,5 @@ vendor/
 .probe
 .il_probe
 *.tmp
+
+*.mp4
