@@ -38,6 +38,13 @@ pub(super) fn rest_tick_for(scene_name: &str, rat: &fmt_rat::Rat, table: &Textur
     if scene_name.eq_ignore_ascii_case(DEFAULT_SCENE) {
         return TITLE_REST_TICK;
     }
+    let fade_in = u32::from(rat.fade_in);
+    if fade_in > 0
+        && fade_in <= rat.end_tick()
+        && plan_frame(rat, fade_in, table).visible_quads().next().is_some()
+    {
+        return fade_in;
+    }
     best_visible_tick(rat, table)
 }
 

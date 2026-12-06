@@ -1172,65 +1172,45 @@ impl SceneState {
     /// 这不是「兜底代码」，而是原版行为：`OpenGObj` 找不到就把该态降级
     /// （`docs/97` §1.2 的三次 `test eax, eax / je` 跳过分支）。
     pub(super) fn sprites(&self) -> Vec<SpriteDraw> {
-        let plan = plan_frame(&self.scene.rat, self.tick, &self.scene.table);
-        let mut out = Vec::with_capacity(plan.quads.len());
-        for quad in plan.visible_quads() {
-            let Some(Some(base_id)) = self.scene.ids.get(quad.texture) else {
-                // 没上传（不是贴图 / 解不开）：理论上 visible 已经是 false，
-                // 这里再挡一次，免得把「拿不到的纹理」提交上去
-                continue;
-            };
-            // 变体命中就用变体（位置同样是 dest 的左上角，尺寸见 `button_draw`）
-            let (id, w, h) = self
-                .button_draw(quad)
-                .unwrap_or((*base_id, quad.dest.w, quad.dest.h));
-            out.push(SpriteDraw {
-                // 位置全在 dest 里，**不要**碰 center_x/y（那是旋转中心，不是 w/2）
-                size: Some((w as f32, h as f32)),
-                // rt-gfx 只有 `with_alpha`，没有 `with_size` 的 builder，
-                // size 是公开字段，用结构体更新语法保留 `new` 的其余默认值
-                ..SpriteDraw::new(id, quad.dest.x as f32, quad.dest.y as f32).with_alpha(quad.alpha)
-            });
+        // Iks2DGrp `CGRat` 层序规则：多个 `.rat` 同屏时按 `rat.priority`
+        // **升序**绘制（priority 数值越小越先画=底层背景，越大越后画=顶层遮罩）。
+        // 实测：ALBUM 中 `pxscr00`(41473, 含 pxbase.tbm 底图+底栏) → `pxscr02`(41489, 6 角色卡) → `pxscr01`(41985, 全屏淡入淡出遮罩)。
+        let mut layers: Vec<(u32, usize, &LoadedScene, &RatButtonManager, u32)> =
+            vec![(self.scene.rat.priority, 0, &self.scene, &self.button_mgr, self.tick)];
+
+        let idle_mask_mgr;
+        if self.album_bar_visible() {
+            if let Some(bar) = self.album_bar.as_ref() {
+                layers.push((
+                    bar.scene.rat.priority,
+                    1,
+                    &bar.scene,
+                    &bar.buttons,
+                    self.tick,
+                ));
+                if let Some(mask) = bar.mask.as_ref() {
+                    idle_mask_mgr = RatButtonManager::from_rat_filtered(&mask.rat, |_| false);
+                    layers.push((mask.rat.priority, 2, mask, &idle_mask_mgr, self.tick));
+                }
+            }
+        }
+
+        layers.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        let mut out = Vec::with_capacity(64);
+        for (_, _, scene, buttons, tick) in layers {
+            push_scene_sprites(&mut out, scene, buttons, tick);
         }
         self.push_overlays(&mut out);
         out
     }
 
     // -----------------------------------------------------------------
-    // Layer 2 的叠加层（都在主场景之上）
+    // Layer 2 的叠加层（都在 .rat 场景之上）
     // -----------------------------------------------------------------
 
-    /// 把带子界面的叠加层压在主场景之上。
-    ///
-    /// 画序（下 → 上）：
-    ///
-    /// ```text
-    /// 主场景（选人页 / 角色页 / 存取档 11 行按钮）
-    ///   → 鉴赏底部栏 pxscr00.rat（195..200 的按钮画在这里）
-    ///   → 底部栏遮罩 pxscr01.rat
-    ///   → 放大看图（CgZoom，全屏居中）
-    ///   → 槽位文字层（SAVELOAD，11 行字压在按钮上）
-    ///   → 光标（由 `title/mod.rs` 的 `push_cursor` 最后叠，不在这里）
-    /// ```
-    ///
-    /// 顺序是**语义**：文字必须看得见（所以压在最上），
-    /// 而放大图必须盖住底部栏（原版 `0x7400(4)` 隐藏它）。
+    /// 把子界面的非 `.rat` 叠加层压在 `.rat` 图层之上（放大看图 / 存档槽文字）。
     fn push_overlays(&self, out: &mut Vec<SpriteDraw>) {
-        // ---- 鉴赏底部栏 ----
-        if let Some(bar) = self.album_bar.as_ref() {
-            if self.album_bar_visible() {
-                // 时间轴跟主场景的 `tick`（见 `pointer_move_album_bar` 里的注释）。
-                let mut bar_sprites = Vec::new();
-                push_scene_sprites(&mut bar_sprites, &bar.scene, &bar.buttons, self.tick);
-                out.append(&mut bar_sprites);
-                if let Some(mask) = bar.mask.as_ref() {
-                    let idle = RatButtonManager::from_rat_filtered(&mask.rat, |_| false);
-                    let mut mask_sprites = Vec::new();
-                    push_scene_sprites(&mut mask_sprites, mask, &idle, self.tick);
-                    out.append(&mut mask_sprites);
-                }
-            }
-        }
 
         // ---- 放大看图（全屏居中、等比缩放）----
         if let Some(zoom) = self.album_zoom.as_ref() {
@@ -1267,41 +1247,6 @@ impl SceneState {
             Some(album) => album.bottom_bar_visible(),
             None => false,
         }
-    }
-
-    /// 这个四边形该用哪张贴图、画多大。返回 `None` = 用常态贴图与 `dest` 原尺寸。
-    ///
-    /// # 判据链（每一环都有出处）
-    ///
-    /// ```text
-    /// quad.source_object → 对象 → button_id < 0 ?                → None（不是按钮）
-    ///                    → button_mgr.visual_for(button_id)      → docs/97 §1.1 四态
-    ///                    → ButtonVisual::suffix()                → 'f' / 'l' / 'b'
-    ///                    → LoadedScene::variant(base, suffix)    → 容器里有没有这张图
-    /// ```
-    ///
-    /// # 尺寸为什么按「同样的 stretch 百分比」重算，而不是直接用 `dest`
-    ///
-    /// `%sf` / `%sl` / `%sb` 是**独立贴图**，尺寸可以和常态不同 —— 实测
-    /// `pobtn01.t32` 是 68×25，`pobtn01f.t32` 是 78×35（高亮版带一圈金框）。
-    /// 若把变体硬塞进常态的 `dest`，它会被压扁成错的形状（看起来像「图没对齐」）。
-    ///
-    /// 但变体的**锚点仍是 `ptX/ptY`**：`plan_frame` 的几何就是「左上角锚定的
-    /// 贴图尺寸 × 关键帧 stretch%」（`rt-rat-scene/src/plan.rs` 的几何一节），
-    /// 而动态换图时 `ApplyVisual`（`0x62092C60`）也是**复制变换矩阵并调整位置**
-    /// 而不是重新读关键帧。所以按同一比例缩放是最贴近证据的做法。
-    /// 具体的「复制矩阵」细节（是否居中偏移）**未确认**，这里不做偏移。
-    fn button_draw(&self, quad: &rt_rat_scene::SceneQuad) -> Option<(rt_gfx::TextureId, u32, u32)> {
-        let obj = self.scene.rat.objects().get(quad.source_object)?;
-        if obj.button_id < 0 {
-            return None;
-        }
-        let suffix = self.button_mgr.visual_for(obj.button_id).suffix()?;
-        let base_name = self.scene.object_texture_name(quad.source_object)?;
-        let (id, vw, vh) = self.scene.variant(base_name, suffix)?;
-        let base_size = self.scene.table.size_of(base_name)?;
-        let (w, h) = scaled_variant_size(base_size, (vw, vh), (quad.dest.w, quad.dest.h));
-        Some((id, w, h))
     }
 
     /// 当前选中按钮的显示文字（没有按钮时给占位）。
