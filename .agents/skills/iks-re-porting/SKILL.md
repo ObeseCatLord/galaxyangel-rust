@@ -60,3 +60,15 @@ description: >-
   - 不可把 `.tan` 硬编码为只解第 0 帧；必须解析 `+0x28` 时间轴表与 `+0x28 + 4*n_tl` 帧偏移表（注意末项运行时强制覆盖为文件总长），按 `dt_ms` 推进并在 `steps` 间循环切换帧（如 `pxbtn01b.tan` 的 7 帧呼吸模糊动画）。
 - **`.prm` 与 `.rat` 切场边界**：
   - `.prm` 是场景内纯色矩形图元，并非全局切屏特效；切场动画由 `.rat` 的 `SetEffect(1)`（`0..fade_in`）与 `SetEffect(2)`（`fade_in..fade_out`）驱动，多图层界面（如鉴赏主场景 + 底部栏 `pxscr00.rat`）退出时必须同步触发各层退场。
+
+## 6. 渲染混合、叠加层生命周期与退场对称性铁律（防漏机制）
+1. **渲染管线必须逐位核对 `CGObj::Render`（`Iks2DGrp.c:11826-11829`）**：
+   - 严禁只实现单一 `ALPHA_BLENDING`。原版按资源头 `+0x04` 的 `flags & 0x02` 切换 `D3DRS_DESTBLEND`（`0` → `INVSRCALPHA`，`1` → `ONE` 加法混合）；漏掉该位会把所有黑底光效图（如 `pfeff01..06.tbm`、`pteff01.prm`）画成黑块。
+2. **动态叠加层必须绑定 `18501`（`RAT_EFFECT_FINISHED`）与退场 `SetEffect(2)`**：
+   - 凡是原版在 `OnMsg(18501)` + `CGMan::IsShow` 里才创建/显示的文字或缩略图（如 `ALBUM_BGM` `sub_409A50`、`ALBUM` `sub_407D10`、`SAVELOAD` `sub_416030`），在 Rust 侧一律禁止在 `tick = 0`（`prepare_gpu`）直接无条件绘制！必须等主 `.rat` 到达 `rest_tick` 后再按原版 `SetEffect(1, ms)` 淡入，并在 `fading_out` 时按原版 `SetEffect(2, ms)` 淡出（如 `sub_415EC0` 100ms）。
+3. **所有退出/返回路径必须对称走 `SetEffect(2)` 退场**：
+   - 无论 `PendingJump`、模态弹窗 `DIALOG`、还是标题退出 `DialogAction::ExitGame` / 根层 `Esc`（`sub_41ACE0`），都必须先播完 `.rat` 的 `SetEffect(2)` 与 BGM 淡出，再置 `exit_requested` 关窗，禁止直接跳过退场动画。
+4. **每次新增/修改 UI 子系统时的前置核查清单**：
+   - 先在 `GA_chs_window.c` 搜索该界面的 `18501` 分支、`SetEffect` 调用点、以及 `OnClose`/退出函数；
+   - 再用 `probe_rat.py` 检查 `.rat` 内所有对象的 `flags`（`+0x04` 是否有 `0x02` 加法混合）、`center_xy`（缩放锚点）和 `fade_in`/`fade_out`；
+   - 确认「入场前不可见 → `rest_tick` 后淡入 → 操作中反馈 → 退场同步淡出」四段闭环全覆盖后再提交。

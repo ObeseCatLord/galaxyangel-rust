@@ -288,6 +288,10 @@ struct AlbumZoom {
 struct SlotTextLayer {
     /// 上传后的 GPU 句柄
     texture: TextureId,
+    /// `sub_416030` (`18501` `IsShow`): `pfscr00/10.rat` 入场完毕后才显现
+    revealed: bool,
+    /// `sub_416030` 300ms 淡入 / `sub_415EC0` 100ms 淡出计时（范围 `0.0..=0.3`）
+    fade_secs: f32,
 }
 
 /// 槽位文字的颜色：正常 / 禁用（空槽）。
@@ -1122,11 +1126,22 @@ impl SceneState {
             Some(layer) if renderer.update_texture(layer.texture, &surface) => layer.texture,
             _ => renderer.upload(&surface),
         };
+        let (revealed, fade_secs) = match self.slot_text.as_ref() {
+            Some(prev) => (prev.revealed, prev.fade_secs),
+            None => {
+                let ready = !self.play_anims || self.tick >= self.rest_tick;
+                (ready, if !self.play_anims { 0.3 } else { 0.0 })
+            }
+        };
         println!(
             "  [SAVELOAD] 槽位文字层已上传（{} 个字形）",
             self.slot_glyphs
         );
-        self.slot_text = Some(SlotTextLayer { texture });
+        self.slot_text = Some(SlotTextLayer {
+            texture,
+            revealed,
+            fade_secs,
+        });
         self.slot_glyphs = 0;
     }
 
@@ -1332,6 +1347,19 @@ impl SceneState {
         }
         let dt_ms = (dt.max(0.0) * 1000.0).round() as u32;
         self.scene.advance_tan_anims(dt_ms);
+        if let Some(layer) = self.slot_text.as_mut() {
+            if self.fading_out {
+                layer.fade_secs = (layer.fade_secs - dt.max(0.0) * 3.0).max(0.0);
+            } else {
+                if !layer.revealed && self.tick >= self.rest_tick {
+                    layer.revealed = true;
+                    layer.fade_secs = 0.0;
+                }
+                if layer.revealed {
+                    layer.fade_secs = (layer.fade_secs + dt.max(0.0)).min(0.3);
+                }
+            }
+        }
         if let Some(zoom) = self.album_zoom.as_mut() {
             zoom.fade_secs = (zoom.fade_secs + dt.max(0.0)).min(0.2);
             if zoom.fading_out && zoom.fade_secs >= 0.2 {
@@ -1697,9 +1725,14 @@ impl SceneState {
             }
         }
 
-        // ---- 槽位文字层 ----
+        // ---- 槽位文字层（`sub_416030` 300ms 淡入 / `sub_415EC0` 100ms 淡出）----
         if let Some(layer) = self.slot_text.as_ref() {
-            out.push(SpriteDraw::new(layer.texture, 0.0, 0.0));
+            if layer.revealed {
+                let alpha = ((layer.fade_secs / 0.3).clamp(0.0, 1.0) * 255.0).round() as u8;
+                if alpha > 0 {
+                    out.push(SpriteDraw::new(layer.texture, 0.0, 0.0).with_alpha(alpha));
+                }
+            }
         }
     }
 
