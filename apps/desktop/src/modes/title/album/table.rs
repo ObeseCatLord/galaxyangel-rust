@@ -84,7 +84,6 @@ impl AlbumCategory {
     }
 
     /// 某一页的 6 个槽位（不足 6 个的尾部是 `None`）。
-    #[cfg(test)]
     pub(crate) fn page_slots(&self, page: usize) -> [Option<&AlbumEntry>; SLOTS_PER_PAGE] {
         let mut out: [Option<&AlbumEntry>; SLOTS_PER_PAGE] = Default::default();
         let start = page.saturating_mul(SLOTS_PER_PAGE);
