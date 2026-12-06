@@ -60,6 +60,8 @@ rt-rat-scene.workspace = true
 # **只在这里被引用**（`src/audio/`），且只用 `BlockReader` 流式接口，
 # 不用 `decode_all_mono`（那个整块解，违背流式铁律）。
 fmt-audio.workspace = true
+# 存档与配置格式：`Z0` + `GAS1`（设置） / `GAP0`（进度）。
+fmt-save.workspace = true
 
 # 音频播放后端：直接调系统 `waveOut`（winmm.dll），**不引入任何新依赖**。
 #

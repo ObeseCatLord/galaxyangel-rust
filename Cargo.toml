@@ -28,3 +28,4 @@ scn-parser = { path = "crates/scn-parser" }
 fmt-font = { path = "crates/fmt-font" }
 rt-vm = { path = "crates/rt-vm" }
 rt-gfx = { path = "crates/rt-gfx" }
+fmt-save = { path = "crates/fmt-save" }

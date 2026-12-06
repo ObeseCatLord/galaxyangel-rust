@@ -70,11 +70,16 @@
 //! * 「这一帧画哪几个四边形」的几何（[`rt_rat_scene`]）
 //! * 贴图上传与 GPU 绘制（[`rt_gfx`]）
 
-// 子模块：一个文件一个职责，见各自文件头的说明。
+// 子模块：一个文件/目录一个职责，见各自文件头的说明。
+pub(crate) mod album;
 mod anim;
+pub(crate) mod config;
+pub(crate) mod cursor_layer;
+pub(crate) mod dialog;
 mod label;
 mod load;
 mod report;
+pub(crate) mod saveload;
 mod state;
 
 #[cfg(test)]
