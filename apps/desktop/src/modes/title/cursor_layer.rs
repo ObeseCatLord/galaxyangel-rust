@@ -366,13 +366,9 @@ impl CursorLayer {
         if self.synced_scene.as_deref() == Some(scene_name) {
             return false;
         }
-        let hot = hot_rects_for(&self.assets, scene_name);
-        println!(
-            "  [指针] 悬停目标 {} 个（{}，按定格帧几何）",
-            hot.len(),
-            scene_name
-        );
-        self.cursor.set_hot(hot);
+        // 原版 2D 菜单界面（标题 / 存取档 / 设置 / 相册 / 弹窗）悬停按钮时箭头保持不变，
+        // 仅在按钮自身变色（%sf/%sl），不切换光标贴图。
+        self.cursor.set_hot(Vec::new());
         self.synced_scene = Some(scene_name.to_owned());
         true
     }

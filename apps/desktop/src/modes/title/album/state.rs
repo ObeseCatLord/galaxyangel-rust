@@ -280,7 +280,7 @@ impl AlbumState {
     ///
     /// 上层用它把缩略图叠画在 `pxtbtn0..5` 的位置上（坐标见
     /// [`super::table::AlbumPoints::thumb_slots`]）。
-    #[cfg(test)]
+    /// 当前页的 6 个条目槽位。
     pub(crate) fn current_page_slots(&self) -> [Option<&AlbumEntry>; SLOTS_PER_PAGE] {
         match self.view {
             AlbumView::Category { category_idx, page } => self

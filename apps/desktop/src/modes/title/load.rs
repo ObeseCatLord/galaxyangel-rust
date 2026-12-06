@@ -60,12 +60,19 @@ pub(super) struct LoadedScene {
     pub(super) variant_ids: BTreeMap<(String, char), (TextureId, u32, u32)>,
     /// 各贴图头部的绘制优先级（`0x08` u32 LE，小写名为键；`CGMan` 按升序绘制）。
     pub(super) priorities: BTreeMap<String, u32>,
+    /// 各贴图头部的位置偏移（`0x0C, 0x10` i32 LE，小写名为键；用于 `%sf`/`%sl`/`%sb` 变体相对常态图的像素偏移）。
+    pub(super) origins: BTreeMap<String, (i32, i32)>,
 }
 
 impl LoadedScene {
     /// 取某张贴图头部的绘制优先级（`0x08`）。
     pub(super) fn priority_of(&self, name: &str) -> Option<u32> {
         self.priorities.get(&name.to_ascii_lowercase()).copied()
+    }
+
+    /// 取某张贴图头部的位置偏移（`0x0C, 0x10`）。
+    pub(super) fn origin_of(&self, name: &str) -> Option<(i32, i32)> {
+        self.origins.get(&name.to_ascii_lowercase()).copied()
     }
     /// 取某张贴图某个变体的 `(GPU 句柄, 宽, 高)`。
     ///
@@ -223,6 +230,25 @@ fn decode_one_for_rat(
     Ok(Some((header.width, header.height, priority, surface)))
 }
 
+fn decode_origin_for_rat(assets: &Assets, name: &str) -> Option<(i32, i32)> {
+    let bytes = assets.read_path(name).ok()?;
+    let slice = if name.to_ascii_lowercase().ends_with(".tan") {
+        if bytes.len() > 0x40 && &bytes[0..4] == b"TAN " {
+            &bytes[0x40..]
+        } else {
+            return None;
+        }
+    } else {
+        bytes.as_slice()
+    };
+    if slice.len() < 0x14 {
+        return None;
+    }
+    let ox = i32::from_le_bytes([slice[0x0C], slice[0x0D], slice[0x0E], slice[0x0F]]);
+    let oy = i32::from_le_bytes([slice[0x10], slice[0x11], slice[0x12], slice[0x13]]);
+    Some((ox, oy))
+}
+
 /// 「容器里读出来 + 解码」→「上传到 GPU」两半。
 ///
 /// # 为什么拆成两半
@@ -297,6 +323,7 @@ fn load_button_variants(
     ids: &mut Vec<Option<TextureId>>,
     textures: &mut Vec<TextureInfo>,
     variant_ids: &mut BTreeMap<(String, char), (TextureId, u32, u32)>,
+    origins: &mut BTreeMap<String, (i32, i32)>,
 ) {
     for base in names {
         // `.prm` / `.tan` 不是贴图，`fmt-image` 解不开；变体也不用试
@@ -320,6 +347,9 @@ fn load_button_variants(
                     // 但更常见的是不在里面 —— `insert` 对同名是幂等的（更新尺寸）。
                     table.insert(&variant, w, h);
                     ids.push(Some(id));
+                    if let Some(o) = decode_origin_for_rat(assets, &variant) {
+                        origins.insert(variant.to_ascii_lowercase(), o);
+                    }
                     variant_ids.insert((base.to_ascii_lowercase(), suffix), (id, w, h));
                     textures.push(TextureInfo {
                         name: variant,
@@ -370,6 +400,7 @@ pub(super) fn load_scene(name: &str, renderer: &mut Renderer) -> Result<LoadedSc
     let mut ids = Vec::with_capacity(names.len());
     let mut textures = Vec::with_capacity(names.len());
     let mut priorities = BTreeMap::new();
+    let mut origins = BTreeMap::new();
 
     for tex_name in &names {
         match load_one_for_rat(&assets, renderer, tex_name, Some(&rat)) {
@@ -377,6 +408,9 @@ pub(super) fn load_scene(name: &str, renderer: &mut Renderer) -> Result<LoadedSc
                 table.insert(tex_name, w, h);
                 ids.push(Some(id));
                 priorities.insert(tex_name.to_ascii_lowercase(), prio);
+                if let Some(o) = decode_origin_for_rat(&assets, tex_name) {
+                    origins.insert(tex_name.to_ascii_lowercase(), o);
+                }
                 textures.push(TextureInfo {
                     name: tex_name.clone(),
                     size: (w, h),
@@ -419,6 +453,7 @@ pub(super) fn load_scene(name: &str, renderer: &mut Renderer) -> Result<LoadedSc
         &mut ids,
         &mut textures,
         &mut variant_ids,
+        &mut origins,
     );
 
     Ok(LoadedScene {
@@ -429,6 +464,7 @@ pub(super) fn load_scene(name: &str, renderer: &mut Renderer) -> Result<LoadedSc
         textures,
         variant_ids,
         priorities,
+        origins,
     })
 }
 

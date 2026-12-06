@@ -834,6 +834,18 @@ impl AdvDriver {
         self.vm.start_first()
     }
 
+    /// 把 `GAP0` 进度档里的 2048 个 flag 位图写入 VM 变量表（`flg0000..flg2047`）。
+    pub fn apply_save_flags(&mut self, record: &fmt_save::ProgressRecord) -> usize {
+        let mut count = 0usize;
+        for idx in 0..2048usize {
+            if record.flg_get(idx) {
+                self.vm.set_var(&format!("flg{idx:04}"), 1);
+                count += 1;
+            }
+        }
+        count
+    }
+
     /// 当前画面状态。
     pub fn state(&self) -> &AdvState {
         &self.state

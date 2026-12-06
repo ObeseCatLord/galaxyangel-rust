@@ -698,13 +698,14 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
                     GamePhase::Empty => return Vec::new(),
                 };
 
-            if let Some((_loaded_save, sfx)) = switch_to_adv {
+            if let Some((loaded_save, sfx)) = switch_to_adv {
                 match crate::modes::adv::AdvSession::start(
                     None,
                     adv_mode,
                     renderer,
                     input_exiter.clone(),
                     sfx,
+                    loaded_save,
                 ) {
                     Ok(mut session) => {
                         let sprites = session.sprites(renderer);
@@ -770,13 +771,14 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
                     GamePhase::Empty => return Vec::new(),
                 };
 
-            if let Some((_loaded_save, sfx)) = switch_to_adv {
+            if let Some((loaded_save, sfx)) = switch_to_adv {
                 match crate::modes::adv::AdvSession::start(
                     None,
                     adv_mode,
                     renderer,
                     frame_exiter.clone(),
                     sfx,
+                    loaded_save,
                 ) {
                     Ok(mut session) => {
                         let sprites = session.sprites(renderer);

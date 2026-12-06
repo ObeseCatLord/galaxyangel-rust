@@ -4051,16 +4051,34 @@ impl AdvScene {
 pub(crate) struct AdvSession(AdvScene);
 
 impl AdvSession {
-    /// 在已有窗口的 `Renderer` 上初始化 ADV 场景（复用同一份 `ExitHandle` 与 `SysSfx`）。
+    /// 在已有窗口的 `Renderer` 上初始化 ADV 场景（复用同一份 `ExitHandle` 与 `SysSfx`；可选带入读档进度）。
     pub(crate) fn start(
         script: Option<&str>,
         mode: GameMode,
         renderer: &mut Renderer,
         exiter: rt_gfx::window::ExitHandle,
         sys_sfx: Option<crate::audio::sys_sfx::SysSfx>,
+        loaded_save: Option<crate::modes::title::saveload::LoadedSaveGame>,
     ) -> Result<Self, String> {
-        let (hash, parsed) = pick_script(script)?;
+        let save_script = loaded_save.as_ref().and_then(|s| {
+            let ch = s.progress.unknown_18[0];
+            if (1..=10).contains(&ch) {
+                Some(format!("{ch:02}00.scn"))
+            } else {
+                None
+            }
+        });
+        let want_script = script.or(save_script.as_deref());
+        let (hash, parsed) = pick_script(want_script)?;
         let mut driver = adv_driver::AdvDriver::new(parsed);
+        if let Some(ref loaded) = loaded_save {
+            let restored = driver.apply_save_flags(&loaded.progress.record);
+            println!(
+                "  [读档恢复] 槽 {} → 脚本 {} · 恢复 {restored} 个 flag",
+                loaded.slot + 1,
+                want_script.unwrap_or("0000.scn")
+            );
+        }
         match driver.enable_audio() {
             Ok(()) => println!("  音频：已开启（BGM / 音效 / 语音）"),
             Err(e) => println!("  音频：未开启（{e}）→ 静音运行，剧情照常"),

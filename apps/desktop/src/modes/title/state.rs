@@ -238,6 +238,10 @@ struct AlbumBar {
     rest_tick: u32,
     elapsed_secs: f32,
     playing: bool,
+    /// 分类页 `Now / Total / Page` 数字贴图（`pxnum00.t32..pxnum09.t32`）
+    page_digits: Vec<(TextureId, u32, u32, u32)>,
+    /// 分类页 6 格缩略图缓存（`THUMB` 贴图名 → `(tex, w, h, prio)`）
+    page_thumbs: std::collections::BTreeMap<String, (TextureId, u32, u32, u32)>,
 }
 
 /// 放大看图用的贴图（按资源名缓存，一生只 `upload` 一次）。
@@ -797,6 +801,7 @@ impl SceneState {
         if super::album::is_album_scene(&self.scene.name) {
             self.prepare_album_bar(renderer);
             self.prepare_album_bgm_thumb(renderer);
+            self.prepare_album_page_thumbs(renderer);
             self.prepare_album_zoom(renderer);
         }
         if SaveLoadMode::from_scene_name(&self.scene.name).is_some() && self.slot_text.is_none() {
@@ -845,15 +850,25 @@ impl SceneState {
                 }
             }
         };
-        let bgm_digits = match crate::assets_source::Assets::open_default() {
-            Ok(assets) => (0..10)
-                .filter_map(|d| {
-                    let name = format!("pxnum2{d}.t32");
-                    super::load::load_t32_with_header(&assets, renderer, &name)
-                        .map(|(tex, w, h, prio, _ox, _oy)| (tex, w, h, prio))
-                })
-                .collect(),
-            Err(_) => Vec::new(),
+        let (bgm_digits, page_digits) = match crate::assets_source::Assets::open_default() {
+            Ok(assets) => {
+                let d2 = (0..10)
+                    .filter_map(|d| {
+                        let name = format!("pxnum2{d}.t32");
+                        super::load::load_t32_with_header(&assets, renderer, &name)
+                            .map(|(tex, w, h, prio, _ox, _oy)| (tex, w, h, prio))
+                    })
+                    .collect();
+                let d0 = (0..10)
+                    .filter_map(|d| {
+                        let name = format!("pxnum0{d}.t32");
+                        super::load::load_t32_with_header(&assets, renderer, &name)
+                            .map(|(tex, w, h, prio, _ox, _oy)| (tex, w, h, prio))
+                    })
+                    .collect();
+                (d2, d0)
+            }
+            Err(_) => (Vec::new(), Vec::new()),
         };
         println!(
             "  [ALBUM] 底部栏 {base}（{} 个按钮{}）",
@@ -876,7 +891,45 @@ impl SceneState {
             rest_tick: bar_rest,
             elapsed_secs: 0.0,
             playing: bar_playing,
+            page_digits,
+            page_thumbs: std::collections::BTreeMap::new(),
         });
+    }
+
+    /// 懒加载当前相册分类页的 6 格缩略图（`THUMB` 如 `pxt2_01.tbm`），按贴图名缓存。
+    fn prepare_album_page_thumbs(&mut self, renderer: &mut Renderer) {
+        let thumb_names: Vec<String> = match self.album.as_ref() {
+            Some(album) => album
+                .current_page_slots()
+                .into_iter()
+                .flatten()
+                .map(|e| e.thumb.clone())
+                .filter(|n| !n.is_empty())
+                .collect(),
+            None => return,
+        };
+        if thumb_names.is_empty() {
+            return;
+        }
+        let Some(bar) = self.album_bar.as_mut() else {
+            return;
+        };
+        let missing: Vec<String> = thumb_names
+            .into_iter()
+            .filter(|n| !bar.page_thumbs.contains_key(n))
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        if let Ok(assets) = crate::assets_source::Assets::open_default() {
+            for name in missing {
+                if let Some((tex, w, h, prio, _ox, _oy)) =
+                    super::load::load_t32_with_header(&assets, renderer, &name)
+                {
+                    bar.page_thumbs.insert(name, (tex, w, h, prio));
+                }
+            }
+        }
     }
 
     /// 懒加载当前 BGM 曲目的 `THUMB` 曲名贴图（如 `pxmn01.t32`），按贴图名缓存。
@@ -1307,6 +1360,75 @@ impl SceneState {
             if let Some(bar) = self.album_bar.as_ref() {
                 push_scene_sprites(&mut items, &bar.scene, &bar.buttons, bar.tick, bar.tick);
                 if let Some(album) = self.album.as_ref() {
+                    if matches!(album.view(), AlbumView::Category { .. }) {
+                        let main_plan = plan_frame_dual(
+                            &self.scene.rat,
+                            self.tick,
+                            self.loop_tick,
+                            &self.scene.table,
+                        );
+                        let slots = album.current_page_slots();
+                        for (slot_idx, maybe_entry) in slots.iter().enumerate() {
+                            let Some(entry) = maybe_entry else { continue };
+                            let Some(&(tex, tw, th, prio)) = bar.page_thumbs.get(&entry.thumb)
+                            else {
+                                continue;
+                            };
+                            let target_bid = 186 + slot_idx as i32;
+                            if let Some(q) = main_plan.visible_quads().find(|q| {
+                                self.scene
+                                    .rat
+                                    .objects()
+                                    .get(q.source_object)
+                                    .is_some_and(|o| o.button_id == target_bid)
+                            }) {
+                                let sx = q.dest.w as f32 / 166.0;
+                                let sy = q.dest.h as f32 / 122.0;
+                                let dw = tw as f32 * sx;
+                                let dh = th as f32 * sy;
+                                let dx = q.dest.x as f32 + (q.dest.w as f32 - dw) * 0.5;
+                                let dy = q.dest.y as f32 + (q.dest.h as f32 - dh) * 0.5;
+                                let seq = items.len();
+                                items.push((
+                                    prio,
+                                    seq,
+                                    SpriteDraw {
+                                        size: Some((dw, dh)),
+                                        ..SpriteDraw::new(tex, dx, dy).with_alpha(q.alpha)
+                                    },
+                                ));
+                            }
+                        }
+                        if bar.page_digits.len() == 10 && !self.fading_out && self.tick >= 12 {
+                            let total = album
+                                .current_category()
+                                .map(|c| c.entries.len())
+                                .unwrap_or(0);
+                            let page_num = album.page() + 1;
+                            let mut push_num = |val: usize, right_x: f32, y: f32| {
+                                let s = val.to_string();
+                                let mut x = right_x - (s.len() as f32) * 16.0;
+                                for ch in s.bytes() {
+                                    if let Some(d) = (ch as usize).checked_sub(b'0' as usize) {
+                                        if let Some(&(tex, w, h, prio)) = bar.page_digits.get(d) {
+                                            let seq = items.len();
+                                            items.push((
+                                                prio,
+                                                seq,
+                                                SpriteDraw {
+                                                    size: Some((w as f32, h as f32)),
+                                                    ..SpriteDraw::new(tex, x, y)
+                                                },
+                                            ));
+                                        }
+                                    }
+                                    x += 16.0;
+                                }
+                            };
+                            push_num(total, 134.0, 336.0);
+                            push_num(page_num, 386.0, 336.0);
+                        }
+                    }
                     if let Some(track) = album.current_track() {
                         if let Some(&(tex, x, y, w, h, prio)) = bar.bgm_thumbs.get(&track.thumb) {
                             let seq = items.len();
@@ -3063,35 +3185,49 @@ fn push_scene_sprites(
             .and_then(|n| scene.priority_of(n))
             .unwrap_or(scene.rat.priority);
         let seq = out.len();
-        let (id, w, h) = overlay_button_draw(scene, buttons, quad)
-            .unwrap_or((*base_id, quad.dest.w, quad.dest.h));
+        let (id, w, h, dx, dy) = overlay_button_draw(scene, buttons, quad)
+            .unwrap_or((*base_id, quad.dest.w, quad.dest.h, 0.0, 0.0));
         out.push((
             prio,
             seq,
             SpriteDraw {
                 size: Some((w as f32, h as f32)),
-                ..SpriteDraw::new(id, quad.dest.x as f32, quad.dest.y as f32).with_alpha(quad.alpha)
+                ..SpriteDraw::new(id, quad.dest.x as f32 + dx, quad.dest.y as f32 + dy)
+                    .with_alpha(quad.alpha)
             },
         ));
     }
 }
 
-/// 叠加层的按钮四态换图（与 `SceneState::button_draw` 同一判据链）。
+/// 叠加层的按钮四态换图（与 `SceneState::button_draw` 同一判据链，并按变体 `.t32` 头部的 `(x,y)` 对齐偏移）。
 fn overlay_button_draw(
     scene: &LoadedScene,
     buttons: &RatButtonManager,
     quad: &SceneQuad,
-) -> Option<(TextureId, u32, u32)> {
+) -> Option<(TextureId, u32, u32, f32, f32)> {
     let obj = scene.rat.objects().get(quad.source_object)?;
     if obj.button_id < 0 {
         return None;
     }
-    let suffix = buttons.visual_for(obj.button_id).suffix()?;
+    let visual = buttons.visual_for(obj.button_id);
+    let suffix = visual.suffix()?;
     let base_name = scene.object_texture_name(quad.source_object)?;
     let (id, vw, vh) = scene.variant(base_name, suffix)?;
     let base_size = scene.table.size_of(base_name)?;
     let (w, h) = scaled_variant_size(base_size, (vw, vh), (quad.dest.w, quad.dest.h));
-    Some((id, w, h))
+    let (dx, dy) = match (
+        scene.origin_of(base_name),
+        rt_rat_scene::variant_name(base_name, suffix)
+            .as_deref()
+            .and_then(|v| scene.origin_of(v)),
+    ) {
+        (Some((bx, by)), Some((vx, vy))) => (
+            (vx - bx) as f32 * (quad.dest.w as f32 / base_size.0.max(1) as f32),
+            (vy - by) as f32 * (quad.dest.h as f32 / base_size.1.max(1) as f32),
+        ),
+        _ => (0.0, 0.0),
+    };
+    Some((id, w, h, dx, dy))
 }
 
 /// 给按钮管理器设置「容器里到底有哪几张变体」（`%sf/%sl/%sb`）。
