@@ -1,64 +1,66 @@
-# GA 初代 跨平台移植（Rust）
+# Galaxy Angel（Rust 原生跨平台移植）
 
-让《银河天使》初代（2002 / Win32 + D3D8）**用原版资源**跑在新的 Rust 主程序上，
-目标平台 Windows → Android → iOS。
+《银河天使》（Galaxy Angel，2002 / Iks 引擎）的原生 Rust 重制与 1:1 逆向移植工程。  
+**原版资源保持只读、不改包、不入库**，通过 Rust + `wgpu` + `rodio` 在现代平台上直接解析原版容器并 1:1 复刻引擎行为。
 
-> **项目章程见 [`docs/00-项目章程.md`](docs/00-项目章程.md)** —— 资源原样不动，只换主程序。
+---
 
-## 硬约束
+## ✨ 核心特性
 
-| # | 约束 | 含义 |
-|---|---|---|
-| C1 | **资源原样不动** | 原始 `*.pak` + `*.p00..pNN` 只读，内存解析，不落散文件、不重打包 |
-| C2 | **不擅自逆向** | 逆向只在明确指派时进行，结论必须有 VA 证据 |
-| C3 | **优先 Windows 桌面** | 调试最快；Android/iOS 是同一套代码换平台壳 |
-| C4 | **资源不进仓库** | 仓库只放代码/文档/工具 |
-| C5 | **仓库干净** | 单仓、短分支、不留一次性脚本 |
+- **原版容器直读**：内存流式解析 `gadat*.pak` / `.p00..pNN` 分卷归档、Z0 压缩与文件名哈希表，无需解包。
+- **2D UI 与动画引擎（`.rat` / `.tan` / `.prm`）**：
+  - 双时间轴关键帧插值（`effect_tick` + `loop_tick`）、`center_xy` 缩放锚点、四态按钮（`%s` / `%sf` / `%sl` / `%sb`）与多帧 `.tan` 动画。
+  - 原生 `BlendMode::Alpha` 与 `BlendMode::Additive`（`flags & 0x02`）渲染管线。
+- **完整标题与子界面闭环**：
+  - 主标题（`ptscr00.rat` 入退场动画与标题 BGM）
+  - 系统设置（`poscr01..04.rat` + `GAS1` 读写 + 静音开关联动 `%sb`）
+  - 存取档（`pfscr00/10.rat` + 11 槽 `SaveLoad.tbl` 章节摘要 + `GAP0` 读写）
+  - 鉴赏模式（`pxscr00..09.rat` + `Album.tbl` + BGM 播放器 + 200ms 切歌/翻页/看图渐变）
+- **ADV 剧情引擎**：`*.scn` 剧本虚拟机、立绘/背景/特效合成、字库渲染、语音/BGM/SE 多通道音频、Backlog 与即时存取档恢复。
 
-## 目录
+---
 
-```
-docs/      章程、路线、格式规格、排障记录
-tools/     可重复运行的校验/构建脚本
+## 📁 仓库结构
+
+```text
+apps/
+  desktop/       桌面端主程序（winit + wgpu + rodio，标题/设置/存档/鉴赏/ADV）
 crates/
-  asset-source   只读资源访问抽象（AssetKey / AssetSource trait）
-  nametable      文件名哈希表（hash → 名字）
-  fmt-hub        IPF 容器：索引 + 分卷 + Z0 解压
-apps/      平台壳（desktop 先行）
+  asset-source/  只读资源访问抽象层
+  fmt-hub/       IPF 分卷容器与 Z0 解压
+  fmt-image/     T32 / TBM / PRM / TAN 图像解码
+  fmt-rat/       RAT 场景动画描述表解析
+  fmt-font/      原版点阵字库与颜色表
+  fmt-save/      GAS1 设置档 & GAP0 进度档解析
+  fmt-scn/       ADV 脚本解析
+  rt-gfx/        基于 wgpu 的 2D 渲染器（Alpha / Additive 混合、截图回读）
+  rt-rat-scene/  RAT 帧规划器与按钮状态机
+  rt-vm/         ADV 脚本虚拟机
+docs/            无头逆向规格书与工程决策记录
+reverse/         逆向符号映射表（symbols.toml）
+tools/           逆向辅助、容器探测与校验脚本
 ```
 
-## 进度
+---
 
-| 阶段 | 内容 | 状态 |
-|---|---|---|
-| M0 | Rust 工具链 + workspace 骨架 | ✅ |
-| M1 | 资源读取（容器/名字表） | 🔄 进行中 |
-| M2 | 解出第一张图并显示 | ⬜ |
-| M3 | 跑通一段 ADV | ⬜ 卡在脚本语义逆向 |
-| M4 | 存档 | ⬜ |
-| M5 | SLG 战斗 | ⬜ |
-| M6 | Android 出包 | ⬜ |
-| M7 | iOS 出包 | ⬜ |
+## 🛠️ 本地构建与运行
 
-## 构建
+> 本项目不分发任何原版游戏资源，运行前请将原版 `Dat` 目录路径写入 `assets_local` 或设置 `GA_ASSET_ROOT` 环境变量。
 
 ```powershell
-cd D:\ga_remake
+# 加载本地工具链环境并运行离线测试
 . .\tools\env.ps1
-cargo test --offline
+cargo test --offline -p desktop --bins --quiet
+cargo test --offline -p desktop --test behavior_evidence --quiet
+
+# 构建并运行 Release 版本
+cargo build --release --offline -p desktop
+.\target\release\desktop.exe
 ```
 
-`--offline` 是必须的：本机代理环境下 cargo 无法联网（见 `docs/05`）。
-项目当前**零外部依赖**，因此离线构建永远可用。
+---
 
-## 文档索引
+## 🔗 关联仓库
 
-| 文件 | 内容 |
-|---|---|
-| [00-项目章程](docs/00-项目章程.md) | **最高约束**，冲突时以此为准 |
-| [01-路线与决策](docs/01-路线与决策.md) | 环境事实、里程碑、ADR |
-| [02-容器格式规格](docs/02-容器格式规格.md) | IPF / 分卷 / Z0 |
-| [03-图像格式规格](docs/03-图像格式规格.md) | T32 / 4444 / 1555 / TBM |
-| [04-脚本与音频规格](docs/04-脚本与音频规格.md) | .scn 明文脚本、WAV、名字表 |
-| [05-工具链排障](docs/05-工具链排障.md) | 沙箱、cargo、git、IDA MCP 的坑 |
-| [06-规格仲裁与整合](docs/06-规格仲裁与整合.md) | 冲突裁决（实测为准） |
+- **逆向反编译参考库（私有）**：[`icey9527/galaxyangel-re-dump`](https://github.com/icey9527/galaxyangel-re-dump)  
+  存放从原版可执行文件提取的 IDA 反编译伪代码索引，主仓库保持纯净的 Rust 代码与逆向规格文档。
