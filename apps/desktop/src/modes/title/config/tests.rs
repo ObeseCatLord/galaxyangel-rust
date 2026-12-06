@@ -174,10 +174,15 @@ fn every_volume_button_writes_the_documented_level() {
             "{row:?} 的静音格"
         );
         let mut s = GasSettings::default();
+        let prev_vol = row.volume(&s);
         m.apply(&mut s);
         assert!(row.is_muted(&s), "{row:?} 应当静音");
-        assert_eq!(row.volume(&s), MUTE_PLACEHOLDER, "静音写占位值 4700");
+        assert_eq!(row.volume(&s), prev_vol, "静音只切标志位，不覆盖原档位音量");
         assert!(m.is_selected(&s));
+        // 再次点击静音格：解除静音（`*a4 = (*a4 == 0)`），原档位音量仍在
+        m.apply(&mut s);
+        assert!(!row.is_muted(&s), "{row:?} 再点一次静音格应当解除静音");
+        assert_eq!(row.volume(&s), prev_vol);
 
         // 5 档
         for (i, level) in levels.iter().enumerate() {
@@ -409,6 +414,12 @@ fn volume_level_unlocks_the_mute_cell() {
     session.sync_button_locks(&mut mgr);
     assert_eq!(mgr.visual_for(24), ButtonVisual::Locked);
     assert_eq!(mgr.visual_for(29), ButtonVisual::Blocked);
+
+    // 再次点击静音格：解除静音，恢复 5 档音量按钮并重新锁定原档位 29
+    session.on_button(24);
+    session.sync_button_locks(&mut mgr);
+    assert_eq!(mgr.visual_for(24), ButtonVisual::Normal);
+    assert_eq!(mgr.visual_for(29), ButtonVisual::Locked);
 }
 
 /// 反复 sync 是**幂等**的（第二次不会因为「已经锁了」而失败成 Normal）。

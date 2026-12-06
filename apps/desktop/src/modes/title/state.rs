@@ -246,10 +246,18 @@ struct AlbumBar {
     bgm_fade_secs: f32,
     /// 正在淡出的上一首 BGM 曲目下标（`0..track_count`）。
     prev_bgm_index: Option<usize>,
+    /// 底栏 `pxscr00.rat` 入场完毕后才显示曲名与曲号（`18501` `IsShow` → `sub_409A50(0)`）。
+    bgm_revealed: bool,
+    /// BGM 曲名/曲号进退场 200ms 渐变计时。
+    bgm_reveal_secs: f32,
     /// 分类页翻页 200ms 交叉淡入淡出计时（`sub_4087B0` `SetEffect(..., 1/2, 200)`）。
     page_fade_secs: f32,
     /// 正在淡出的上一页 6 格 `(slot_idx, thumb_name)`。
     prev_page_thumbs: Vec<(usize, String)>,
+    /// 分类页 `.rat` 入场完毕后才显示缩略图与页码数字（`sub_407D10` `IsShow` → `sub_4087B0`）。
+    page_revealed: bool,
+    /// 分类页缩略图/页码进退场 200ms 渐变计时。
+    page_reveal_secs: f32,
 }
 
 /// 放大看图用的贴图（按资源名缓存，一生只 `upload` 一次）。
@@ -913,8 +921,12 @@ impl SceneState {
             page_thumbs: std::collections::BTreeMap::new(),
             bgm_fade_secs: 0.2,
             prev_bgm_index: None,
+            bgm_revealed: !self.play_anims,
+            bgm_reveal_secs: if self.play_anims { 0.0 } else { 0.2 },
             page_fade_secs: 0.2,
             prev_page_thumbs: Vec::new(),
+            page_revealed: !self.play_anims,
+            page_reveal_secs: if self.play_anims { 0.0 } else { 0.2 },
         });
     }
 
@@ -1334,6 +1346,27 @@ impl SceneState {
             if bar.page_fade_secs >= 0.2 {
                 bar.prev_page_thumbs.clear();
             }
+            if self.fading_out {
+                if self.pending.as_ref().is_some_and(|p| matches!(p, PendingJump::Pop(_))) {
+                    bar.bgm_reveal_secs = (bar.bgm_reveal_secs - dt.max(0.0)).max(0.0);
+                }
+                bar.page_reveal_secs = (bar.page_reveal_secs - dt.max(0.0)).max(0.0);
+            } else {
+                if !bar.bgm_revealed && bar.tick >= bar.rest_tick {
+                    bar.bgm_revealed = true;
+                    bar.bgm_reveal_secs = 0.0;
+                }
+                if bar.bgm_revealed {
+                    bar.bgm_reveal_secs = (bar.bgm_reveal_secs + dt.max(0.0)).min(0.2);
+                }
+                if !bar.page_revealed && self.tick >= self.rest_tick {
+                    bar.page_revealed = true;
+                    bar.page_reveal_secs = 0.0;
+                }
+                if bar.page_revealed {
+                    bar.page_reveal_secs = (bar.page_reveal_secs + dt.max(0.0)).min(0.2);
+                }
+            }
             bar.scene.advance_tan_anims(dt_ms);
             if self.fading_out
                 && super::album::is_album_scene(&self.scene.name)
@@ -1443,12 +1476,22 @@ impl SceneState {
                             self.loop_tick,
                             &self.scene.table,
                         );
-                        let page_in = if bar.prev_page_thumbs.is_empty() {
-                            255u8
+                        let page_reveal_alpha = if bar.page_revealed {
+                            ((bar.page_reveal_secs / 0.2).clamp(0.0, 1.0) * 255.0).round() as u8
                         } else {
-                            ((bar.page_fade_secs / 0.2).clamp(0.0, 1.0) * 255.0).round() as u8
+                            0
                         };
-                        let page_out = 255u8.saturating_sub(page_in);
+                        let page_in = if bar.prev_page_thumbs.is_empty() {
+                            page_reveal_alpha
+                        } else {
+                            let cross =
+                                ((bar.page_fade_secs / 0.2).clamp(0.0, 1.0) * 255.0).round() as u8;
+                            ((u16::from(cross) * u16::from(page_reveal_alpha)) / 255) as u8
+                        };
+                        let page_out = ((u16::from(255u8.saturating_sub(
+                            ((bar.page_fade_secs / 0.2).clamp(0.0, 1.0) * 255.0).round() as u8,
+                        )) * u16::from(page_reveal_alpha))
+                            / 255) as u8;
                         let mut push_thumb_slot = |slot_idx: usize, thumb_name: &str, mul_alpha: u8| {
                             if mul_alpha == 0 {
                                 return;
@@ -1491,7 +1534,7 @@ impl SceneState {
                                 push_thumb_slot(slot_idx, &entry.thumb, page_in);
                             }
                         }
-                        if bar.page_digits.len() == 10 && !self.fading_out && self.tick >= 12 {
+                        if bar.page_digits.len() == 10 && page_reveal_alpha > 0 {
                             let total = album
                                 .current_category()
                                 .map(|c| c.entries.len())
@@ -1510,6 +1553,7 @@ impl SceneState {
                                                 SpriteDraw {
                                                     size: Some((w as f32, h as f32)),
                                                     ..SpriteDraw::new(tex, x, y)
+                                                        .with_alpha(page_reveal_alpha)
                                                 },
                                             ));
                                         }
@@ -1521,21 +1565,33 @@ impl SceneState {
                             push_num(page_num, 386.0, 336.0);
                         }
                     }
-                    let bgm_in = if bar.prev_bgm_index.is_some() {
-                        ((bar.bgm_fade_secs / 0.2).clamp(0.0, 1.0) * 255.0).round() as u8
+                    let bgm_reveal_alpha = if bar.bgm_revealed {
+                        ((bar.bgm_reveal_secs / 0.2).clamp(0.0, 1.0) * 255.0).round() as u8
                     } else {
-                        255
+                        0
                     };
-                    let bgm_out = 255u8.saturating_sub(bgm_in);
+                    let bgm_in = if bar.prev_bgm_index.is_some() {
+                        let cross =
+                            ((bar.bgm_fade_secs / 0.2).clamp(0.0, 1.0) * 255.0).round() as u8;
+                        ((u16::from(cross) * u16::from(bgm_reveal_alpha)) / 255) as u8
+                    } else {
+                        bgm_reveal_alpha
+                    };
+                    let bgm_out = ((u16::from(255u8.saturating_sub(
+                        ((bar.bgm_fade_secs / 0.2).clamp(0.0, 1.0) * 255.0).round() as u8,
+                    )) * u16::from(bgm_reveal_alpha))
+                        / 255) as u8;
                     let mut push_bgm_visual = |idx: usize, alpha: u8| {
                         if alpha == 0 {
                             return;
                         }
+                        // `sub_409A50` (`0x409A50`): 曲名与曲号统一设优先级 `0xFFFF`，保证盖在底栏与遮罩之上。
+                        const BGM_TEXT_PRIO: u32 = 0xFFFF;
                         if let Some(track) = album.track(idx) {
-                            if let Some(&(tex, x, y, w, h, prio)) = bar.bgm_thumbs.get(&track.thumb) {
+                            if let Some(&(tex, x, y, w, h, _prio)) = bar.bgm_thumbs.get(&track.thumb) {
                                 let seq = items.len();
                                 items.push((
-                                    prio,
+                                    BGM_TEXT_PRIO,
                                     seq,
                                     SpriteDraw {
                                         size: Some((w as f32, h as f32)),
@@ -1547,11 +1603,11 @@ impl SceneState {
                         if bar.bgm_digits.len() == 10 {
                             let num = idx + 1;
                             if num >= 10 {
-                                let (t_tex, tw, th, tprio) = bar.bgm_digits[(num / 10) % 10];
-                                let (o_tex, ow, oh, oprio) = bar.bgm_digits[num % 10];
+                                let (t_tex, tw, th, _tprio) = bar.bgm_digits[(num / 10) % 10];
+                                let (o_tex, ow, oh, _oprio) = bar.bgm_digits[num % 10];
                                 let seq1 = items.len();
                                 items.push((
-                                    tprio,
+                                    BGM_TEXT_PRIO,
                                     seq1,
                                     SpriteDraw {
                                         size: Some((tw as f32, th as f32)),
@@ -1560,7 +1616,7 @@ impl SceneState {
                                 ));
                                 let seq2 = items.len();
                                 items.push((
-                                    oprio,
+                                    BGM_TEXT_PRIO,
                                     seq2,
                                     SpriteDraw {
                                         size: Some((ow as f32, oh as f32)),
@@ -1568,10 +1624,10 @@ impl SceneState {
                                     },
                                 ));
                             } else {
-                                let (tex, w, h, prio) = bar.bgm_digits[num];
+                                let (tex, w, h, _prio) = bar.bgm_digits[num];
                                 let seq = items.len();
                                 items.push((
-                                    prio,
+                                    BGM_TEXT_PRIO,
                                     seq,
                                     SpriteDraw {
                                         size: Some((w as f32, h as f32)),
@@ -2441,6 +2497,11 @@ impl SceneState {
                     pages.max(1),
                     album.current_rat()
                 );
+                if let Some(bar) = self.album_bar.as_mut() {
+                    bar.page_revealed = !self.play_anims;
+                    bar.page_reveal_secs = if self.play_anims { 0.0 } else { 0.2 };
+                    bar.prev_page_thumbs.clear();
+                }
                 self.pending = Some(PendingJump::Replace(name));
             }
             AlbumAction::ShowCg { asset_name } => {

@@ -275,10 +275,12 @@ impl ButtonMapping {
             Group::Option { slot, value } => slot.write(s, value),
             Group::Volume {
                 row,
-                action: VolumeAction::Mute { placeholder },
+                action: VolumeAction::Mute { .. },
             } => {
-                row.set_muted(s, true);
-                row.set_volume(s, placeholder);
+                // `sub_40D820` (`0x0040D820`): 静音按钮是开关（`*a4 = (*a4 == 0)`），
+                // 再次点击解除静音并恢复原档位音量（不覆盖 `volume_a/b/c`）。
+                let next_muted = !row.is_muted(s);
+                row.set_muted(s, next_muted);
             }
             Group::Volume {
                 row,
