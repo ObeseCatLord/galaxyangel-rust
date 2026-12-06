@@ -291,6 +291,36 @@ impl SlotTable {
         }
     }
 
+    /// 用 `SaveLoad.tbl` 的 `[SAVELOAD]` 段把非空槽的章节副标题（含 `★完成`）填上。
+    ///
+    /// 对应 `docs/52` §五：`summary_index = progress.unknown_18[1]` 作为整数键查
+    /// `SaveLoad.tbl:[SAVELOAD]:<id>`，原字节为 GBK，经 [`fmt_font::gbk::decode_script_text`]
+    /// 转成 UTF-8 写入 [`SlotMeta::summary`]。
+    pub(crate) fn fill_summaries_from_tbl(&mut self, tbl: &fmt_tbl::Iidx<'_>) {
+        for slot in self.slots.iter_mut().flatten() {
+            let Some(idx) = slot.summary_index else {
+                continue;
+            };
+            if let Some(raw) = tbl.get_by_id("SAVELOAD", idx) {
+                let (text, _) = fmt_font::gbk::decode_script_text(raw);
+                slot.summary = text;
+            }
+        }
+    }
+
+    /// 扫描目录并尝试从默认 `Assets` 中的 `SaveLoad.tbl` 补全章节副标题。
+    pub(crate) fn scan_dir_with_summaries(save_dir: &Path) -> Self {
+        let mut table = Self::scan_dir(save_dir);
+        if let Ok(assets) = crate::assets_source::Assets::open_default() {
+            if let Ok(bytes) = assets.read_path("SaveLoad.tbl") {
+                if let Ok(tbl) = fmt_tbl::Iidx::parse(&bytes) {
+                    table.fill_summaries_from_tbl(&tbl);
+                }
+            }
+        }
+        table
+    }
+
     /// 扫描时用的目录。
     ///
     /// 生产路径的日志用的是 `self.save_directory()`（扫描之前就知道那条路径），

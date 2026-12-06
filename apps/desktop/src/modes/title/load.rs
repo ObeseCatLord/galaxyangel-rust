@@ -25,13 +25,11 @@ use rt_rat_scene::{collect_textures, variant_name, TextureTable};
 
 use crate::assets_source::Assets;
 
-/// 不是贴图的扩展名：它们是**特效参数**，`fmt-image` 解不出来。
+/// 不是贴图的扩展名：`.prm` 是**特效参数**，`fmt-image` 解不出来。
 ///
-/// `fmt_rat::Object::extension` 与 `TextureTable::unknown_size_count` 的文档都记着
-/// 这件事（`.prm` 30 个名字、`.tan` 2 个）。这里只是把「预期会失败」的名单列出来，
-/// 让诊断输出能写「本来就不是贴图」而不是一句解码错误 —— **不试图去修它**：
 /// 给它们填 0 面积，`plan_frame` 会把对应四边形标成 `visible == false`。
-pub(super) const NON_TEXTURE_EXTENSIONS: [&str; 2] = ["prm", "tan"];
+/// （`.tan` 是动画贴图容器，`0x40` 偏移处内嵌首帧 `T32 `/`TBM `，由 [`decode_one`] 解码。）
+pub(super) const NON_TEXTURE_EXTENSIONS: [&str; 1] = ["prm"];
 
 /// 按钮四态变体要额外尝试的后缀（顺序 = `docs/97` §1.1 的 `Focus` / `Locked` / `Blocked`）。
 ///
@@ -156,9 +154,21 @@ fn decode_one(
         .read_path(name)
         .map_err(|e| format!("容器里找不到它（{e}）"))?;
 
-    let header = fmt_image::Header::parse(&bytes).map_err(|e| format!("头解析失败：{e}"))?;
-    let surface = fmt_image::Surface::decode(&bytes).map_err(|e| format!("像素解码失败：{e}"))?;
-    Ok(Some((header.width, header.height, header.priority, surface)))
+    let (img_slice, tan_prio) = if ext == "tan" {
+        if bytes.len() > 0x40 && &bytes[0..4] == b"TAN " {
+            let prio = u32::from_le_bytes([bytes[0x14], bytes[0x15], bytes[0x16], bytes[0x17]]);
+            (&bytes[0x40..], Some(prio))
+        } else {
+            return Ok(None);
+        }
+    } else {
+        (bytes.as_slice(), None)
+    };
+
+    let header = fmt_image::Header::parse(img_slice).map_err(|e| format!("头解析失败：{e}"))?;
+    let surface = fmt_image::Surface::decode(img_slice).map_err(|e| format!("像素解码失败：{e}"))?;
+    let priority = tan_prio.unwrap_or(header.priority);
+    Ok(Some((header.width, header.height, priority, surface)))
 }
 
 /// 「容器里读出来 + 解码」→「上传到 GPU」两半。
@@ -181,6 +191,21 @@ fn load_one(
     // 「贴图宽高 × stretch%」，填错了位置就全错（而且错得很像「图片没对齐」）
     let id = renderer.upload(&surface);
     Ok(Some((width, height, priority, id)))
+}
+
+/// 从容器读一张 `.t32`/`.tbm` 贴图并上传到 GPU，返回 `(tex, w, h, priority, origin_x, origin_y)`。
+pub(super) fn load_t32_with_header(
+    assets: &Assets,
+    renderer: &mut Renderer,
+    name: &str,
+) -> Option<(TextureId, u32, u32, u32, i32, i32)> {
+    let bytes = assets.read_path(name).ok()?;
+    let header = fmt_image::Header::parse(&bytes).ok()?;
+    let surface = fmt_image::Surface::decode(&bytes).ok()?;
+    let ox = i32::from_le_bytes([bytes[0x0C], bytes[0x0D], bytes[0x0E], bytes[0x0F]]);
+    let oy = i32::from_le_bytes([bytes[0x10], bytes[0x11], bytes[0x12], bytes[0x13]]);
+    let id = renderer.upload(&surface);
+    Some((id, header.width, header.height, header.priority, ox, oy))
 }
 
 /// 把一批按钮变体贴图也上传进场景。
@@ -408,10 +433,10 @@ mod tests {
         assert!(variant_names_for("ptbtn00").is_empty());
     }
 
-    /// `.prm` / `.tan` 仍然被判为非贴图（原有断言的回归保护）。
+    /// `.prm` 仍然被判为非贴图（原有断言的回归保护）。
     #[test]
-    fn prm_and_tan_stay_non_textures() {
-        for name in ["pteff01.prm", "pteef02.prm", "x.tan", "PTEFF01.PRM"] {
+    fn prm_stays_non_texture() {
+        for name in ["pteff01.prm", "pteef02.prm", "PTEFF01.PRM"] {
             let ext = name
                 .rsplit_once('.')
                 .map(|(_, e)| e.to_ascii_lowercase())

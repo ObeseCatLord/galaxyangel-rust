@@ -311,7 +311,6 @@ impl AlbumState {
     }
 
     /// 当前 BGM 曲目下标。
-    #[cfg(test)]
     pub(crate) fn bgm_index(&self) -> usize {
         self.bgm_index
     }
@@ -329,7 +328,6 @@ impl AlbumState {
     }
 
     /// 当前曲目（没有曲目时 `None`）。
-    #[cfg(test)]
     pub(crate) fn current_track(&self) -> Option<&super::table::AlbumBgmTrack> {
         self.table.track(self.bgm_index)
     }

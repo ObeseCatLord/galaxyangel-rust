@@ -213,6 +213,10 @@ struct AlbumBar {
     buttons: RatButtonManager,
     /// 需要叠画在底部栏之上的遮罩层（`pxscr01.rat`；读不到时为 `None`）
     mask: Option<LoadedScene>,
+    /// BGM 曲号数字贴图（`pxnum20.t32..pxnum29.t32`：`(tex, w, h, prio)`）
+    bgm_digits: Vec<(TextureId, u32, u32, u32)>,
+    /// BGM 曲名贴图缓存（`THUMB` 贴图名 → `(tex, x, y, w, h, prio)`）
+    bgm_thumbs: std::collections::BTreeMap<String, (TextureId, i32, i32, u32, u32, u32)>,
 }
 
 /// 放大看图用的贴图（按资源名缓存，一生只 `upload` 一次）。
@@ -659,7 +663,7 @@ impl SceneState {
         // ---- SAVELOAD：扫描 11 槽 + 同步空槽禁用 / 最新槽锁定 ----
         if let Some(mode) = SaveLoadMode::from_scene_name(&self.scene.name) {
             let dir = self.save_directory();
-            let table = SlotTable::scan_dir(&dir);
+            let table = SlotTable::scan_dir_with_summaries(&dir);
             println!(
                 "  [SAVELOAD] {:?} 模式扫描 {}：{} 个非空槽",
                 mode,
@@ -757,6 +761,7 @@ impl SceneState {
         self.gpu_prepared = true;
         if super::album::is_album_scene(&self.scene.name) {
             self.prepare_album_bar(renderer);
+            self.prepare_album_bgm_thumb(renderer);
             self.prepare_album_zoom(renderer);
         }
         if SaveLoadMode::from_scene_name(&self.scene.name).is_some() && self.slot_text.is_none() {
@@ -805,6 +810,16 @@ impl SceneState {
                 }
             }
         };
+        let bgm_digits = match crate::assets_source::Assets::open_default() {
+            Ok(assets) => (0..10)
+                .filter_map(|d| {
+                    let name = format!("pxnum2{d}.t32");
+                    super::load::load_t32_with_header(&assets, renderer, &name)
+                        .map(|(tex, w, h, prio, _ox, _oy)| (tex, w, h, prio))
+                })
+                .collect(),
+            Err(_) => Vec::new(),
+        };
         println!(
             "  [ALBUM] 底部栏 {base}（{} 个按钮{}）",
             buttons.num_buttons(),
@@ -814,7 +829,37 @@ impl SceneState {
             scene,
             buttons,
             mask,
+            bgm_digits,
+            bgm_thumbs: std::collections::BTreeMap::new(),
         });
+    }
+
+    /// 懒加载当前 BGM 曲目的 `THUMB` 曲名贴图（如 `pxmn01.t32`），按贴图名缓存。
+    fn prepare_album_bgm_thumb(&mut self, renderer: &mut Renderer) {
+        let Some(thumb_name) = self
+            .album
+            .as_ref()
+            .and_then(|a| a.current_track())
+            .map(|t| t.thumb.clone())
+        else {
+            return;
+        };
+        if thumb_name.is_empty() {
+            return;
+        }
+        let Some(bar) = self.album_bar.as_mut() else {
+            return;
+        };
+        if bar.bgm_thumbs.contains_key(&thumb_name) {
+            return;
+        }
+        if let Ok(assets) = crate::assets_source::Assets::open_default() {
+            if let Some((tex, w, h, prio, ox, oy)) =
+                super::load::load_t32_with_header(&assets, renderer, &thumb_name)
+            {
+                bar.bgm_thumbs.insert(thumb_name, (tex, ox, oy, w, h, prio));
+            }
+        }
     }
 
     /// 当前视图是否需要底部栏（放大看图时隐藏，`0x7400(4)`）。
@@ -882,7 +927,7 @@ impl SceneState {
         // 表还没扫过就现扫一遍（独立预览 `--scene pfscr00.rat` 的直接进场景路径
         // 会在 `enter_submode` 里扫好；这里兜的是测试手工造状态的路径）。
         if self.slots.is_none() {
-            self.slots = Some(SlotTable::scan_dir(&self.save_directory()));
+            self.slots = Some(SlotTable::scan_dir_with_summaries(&self.save_directory()));
         }
         let table = self.slots.clone().unwrap_or_else(SlotTable::empty);
         match open_system_font() {
@@ -1182,6 +1227,57 @@ impl SceneState {
         if self.album_bar_visible() {
             if let Some(bar) = self.album_bar.as_ref() {
                 push_scene_sprites(&mut items, &bar.scene, &bar.buttons, self.tick);
+                if let Some(album) = self.album.as_ref() {
+                    if let Some(track) = album.current_track() {
+                        if let Some(&(tex, x, y, w, h, prio)) = bar.bgm_thumbs.get(&track.thumb) {
+                            let seq = items.len();
+                            items.push((
+                                prio,
+                                seq,
+                                SpriteDraw {
+                                    size: Some((w as f32, h as f32)),
+                                    ..SpriteDraw::new(tex, x as f32, y as f32)
+                                },
+                            ));
+                        }
+                    }
+                    if bar.bgm_digits.len() == 10 {
+                        let num = album.bgm_index() + 1;
+                        if num >= 10 {
+                            let (t_tex, tw, th, tprio) = bar.bgm_digits[(num / 10) % 10];
+                            let (o_tex, ow, oh, oprio) = bar.bgm_digits[num % 10];
+                            let seq1 = items.len();
+                            items.push((
+                                tprio,
+                                seq1,
+                                SpriteDraw {
+                                    size: Some((tw as f32, th as f32)),
+                                    ..SpriteDraw::new(t_tex, 36.0, 392.0)
+                                },
+                            ));
+                            let seq2 = items.len();
+                            items.push((
+                                oprio,
+                                seq2,
+                                SpriteDraw {
+                                    size: Some((ow as f32, oh as f32)),
+                                    ..SpriteDraw::new(o_tex, 50.0, 392.0)
+                                },
+                            ));
+                        } else {
+                            let (tex, w, h, prio) = bar.bgm_digits[num];
+                            let seq = items.len();
+                            items.push((
+                                prio,
+                                seq,
+                                SpriteDraw {
+                                    size: Some((w as f32, h as f32)),
+                                    ..SpriteDraw::new(tex, 43.0, 392.0)
+                                },
+                            ));
+                        }
+                    }
+                }
                 if let Some(mask) = bar.mask.as_ref() {
                     let idle_mask_mgr = RatButtonManager::from_rat_filtered(&mask.rat, |_| false);
                     push_scene_sprites(&mut items, mask, &idle_mask_mgr, self.tick);
@@ -2058,6 +2154,7 @@ impl SceneState {
                 for why in player.diagnostics() {
                     eprintln!("  [ALBUM] {why}");
                 }
+                self.gpu_prepared = false;
             }
             AlbumBgmEvent::Pause => {
                 // 播放器只有「停」与「起播」两个动作（`play_with_stop` 不支持暂停），

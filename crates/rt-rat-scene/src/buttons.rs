@@ -235,14 +235,14 @@ pub fn button_variant_name(base_name: &str, visual: ButtonVisual) -> String {
     }
 }
 
-/// 按「**Blocked > Locked > Focus > Normal**」优先级选择按钮当前该显示哪一态贴图。
+/// 按「**Blocked > Focus > Locked > Normal**」优先级选择按钮当前该显示哪一态贴图。
 ///
-/// 这是第 1 层 A 的显示判据（`docs/97` §1 的状态位语义 + 本层任务书给定的优先级）：
-/// 禁用是硬状态（`EnableRatButton(..., 0)` 连焦点都清掉，见 [`RatButtonManager::enable_button`]），
-/// 所以先判；锁定其次；最后才是悬停焦点。
+/// 与 [`select_button_visual`] 及 `Iks2DGrp.dll`（`SetFocus` `0x62093A70` /
+/// `KillFocus` `0x62093AE0` / `OnMouseMove` `0x62093E10`）完全一致：
+/// - **禁用时（`enabled == false`）**：`Blocked` → `Locked`（若已锁定）→ `Normal`；
+/// - **启用时（`enabled == true`）**：`Focus`（`%sf`）→ `Locked`（`%sl`）→ `Normal`。
 ///
-/// 缺图时逐级回退（`OpenGObj` 返回 `NULL` 时原版也走回退，见 `docs/97` §1.3(3)）：
-/// 没有 `%sb` → 回退 `%sl` → 回退常态。
+/// 缺图时逐级回退（`OpenGObj` 返回 `NULL` 时原版也走回退，见 `docs/97` §1.3(3)）。
 pub const fn priority_visual(
     enabled: bool,
     focused: bool,
@@ -258,11 +258,11 @@ pub const fn priority_visual(
         }
         return ButtonVisual::Normal;
     }
-    if locked && avail.lock {
-        return ButtonVisual::Locked;
-    }
     if focused && avail.focus {
         return ButtonVisual::Focus;
+    }
+    if locked && avail.lock {
+        return ButtonVisual::Locked;
     }
     ButtonVisual::Normal
 }
@@ -1267,9 +1267,9 @@ mod tests {
         assert_eq!(mgr.on_mouse_move(&plan, &rat, 500.0, 400.0, false), None);
         assert_eq!(mgr.visual_for(1), ButtonVisual::Locked);
 
-        // Locked + 悬停 → 按本任务的优先级 Locked > Focus
+        // Locked + 悬停 → 启用时 Focus 优先于 Locked（SetFocus @ 0x62093A70 直接切 %sf）
         assert_eq!(mgr.on_mouse_move(&plan, &rat, 15.0, 15.0, false), Some(1));
-        assert_eq!(mgr.visual_for(1), ButtonVisual::Locked);
+        assert_eq!(mgr.visual_for(1), ButtonVisual::Focus);
 
         // Locked → Blocked（禁用）
         assert!(mgr.enable_button(1, false));
@@ -1315,20 +1315,10 @@ mod tests {
                     ] {
                         let event = select_button_visual(enabled, focused, locked, avail);
                         let render = priority_visual(enabled, focused, locked, avail);
-                        if enabled && focused && locked && avail.lock {
-                            // 已知且**有意**的分岐：事件侧保持 `%sf`（`0x620930CF`
-                            // `test al, 0x02 / jne` 不做切图），渲染侧按本任务的
-                            // Blocked > Locked > Focus 排序。标题场景永不锁定，
-                            // 所以两者不影响画面；将来接线 LockRatButton 时
-                            // 必须回到这里对齐（而不只是改一处）。
-                            assert_eq!(event, ButtonVisual::Focus);
-                            assert_eq!(render, ButtonVisual::Locked);
-                        } else {
-                            assert_eq!(
-                                event, render,
-                                "enabled={enabled} focused={focused} locked={locked}"
-                            );
-                        }
+                        assert_eq!(
+                            event, render,
+                            "enabled={enabled} focused={focused} locked={locked}"
+                        );
                     }
                 }
             }

@@ -10,9 +10,9 @@ description: >-
 
 ## 1. 无头逆向工具链（全部无需人工点击 GUI）
 
-1. **反汇编与 PE 校验（证据底线）**：
+1. **反汇编与 PE 校验（证据底线 & 查表提效）**：
    - `python tools/disasm.py <VA> -n <count>`（基于 `pefile` + `capstone`，直接反汇编 `D:\ga\{GA_chs.exe, Iks2DGrp.dll, IksApp.dll, IksBase.dll, IksSnd.dll}`）。
-   - 全量伪 C 索引：`target/ida_pseudo/*.c` + `*.index.json` + `docs/96-全二进制函数总地图.md`（仅作线索，**必须以汇编/机器码核实为最终证据**）。
+   - **禁止整本通读大 `.c` 文件**：全量伪 C 文件（`target/ida_pseudo/*.c`）达 3–4MB，必须先查 `*.index.json`、`docs/96-全二进制函数总地图.md` 或 `Select-String` 定位目标函数行号，再 `read_file(StartLine, EndLine)` 仅看 50–150 行；已核实的函数名/结构体偏移建议同步回写符号表，避免重复识别 `sub_xxxx`。
    - 需要批量自动分析结构体/交叉引用时，直接调用无头 IDA 9.1：`D:\idapro91\idat.exe -A -S"<script.py>" <binary>`。
 2. **资源与 `.rat` 结构无头探测**：
    - `python tools/probe_rat.py --name <xxx.rat>`：直接打印 `.rat` 头（`fps / frame / fade_in / fade_out / priority`）与全部对象关键帧。
@@ -30,10 +30,13 @@ description: >-
 2. **动画与定格必须遵循 `.rat` 时间轴（`fade_in` / 静止 / `SetEffect` 退场）**
    - **禁止**用拍脑袋的启发式（如随便挑某帧）破坏真实 `fade_in` / `fade_out` 关键帧位置。
    - 当有多个 `.rat` 同屏时，每个 `.rat` 必须使用各自正确的 tick（如各自的 `fade_in` 结束帧或独立的动画播放器）。
-3. **禁止用“合成假数据单测通过”代替真实画面验收**
-   - 任何涉及界面/绘制/动画的改动，**必须**用 release 二进制设置 `GA_SHOT_DIR` 真开窗输出 GPU 回读 PNG，并用 `read_file` 逐张目视检查：
-     - 按钮数量、位置、文字、高亮态（`%sf`/`%sl`/`%sb`）是否齐全且无遮挡；
-     - 无黑边、无错位、无截断残影。
+3. **禁止用“合成假数据单测通过”代替真实画面验收，且严禁留下“先这样写、以后再对齐”的刻意分歧**
+   - 任何涉及界面/绘制/动画的改动，**必须**用 release 二进制设置 `GA_SHOT_DIR` 真开窗输出 GPU 回读 PNG，并用 `read_file` 逐张对照原版截图目视检查以下 4 项（缺一不可）：
+     1. **文本与数据完整性**：存档槽章节副标题/`★完成`、相册 BGM 曲号/曲名贴图、页码等是否真实接入（禁止留空或“等之后接线”）；
+     2. **全扩展名控件齐全**：含 `.t32`/`.tbm` 与 `.tan`（如播放/暂停键）在内的全部按钮是否可见；
+     3. **四态与变色一致性**：`Focus > Locked > Normal`（启用态）与 `Blocked > Locked > Normal`（禁用态）的悬停（`%sf`）、锁定（`%sl`）、禁用（`%sb`）贴图及颜色是否与原版一致；
+     4. **叠加层与背景关系**：底部栏、遮罩、确认弹窗等是否正确叠加在父场景或目标层之上，无黑边、无错位、无遮挡。
+   - 禁止在基础层留下与逆向证据相反的逻辑并用“以后再改”测试豁免（如曾导致设置界面 `%sl`/`%sf` 冲突的 `Locked > Focus` 历史遗留）；发现与汇编不符必须当场对齐。
 
 ---
 
