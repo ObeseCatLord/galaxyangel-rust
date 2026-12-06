@@ -309,14 +309,14 @@ pub const BEHAVIORS: &[Behavior] = &[
     // 二、窗口事件 → InputEvent（`crates/rt-gfx/src/window.rs`）
     // =====================================================================
     Behavior {
-        location: "crates/rt-gfx/src/window.rs:1291",
+        location: "crates/rt-gfx/src/window.rs:1301",
         what: "F11 → 切换全屏",
         evidence: Evidence::Unverified {
             reason: "docs/31 的「原版不认的键」表（182-184 行）把 F1~F12 列为「无证据」，而 window.rs:749-751 自己也承认「原版根本没有全屏键」。这是移植侧加的便利功能，属于 docs/01 的 C 类（表现层），但没有把差异写进任何文档。",
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/window.rs:1308",
+        location: "crates/rt-gfx/src/window.rs:1318",
         what: "Esc 的去向判定：`semantic == Cancel` 且物理键是 Escape 且 `exit_on_escape`",
         // 这条是窗口层的**分叉点**：满足就走 Quit（见下一条），不满足就把
         // Cancel 原样交给模式层（ADV 的四级级联在 `adv/mod.rs:1373`）。
@@ -326,21 +326,21 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/window.rs:1310",
+        location: "crates/rt-gfx/src/window.rs:1320",
         what: "Esc 且 `exit_on_escape` 为真 → 再发一个 InputEvent::Quit",
         evidence: Evidence::Unverified {
             reason: "docs/31:371 只确认「Esc = 退出游戏」在标题/根菜单那一层成立，同一份文档 584-585 行又明确写「根层 sub_412290 之后做什么没继续跟」。exit_on_escape 默认 true 意味着没显式关掉它的模式一律 Esc=退出，这个默认值没有逐模式证据。",
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/window.rs:1309",
+        location: "crates/rt-gfx/src/window.rs:1319",
         what: "上面那条退出的键位限定：只认物理 Escape，不认右键",
         evidence: Evidence::Unverified {
             reason: "把「退出」限定在物理 Escape 上是移植侧的决定，目的是不让右键（参考 Cancel 语义）也触发退出。原版这一层在根菜单之后是什么，docs/31:584-585 明说没跟完，所以这个限定的边界没有文档依据。",
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/window.rs:1312",
+        location: "crates/rt-gfx/src/window.rs:1322",
         what: "发出 InputEvent::Quit 并请求退出事件循环",
         evidence: Evidence::Unverified {
             reason: "Quit 这个事件的产生条件全部依赖 exit_on_escape 的默认值，而该默认值本身缺乏逐模式证据（见同文件 1034 行那条）。原版「退出进程」的确切触发点没有被逆向出来，docs/31:584-585 是明确的自认缺口。",
@@ -350,14 +350,14 @@ pub const BEHAVIORS: &[Behavior] = &[
         // `ControlFlow::Poll` → `Wait` 之后必须补的：静止时没人请求重绘，
         // 窗口被盖住再露出来会保持空白。这条是**渲染正确性**，
         // 不是玩家输入，登记它是为了让扫描器有对应条目。
-        location: "crates/rt-gfx/src/window.rs:1415",
+        location: "crates/rt-gfx/src/window.rs:1425",
         what: "窗口从被遮挡恢复（`Occluded(false)`）→ 请求重绘，避免空白",
         evidence: Evidence::Unverified {
             reason: "这是把事件循环从 Poll 改成 Wait 之后**必须补回来**的一条，属于移植侧的窗口管理，原版是 SDK 内部固定帧率循环、没有对应概念。它没有也不可能有逆向证据，登记它只是让扫描器有台账条目、让重绘路径被显式记录。",
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/window.rs:1342",
+        location: "crates/rt-gfx/src/window.rs:1352",
         what: "点窗口关闭按钮 → 走退出路径",
         evidence: Evidence::MachineCode {
             doc: "42-对白推进语义.md",
@@ -366,7 +366,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/window.rs:1344",
+        location: "crates/rt-gfx/src/window.rs:1354",
         what: "关窗 → InputEvent::Quit（代码注释称这是唯一的无条件退出路径）",
         evidence: Evidence::MachineCode {
             doc: "42-对白推进语义.md",
@@ -375,7 +375,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/window.rs:1348",
+        location: "crates/rt-gfx/src/window.rs:1358",
         what: "WindowEvent::KeyboardInput → 交给 `key_to_input` 翻译",
         evidence: Evidence::MachineCode {
             doc: "39-Iks基础层核对.md",
@@ -384,7 +384,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/window.rs:1358",
+        location: "crates/rt-gfx/src/window.rs:1368",
         what: "WindowEvent::CursorMoved → 计算视口内坐标并入帧内移动合并器",
         evidence: Evidence::MachineCode {
             doc: "39-Iks基础层核对.md",
@@ -393,7 +393,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/window.rs:1021",
+        location: "crates/rt-gfx/src/window.rs:1031",
         what: "光标在视口内（经帧内合并去重）→ InputEvent::PointerMove{x,y}（黑边上不发）",
         evidence: Evidence::MachineCode {
             doc: "39-Iks基础层核对.md",
@@ -402,14 +402,14 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/window.rs:1372",
+        location: "crates/rt-gfx/src/window.rs:1382",
         what: "WindowEvent::CursorLeft → 清掉光标缓存坐标",
         evidence: Evidence::Unverified {
             reason: "清缓存是为了让「窗口刚建好就点」不发出假坐标 (0,0)，属于移植侧的防御性处理。原版里鼠标离开客户区的行为（是否有 WM_MOUSELEAVE 追踪）没有逆向过，docs/39 的虚表表也没有对应槽位。",
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/window.rs:1378",
+        location: "crates/rt-gfx/src/window.rs:1388",
         what: "WindowEvent::MouseInput → 交给 `button_to_input` 翻译",
         evidence: Evidence::MachineCode {
             doc: "39-Iks基础层核对.md",
@@ -418,7 +418,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/window.rs:1386",
+        location: "crates/rt-gfx/src/window.rs:1396",
         what: "WindowEvent::MouseWheel → 折算成行数",
         // 注意：这里与 `docs/31:181` 直接冲突。`docs/39` §8.1 说 doc31 的
         // 「不认滚轮」是**双重错误**，并给出真函数 `0x004048A0`。
@@ -430,7 +430,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/window.rs:1391",
+        location: "crates/rt-gfx/src/window.rs:1401",
         what: "滚动增量非零 → InputEvent::Wheel{delta}",
         evidence: Evidence::MachineCode {
             doc: "39-Iks基础层核对.md",
@@ -439,14 +439,14 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/window.rs:1395",
+        location: "crates/rt-gfx/src/window.rs:1405",
         what: "窗口尺寸变化 → 重算视口（等比缩放 + 黑边）",
         evidence: Evidence::Unverified {
             reason: "等比缩放与黑边策略是移植侧选的呈现方案。docs/01 把这类归到 C 类（表现层，允许现代化但必须记录差异），而仓库里没有任何文档写下「我们选择了等比缩放 + 黑边」这个决定及其与原版的差异。",
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/window.rs:1421",
+        location: "crates/rt-gfx/src/window.rs:1431",
         what: "重绘请求 → 走渲染（不是玩家输入，但在窗口事件表里）",
         evidence: Evidence::Unverified {
             reason: "重绘节流完全由 winit 的 RedrawRequested 驱动，原版是 SDK 内部的消息循环加固定帧率，两者机制不同，无法逐条对照。这里登记是让扫描器有对应条目，不代表需要逆向。",
@@ -462,7 +462,7 @@ pub const BEHAVIORS: &[Behavior] = &[
     // 证据：`docs/75` §0/§1（`0x423DCE push 0x320` = 800ms、`0x425F77 push 0x14` = 20ms）。
     // =====================================================================
     Behavior {
-        location: "crates/rt-gfx/src/window.rs:517",
+        location: "crates/rt-gfx/src/window.rs:527",
         what: "长按连翻：`RepeatKey::PageUp` → 每次触发补发一个 InputEvent::BacklogPrev（上一条）",
         evidence: Evidence::MachineCode {
             doc: "75-按键重复定时器.md",
@@ -471,7 +471,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/window.rs:518",
+        location: "crates/rt-gfx/src/window.rs:528",
         what: "长按连翻：`RepeatKey::PageDown` → 每次触发补发一个 InputEvent::BacklogNext（下一条）",
         evidence: Evidence::MachineCode {
             doc: "75-按键重复定时器.md",
@@ -480,7 +480,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/window.rs:534",
+        location: "crates/rt-gfx/src/window.rs:544",
         what: "只有物理 PageUp 会被喂给重复调度器（方向键**不**连发）",
         evidence: Evidence::MachineCode {
             doc: "75-按键重复定时器.md",
@@ -489,7 +489,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/window.rs:535",
+        location: "crates/rt-gfx/src/window.rs:545",
         what: "只有物理 PageDown 会被喂给重复调度器（方向键**不**连发）",
         evidence: Evidence::MachineCode {
             doc: "75-按键重复定时器.md",
@@ -498,7 +498,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/window.rs:1352",
+        location: "crates/rt-gfx/src/window.rs:1362",
         what: "窗口失焦（`Focused(false)`）→ 显式断掉按键重复链",
         // 原版靠「KEYUP 一定会来」断链；winit 不保证失焦时还收得到 KEYUP，
         // 所以这里必须显式断，否则切出去再回来会持续自动翻页。
