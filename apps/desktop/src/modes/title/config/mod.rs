@@ -1,1 +1,107 @@
-//! `CONFIG` 设置子模块（`poscr01..04.rat` + `GAS1`，待 `feat/layer2-dialog-config` 分支填充）。
+//! `CONFIG` 设置子模块：`poscr01..04.rat` 的 33 个按钮 → `GAS1` 设置块 + 真实读写盘。
+//!
+//! 依据：`docs/97-2D界面虚表与音效高亮逆向.md` §3（`CONFIG` 完整虚表、33 个按钮 ID
+//! 映射、`GAS1` 144 字节读写）+ `docs/35` §3.6（互斥组值表）+ `docs/52`（`GAS1` 格式）。
+//!
+//! ```text
+//! poscr01.rat  ┌ 游戏设置   10..=12  文字播放速度（三档）
+//! (TEX32)      │            13..=15  自动点击速度（三档）
+//!              │            16..=17  画面特效（两档）
+//!              ├ 画面设置   18..=19  纹理位深（16 / 32）
+//!              │            20..=22  3D 精细度（三档）
+//!              ├ 音量设置   24..=29  BGM   静音 + 5 档
+//!              │            30..=35  VOICE 静音 + 5 档
+//!              │            36..=41  SE    静音 + 5 档
+//!              └            42 确定 / 43 取消
+//!                           （23 在 .rat 里不存在）
+//! ```
+//!
+//! # 文件分工
+//!
+//! | 文件 | 职责 | 依赖 |
+//! |---|---|---|
+//! | `mapping.rs` | 33 个按钮 → 设置块字段的**唯一**映射表 + 「是否选中」判据 | 纯数据 |
+//! | `gas1_io.rs` | `Z0 + GAS1` 真实读写（原子写盘） | `fmt-save` |
+//! | `state.rs` | 编辑会话（备份 / 镜像 / 确定 / 取消 / 锁定态同步） | `mapping` + `rt-rat-scene` |
+//! | `preview.rs` | 三路试听（非阻塞流式，无设备静默降级） | `crate::audio` |
+//! | `tests.rs` | 上面的全部单元测试 | — |
+//!
+//! # 四张 `.rat` 变体
+//!
+//! `config.tbl` 的 `TEX32` 段有 4 条（`docs/97` §3.1）：
+//!
+//! | 键 | 文件 | 何时用 |
+//! |---|---|---|
+//! | `CONFIG` | `poscr01.rat` | 正常 |
+//! | `DISABLE_V` | `poscr02.rat` | 禁用语音项 |
+//! | `DISABLE_A` | `poscr03.rat` | 游戏内受限项 |
+//! | `DISABLE_AV` | `poscr04.rat` | 双禁用 |
+//!
+//! `docs/35` §3.3.5 的结论是：决定走哪条的分支条件是 `VOICE` 试听样本能否加载，
+//! 而在本构建里可达的只有 `CONFIG`（`poscr01`）。所以本模块只提供
+//! [`is_config_scene`] 做**识别**，不实现「该用哪个变体」的判据 ——
+//! 那需要试听样本的加载结果，属于接线层的事，编一个判据只会误导。
+//!
+//! # 本模块不负责
+//!
+//! * 读 `config.tbl` / 上传贴图 / 画按钮（`title::load` / `rt-rat-scene` / `rt-gfx`）
+//! * 淡入淡出与 `0x4845` 消息（`title::state`）
+//! * `GameData+0x00..+0x34` 的内存镜像（那是运行期全局，本模块只管 `GAS1` 文件那一份）
+//
+// 待 Layer 2 集成接线：`title/mod.rs` 与 `title/state.rs` 还没有调用本模块，
+// 接线时把这些标注连同 `dead_code` 一起删掉。
+#![allow(
+    dead_code,
+    reason = "待 Layer 2 集成接线：title/state.rs 尚未调用本模块，接线后移除该标注"
+)]
+
+pub(crate) mod gas1_io;
+pub(crate) mod mapping;
+pub(crate) mod preview;
+pub(crate) mod state;
+
+#[cfg(test)]
+mod tests;
+
+/// `config.tbl` `TEX32` 段的 4 个键 → `.rat`（`docs/97` §3.1，**顺序即原表顺序**）。
+///
+/// 前两列是数据；第三列是「这张图在设计上禁用了什么」，来自键名本身
+/// （`DISABLE_V` = 禁语音、`DISABLE_A` = 禁受限项），**不是**从代码推出来的。
+const CONFIG_VARIANTS: [(&str, &str, Option<&str>); 4] = [
+    ("CONFIG", "poscr01.rat", None),
+    ("DISABLE_V", "poscr02.rat", Some("voice")),
+    ("DISABLE_A", "poscr03.rat", Some("restricted")),
+    ("DISABLE_AV", "poscr04.rat", Some("voice+restricted")),
+];
+
+/// 四张 `CONFIG` 变体的文件名（`poscr01..04.rat`）。
+pub(crate) fn variant_rat_names() -> [&'static str; 4] {
+    [
+        CONFIG_VARIANTS[0].1,
+        CONFIG_VARIANTS[1].1,
+        CONFIG_VARIANTS[2].1,
+        CONFIG_VARIANTS[3].1,
+    ]
+}
+
+/// 这个 `.rat` 名是不是 `CONFIG` 界面（`poscr01..04.rat`，**大小写不敏感**）。
+///
+/// 接受三种形态（与 `dialog::DialogKind::from_rat_name` 同一套宽容度）：
+/// `poscr01.rat` / `POSCR01.RAT` / `dat\gadat032.pak+poscr01.rat`。
+///
+/// 只认这四张：`poscr` 后面还有别的号（`poscr00`？）都不该被当成设置界面 ——
+/// 认错的后果是把别的界面当成设置来画。
+pub(crate) fn is_config_scene(name: &str) -> bool {
+    let leaf = super::dialog::rat_leaf(name);
+    CONFIG_VARIANTS
+        .iter()
+        .any(|(_, rat, _)| rat.eq_ignore_ascii_case(leaf))
+}
+
+/// 某个键对应的 `.rat`（诊断/测试用；未知键返回 `None`）。
+pub(crate) fn rat_for_key(key: &str) -> Option<&'static str> {
+    CONFIG_VARIANTS
+        .iter()
+        .find(|(k, _, _)| k.eq_ignore_ascii_case(key))
+        .map(|(_, rat, _)| *rat)
+}
