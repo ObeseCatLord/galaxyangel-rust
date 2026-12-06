@@ -35,6 +35,40 @@ pub(super) const NON_TEXTURE_EXTENSIONS: [&str; 0] = [];
 /// （[`variant_name`]），多一层映射只会多一处能写错的地方。
 pub(super) const BUTTON_VARIANT_SUFFIXES: [char; 3] = ['f', 'l', 'b'];
 
+/// `.tan` 多帧动画的一帧（对应 `CGTanObj` 帧表里的一个 `CGT32Obj`）。
+pub(super) struct TanFrame {
+    pub(super) id: TextureId,
+    pub(super) size: (u32, u32),
+}
+
+/// `.tan` 多帧动画状态（对应 `CGTanObj`，`0x62099DE0` + `0x6209A290`）。
+pub(super) struct TanAnim {
+    pub(super) frames: Vec<TanFrame>,
+    /// 默认时间轴的 `(frame_idx, duration_ms)` 序列。
+    pub(super) steps: Vec<(usize, u32)>,
+    pub(super) step_idx: usize,
+    pub(super) remaining_ms: i32,
+}
+
+impl TanAnim {
+    pub(super) fn advance(&mut self, dt_ms: u32) {
+        if dt_ms == 0 || self.steps.is_empty() || self.frames.len() <= 1 {
+            return;
+        }
+        self.remaining_ms -= dt_ms as i32;
+        while self.remaining_ms < 0 {
+            self.step_idx = (self.step_idx + 1) % self.steps.len();
+            let dur = self.steps[self.step_idx].1 as i32;
+            self.remaining_ms += dur.max(1);
+        }
+    }
+
+    pub(super) fn current_frame(&self) -> Option<&TanFrame> {
+        let &(frame_idx, _) = self.steps.get(self.step_idx)?;
+        self.frames.get(frame_idx)
+    }
+}
+
 /// 一个已装好的 `.rat` 场景：描述表 + 名称→尺寸表 + 名称→GPU 句柄。
 pub(super) struct LoadedScene {
     /// 场景名（用于日志）
@@ -62,6 +96,8 @@ pub(super) struct LoadedScene {
     pub(super) priorities: BTreeMap<String, u32>,
     /// 各贴图头部的位置偏移（`0x0C, 0x10` i32 LE，小写名为键；用于 `%sf`/`%sl`/`%sb` 变体相对常态图的像素偏移）。
     pub(super) origins: BTreeMap<String, (i32, i32)>,
+    /// 多帧 `.tan` 动画表（key = 小写资源名，如 `pxbtn01b.tan`）。
+    pub(super) tan_anims: BTreeMap<String, TanAnim>,
 }
 
 impl LoadedScene {
@@ -79,9 +115,30 @@ impl LoadedScene {
     /// 返回 `None` = 容器里没有这张变体（或解码失败），调用方应回退到常态贴图。
     /// **不做名字拼接**：拼法在 [`variant_name`] 里，这里只查已经在加载期算好的表。
     pub(super) fn variant(&self, base_name: &str, suffix: char) -> Option<(TextureId, u32, u32)> {
+        if let Some(vname) = variant_name(base_name, suffix) {
+            if let Some(frame) = self
+                .tan_anims
+                .get(&vname.to_ascii_lowercase())
+                .and_then(|anim| anim.current_frame())
+            {
+                return Some((frame.id, frame.size.0, frame.size.1));
+            }
+        }
         self.variant_ids
             .get(&(base_name.to_ascii_lowercase(), suffix))
             .copied()
+    }
+
+    pub(super) fn advance_tan_anims(&mut self, dt_ms: u32) {
+        for anim in self.tan_anims.values_mut() {
+            anim.advance(dt_ms);
+        }
+    }
+
+    pub(super) fn current_tan_frame(&self, name: &str) -> Option<&TanFrame> {
+        self.tan_anims
+            .get(&name.to_ascii_lowercase())
+            .and_then(|anim| anim.current_frame())
     }
 
     /// 对象下标 `obj` 的像素来源贴图名（沿 `lMaster` 解析）。
@@ -184,6 +241,69 @@ pub(super) fn decode_prm(
 ///
 /// 返回 `Ok(None)` = **本来就不是贴图**（`.tan` 非动画帧等），不是错误；
 /// 返回 `Err` = 名字在容器里找不到，或是贴图却解不开（真错误，要说出来）。
+fn load_tan_anim(assets: &Assets, renderer: &mut Renderer, name: &str) -> Option<TanAnim> {
+    if !name.to_ascii_lowercase().ends_with(".tan") {
+        return None;
+    }
+    let bytes = assets.read_path(name).ok()?;
+    if bytes.len() < 40 || &bytes[0..4] != b"TAN " {
+        return None;
+    }
+    let u32_at = |off: usize| -> Option<u32> {
+        bytes
+            .get(off..off + 4)
+            .and_then(|s| s.try_into().ok())
+            .map(u32::from_le_bytes)
+    };
+    let n_tl = u32_at(8)? as usize;
+    let n_fr = u32_at(12)? as usize;
+    let def_tl = u32_at(16)? as usize;
+    if n_fr <= 1 || n_tl == 0 || def_tl >= n_tl {
+        return None;
+    }
+    let tl_off = u32_at(40 + 4 * def_tl)? as usize;
+    let step_count = u32_at(tl_off)? as usize;
+    if step_count == 0 {
+        return None;
+    }
+    let mut steps = Vec::with_capacity(step_count);
+    for k in 0..step_count {
+        let f_idx = u32_at(tl_off + 8 + 8 * k)? as usize;
+        let dur_ms = u32_at(tl_off + 12 + 8 * k)?;
+        steps.push((f_idx.min(n_fr - 1), dur_ms));
+    }
+    let fr_table = 40 + 4 * n_tl;
+    let mut fr_offsets = Vec::with_capacity(n_fr + 1);
+    for i in 0..n_fr {
+        fr_offsets.push(u32_at(fr_table + 4 * i)? as usize);
+    }
+    // `sub_62099DE0` (`0x6209A01D`): 帧偏移表末项在文件里可能是占位值，运行时固定写为文件总长。
+    fr_offsets.push(bytes.len());
+
+    let mut frames = Vec::with_capacity(n_fr);
+    for i in 0..n_fr {
+        let start = fr_offsets[i];
+        let end = fr_offsets[i + 1];
+        if start >= end || end > bytes.len() {
+            return None;
+        }
+        let slice = &bytes[start..end];
+        let surf = fmt_image::Surface::decode(slice).ok()?;
+        let id = renderer.upload(&surf);
+        frames.push(TanFrame {
+            id,
+            size: (surf.width, surf.height),
+        });
+    }
+    let initial_ms = steps[0].1 as i32;
+    Some(TanAnim {
+        frames,
+        steps,
+        step_idx: 0,
+        remaining_ms: initial_ms,
+    })
+}
+
 fn decode_one(
     assets: &Assets,
     name: &str,
@@ -456,6 +576,20 @@ pub(super) fn load_scene(name: &str, renderer: &mut Renderer) -> Result<LoadedSc
         &mut origins,
     );
 
+    let mut tan_anims = BTreeMap::new();
+    for base in &names {
+        if let Some(anim) = load_tan_anim(&assets, renderer, base) {
+            tan_anims.insert(base.to_ascii_lowercase(), anim);
+        }
+        for suffix in BUTTON_VARIANT_SUFFIXES {
+            if let Some(vname) = variant_name(base, suffix) {
+                if let Some(anim) = load_tan_anim(&assets, renderer, &vname) {
+                    tan_anims.insert(vname.to_ascii_lowercase(), anim);
+                }
+            }
+        }
+    }
+
     Ok(LoadedScene {
         name: name.to_owned(),
         rat,
@@ -465,6 +599,7 @@ pub(super) fn load_scene(name: &str, renderer: &mut Renderer) -> Result<LoadedSc
         variant_ids,
         priorities,
         origins,
+        tan_anims,
     })
 }
 

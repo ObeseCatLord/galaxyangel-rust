@@ -188,6 +188,18 @@ impl ConfigSession {
         for id in LOCK_RANGE {
             mgr.lock_button(id, false);
         }
+        // `sub_40D820`（`0x0040D820`）：静音行启用静音锁并禁用该行 5 档音量按钮（`%sb` 变暗），
+        // 解除静音时恢复该行 5 档音量按钮为可点亮状态。
+        for (row, levels) in [
+            (mapping::VolumeRow::Bgm, 25..=29),
+            (mapping::VolumeRow::Voice, 31..=35),
+            (mapping::VolumeRow::Se, 37..=41),
+        ] {
+            let enabled = !row.is_muted(&self.editing.settings);
+            for id in levels {
+                mgr.enable_button(id, enabled);
+            }
+        }
         for id in self.locked_button_ids() {
             mgr.lock_button(id, true);
         }

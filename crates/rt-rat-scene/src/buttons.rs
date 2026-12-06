@@ -374,6 +374,8 @@ pub struct RatButtonEntry {
     pub focused: bool,
     /// 当前是否允许被点击（`bit4 = 0x10`，`enable_button(false)` 会清除）。
     pub clickable: bool,
+    /// `%sb` 禁用态下是否仍可点击（对应 `sub_62093050` 中 `v1->flags & 0x100`，如 `pxbtn01b.tan`）。
+    pub clickable_when_disabled: bool,
     /// 来自 `.rat` `Object::state & 0x7000` 的音效/通知标志位。
     pub notify_flags: u32,
     /// 变体贴图可用性（缺少 `%sf`/`%sl`/`%sb` 时优雅回退）。
@@ -396,9 +398,9 @@ impl RatButtonEntry {
         button_variant_name(&self.base_texture, self.visual())
     }
 
-    /// 该按钮当前是否可获焦点（`bit4 = 0x10` 且启用）。
+    /// 该按钮当前是否可获焦点（`bit4 = 0x10` 且启用，或禁用但允许点击）。
     pub const fn can_focus(&self) -> bool {
-        self.enabled && self.clickable
+        (self.enabled && self.clickable) || (!self.enabled && self.clickable_when_disabled)
     }
 }
 
@@ -511,6 +513,7 @@ impl RatButtonManager {
             locked: false,
             focused: false,
             clickable: true,
+            clickable_when_disabled: false,
             notify_flags: notify_flags & NOTIFY_MASK,
             available_visuals: VisualAvailability::ALL,
         });
@@ -551,6 +554,15 @@ impl RatButtonManager {
     /// 返回管理器是否处于激活状态。
     pub const fn is_active(&self) -> bool {
         self.active
+    }
+
+    /// 允许或禁止按钮在 `Disabled`（`%sb`）态下仍可被点击（对应 `sub_62093050` 判据）。
+    pub fn set_clickable_when_disabled(&mut self, button_id: i32, allow: bool) -> bool {
+        let Some(entry) = self.buttons.get_mut(&button_id) else {
+            return false;
+        };
+        entry.clickable_when_disabled = allow;
+        true
     }
 
     /// 对应 `CGMan::EnableRatButton`（`0x6208A7E0` → `0x62092FA0`）。
@@ -702,7 +714,7 @@ impl RatButtonManager {
                 continue;
             };
             if let Some(entry) = self.buttons.get(&obj.button_id) {
-                let kind = if entry.enabled && entry.clickable {
+                let kind = if entry.can_focus() {
                     HitKind::Clickable
                 } else {
                     HitKind::OpaqueBlock

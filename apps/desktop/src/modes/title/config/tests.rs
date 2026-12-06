@@ -404,11 +404,11 @@ fn volume_level_unlocks_the_mute_cell() {
     assert_eq!(mgr.visual_for(29), ButtonVisual::Locked);
     assert_eq!(mgr.visual_for(24), ButtonVisual::Normal);
 
-    // 再点静音：反过来
+    // 再点静音：静音格锁定，同组 5 档音量按钮同步进入 Blocked（`%sb`，对应 `sub_40D820`）
     session.on_button(24);
     session.sync_button_locks(&mut mgr);
     assert_eq!(mgr.visual_for(24), ButtonVisual::Locked);
-    assert_eq!(mgr.visual_for(29), ButtonVisual::Normal);
+    assert_eq!(mgr.visual_for(29), ButtonVisual::Blocked);
 }
 
 /// 反复 sync 是**幂等**的（第二次不会因为「已经锁了」而失败成 Normal）。

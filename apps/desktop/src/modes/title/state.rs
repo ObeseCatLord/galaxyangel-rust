@@ -881,6 +881,10 @@ impl SceneState {
         } else {
             (bar_rest, false)
         };
+        // `sub_40A6C0` + `sub_62093050`: 初始停止态 197(Stop) 禁用（`%sb`），
+        // 196(Play/Pause) 在暂停态 `%sb`（`pxbtn01b.tan`）下仍可点击恢复播放。
+        buttons.set_clickable_when_disabled(196, true);
+        buttons.enable_button(197, false);
         self.album_bar = Some(AlbumBar {
             scene,
             buttons,
@@ -1281,8 +1285,34 @@ impl SceneState {
         if loop_steps.is_finite() && loop_steps >= 0.0 {
             self.loop_tick = (loop_steps as u32) % frame_count;
         }
+        let dt_ms = (dt.max(0.0) * 1000.0).round() as u32;
+        self.scene.advance_tan_anims(dt_ms);
         if let Some(bar) = self.album_bar.as_mut() {
-            if bar.playing {
+            bar.scene.advance_tan_anims(dt_ms);
+            if self.fading_out
+                && super::album::is_album_scene(&self.scene.name)
+                && self
+                    .pending
+                    .as_ref()
+                    .is_some_and(|p| matches!(p, PendingJump::Pop(_)))
+            {
+                let raw_fade_out = bar.scene.rat.fade_out as u32;
+                let bar_fade_out = if raw_fade_out == 0 {
+                    bar.scene.rat.frame.saturating_sub(1).max(bar.rest_tick)
+                } else {
+                    raw_fade_out.max(bar.rest_tick)
+                };
+                let ms_per_frame = bar.scene.rat.millis_per_frame().unwrap_or(16).max(1);
+                bar.elapsed_secs += dt.max(0.0);
+                let ticks = (bar.elapsed_secs * 1000.0) / ms_per_frame as f32;
+                let ticks = if ticks.is_finite() && ticks > 0.0 {
+                    u32::try_from(ticks as u64).unwrap_or(u32::MAX)
+                } else {
+                    0
+                };
+                bar.tick = bar.tick.max(ticks.min(bar_fade_out));
+                bar.playing = bar.tick < bar_fade_out;
+            } else if bar.playing {
                 let ms_per_frame = bar.scene.rat.millis_per_frame().unwrap_or(16).max(1);
                 bar.elapsed_secs += dt.max(0.0);
                 let ticks = (bar.elapsed_secs * 1000.0) / ms_per_frame as f32;
@@ -2363,23 +2393,27 @@ impl SceneState {
                 }
                 self.gpu_prepared = false;
                 if let Some(bar) = self.album_bar.as_mut() {
+                    bar.buttons.enable_button(196, true);
                     bar.buttons.lock_button(196, true);
+                    bar.buttons.enable_button(197, true);
                 }
             }
             AlbumBgmEvent::Pause => {
-                // 播放器只有「停」与「起播」两个动作（`play_with_stop` 不支持暂停），
-                // 所以暂停 = 停这一路（走 100 ms 淡出），状态机那边已经记下
-                // 「不在播」，下一次 `196` 会重新 `Play` 当前曲目。
+                // `sub_40A0A0` (`0x40A0A0`): 暂停时 `EnableRatButton(196, 0)` 切到 `%sb`
+                // （`pxbtn01b.tan` 7 帧呼吸模糊动画），同时保持可点击以在下次点击时恢复播放。
                 player.stop();
                 if let Some(bar) = self.album_bar.as_mut() {
-                    bar.buttons.lock_button(196, false);
+                    bar.buttons.enable_button(196, false);
                 }
                 println!("  [ALBUM] BGM 暂停（停这一路，淡出 100 ms）");
             }
             AlbumBgmEvent::Stop => {
+                // `sub_40A6C0` (`0x40A6C0`): 停止时 `LockRatButton(196, 0)` + `EnableRatButton(196, 1)` + `EnableRatButton(197, 0)`。
                 player.stop();
                 if let Some(bar) = self.album_bar.as_mut() {
                     bar.buttons.lock_button(196, false);
+                    bar.buttons.enable_button(196, true);
+                    bar.buttons.enable_button(197, false);
                 }
                 println!("  [ALBUM] BGM 停止");
             }
@@ -3185,8 +3219,16 @@ fn push_scene_sprites(
             .and_then(|n| scene.priority_of(n))
             .unwrap_or(scene.rat.priority);
         let seq = out.len();
-        let (id, w, h, dx, dy) = overlay_button_draw(scene, buttons, quad)
-            .unwrap_or((*base_id, quad.dest.w, quad.dest.h, 0.0, 0.0));
+        let (id, w, h, dx, dy) = overlay_button_draw(scene, buttons, quad).unwrap_or_else(|| {
+            if let Some(frame) = scene
+                .object_texture_name(quad.source_object)
+                .and_then(|n| scene.current_tan_frame(n))
+            {
+                (frame.id, quad.dest.w, quad.dest.h, 0.0, 0.0)
+            } else {
+                (*base_id, quad.dest.w, quad.dest.h, 0.0, 0.0)
+            }
+        });
         out.push((
             prio,
             seq,

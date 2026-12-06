@@ -48,3 +48,15 @@ description: >-
 2. **防偷懒审查**：
    - 每个 `pi` 分支合并前，4h 必须核对 `git diff`（严查 `todo!()`、空实现、错误调用顺序、多余 `#[allow]`、修改范围越界）。
    - 每次改动后必须重跑离线测试（`cargo test --offline`）+ `behavior_evidence` 21/21 + `GA_SHOT_DIR` 实机截图检查。
+
+
+## 5. `LockRatButton` / `EnableRatButton` 与多帧 `.tan` 审计铁律（经验教训）
+- **禁止只移植 `LockRatButton` 而忽略同函数的 `EnableRatButton`**：
+  - `CONFIG` 静音分支（`GA_chs_window.c` `sub_40D820` @ `0x0040D820`）在锁定静音按钮的同时，对同组 5 档音量按钮调用 `EnableRatButton(id, *a4)` 使其切到 `%sb` 变暗态（如 `pobtn16b.t32`），并在解除静音时恢复。
+  - `ALBUM_BGM` 播放/暂停/停止（`sub_409F30` / `sub_40A0A0` / `sub_40A6C0`）不仅调用 `LockRatButton(196, ...)`，还调用 `EnableRatButton(196, 0)`（暂停态 `%sb`）与 `EnableRatButton(197, 0/1)`（停止态禁用 197）。
+- **`%sb` 禁用态的点击穿透判据（`Iks2DGrp.c` `sub_62093050`）**：
+  - 若 `%sb` 资源（如 `pxbtn01b.tan`）带有可点击标志（`flags & 0x100`）且业务层存在禁用态点击分支（如 `sub_40A0A0` 的 `v3 & 4` 恢复播放），按钮管理器必须允许该按钮在 `Blocked`（`%sb`）态继续响应点击，不能一刀切封死输入。
+- **`.tan` 多帧动画（`CGTanObj` `sub_62099DE0` + `sub_6209A290`）**：
+  - 不可把 `.tan` 硬编码为只解第 0 帧；必须解析 `+0x28` 时间轴表与 `+0x28 + 4*n_tl` 帧偏移表（注意末项运行时强制覆盖为文件总长），按 `dt_ms` 推进并在 `steps` 间循环切换帧（如 `pxbtn01b.tan` 的 7 帧呼吸模糊动画）。
+- **`.prm` 与 `.rat` 切场边界**：
+  - `.prm` 是场景内纯色矩形图元，并非全局切屏特效；切场动画由 `.rat` 的 `SetEffect(1)`（`0..fade_in`）与 `SetEffect(2)`（`fade_in..fade_out`）驱动，多图层界面（如鉴赏主场景 + 底部栏 `pxscr00.rat`）退出时必须同步触发各层退场。
