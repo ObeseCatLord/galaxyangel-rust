@@ -1127,14 +1127,14 @@ pub const BEHAVIORS: &[Behavior] = &[
         location: "apps/desktop/src/modes/title/state.rs:2691",
         what: "模态弹窗：Down / Right → 选项「是/否」焦点右移/下移",
         evidence: Evidence::Unverified {
-            reason: "同上：沿用标题模式方向键移动选择习惯。",
+            reason: "DIALOG 弹窗（0x0040DE20）原版主要通过鼠标点击 110/111 与 Esc 取消，右/下方向键切换「是/否」沿用标题模式键盘习惯，尚未验证原版弹窗是否响应方向键。",
         },
     },
     Behavior {
         location: "apps/desktop/src/modes/title/state.rs:2692",
         what: "模态弹窗：Wheel → 选项「是/否」焦点移动",
         evidence: Evidence::Unverified {
-            reason: "同上：沿用标题模式滚轮移动选择习惯。",
+            reason: "DIALOG 弹窗（0x0040DE20）原版主要通过鼠标点击 110/111 与 Esc 取消，鼠标滚轮切换「是/否」沿用标题模式习惯，尚未验证原版弹窗是否响应滚轮。",
         },
     },
     Behavior {
