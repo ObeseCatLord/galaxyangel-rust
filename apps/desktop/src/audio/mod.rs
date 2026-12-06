@@ -14,6 +14,7 @@
 //! player.rs   解码 → 定长缓冲池 → 交给 sink 的驱动循环  （不碰系统 API）
 //! meter.rs    submit 时刻的内存采样                     （证明不囤数据）
 //! waveout.rs  sink 的 Windows 实现                      （唯一 unsafe 的地方）
+//! sys_sfx.rs  系统音效（悬停/确认/取消）→ `ga_syssnd.idx`（`docs/97` §2）
 //! ```
 //!
 //! # 两条铁律在这里怎么落地
@@ -37,6 +38,7 @@ pub mod library;
 pub mod meter;
 pub mod player;
 pub mod source;
+pub mod sys_sfx;
 
 #[cfg(target_os = "windows")]
 pub mod waveout;

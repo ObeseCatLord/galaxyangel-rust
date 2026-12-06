@@ -693,7 +693,10 @@ fn title_shot_filename_uses_lowercase_scene_stem() {
     assert_eq!(super::TitleShot::filename_for("ptscr00.rat"), "ptscr00.png");
     assert_eq!(super::TitleShot::filename_for("pqscr00.rat"), "pqscr00.png");
     assert_eq!(super::TitleShot::filename_for("PTSCR00.RAT"), "ptscr00.png");
-    assert_eq!(super::TitleShot::filename_for("dir/poscr01.rat"), "poscr01.png");
+    assert_eq!(
+        super::TitleShot::filename_for("dir/poscr01.rat"),
+        "poscr01.png"
+    );
 }
 
 #[test]
@@ -767,11 +770,17 @@ fn title_shot_captures_once_per_scene_and_writes_png() {
 #[test]
 fn saveload_labels_cover_slots_and_return_buttons() {
     let l_slot = label_for("pfscr00.rat", 218, "pffbt08.t32");
-    assert!(l_slot.contains("ga09.sav"), "实测 218 应对应 ga09.sav，实际 {l_slot}");
+    assert!(
+        l_slot.contains("ga09.sav"),
+        "实测 218 应对应 ga09.sav，实际 {l_slot}"
+    );
     assert!(label_for("pfscr00.rat", 222, "pfbtn01.t32").contains("返回上级"));
 
     let s_slot = label_for("pfscr10.rat", 230, "pffbt00.t32");
-    assert!(s_slot.contains("ga01.sav"), "230 应对应 ga01.sav，实际 {s_slot}");
+    assert!(
+        s_slot.contains("ga01.sav"),
+        "230 应对应 ga01.sav，实际 {s_slot}"
+    );
     assert!(label_for("pfscr10.rat", 242, "pfbtn01.t32").contains("返回上级"));
 }
 
@@ -795,6 +804,939 @@ fn saveload_confirm_action_returns_to_parent_or_exits_and_keeps_slots() {
 
     // 210..=220 与 230..=240 为有效槽位按钮（当前尚未接存取档弹窗，保持画面）
     for id in (210..=220).chain(230..=240) {
-        assert_eq!(saveload_confirm_action(id, Some("ptscr00.rat")), ConfirmAction::Keep);
+        assert_eq!(
+            saveload_confirm_action(id, Some("ptscr00.rat")),
+            ConfirmAction::Keep
+        );
     }
+}
+
+// ---------------------------------------------------------------------------
+// 第 1 层 A：按钮四态贴图 + 系统音效
+//
+// 这一组钉住「按了按钮会响、悬停会高亮」这件事的**判据**（都在纯函数/纯状态里），
+// 不去测「真的出不出声」—— 那要看设备，而且听感无法在 CI 上断言。
+// 真正的接线由 `windowed_title` 做，证据是终端里的那几行诊断输出。
+// ---------------------------------------------------------------------------
+
+/// 变体贴图名的派生规则必须与 `docs/97` §1.2 一致（`"%sf%s"` / `"%sl%s"` / `"%sb%s"`）。
+///
+/// 这条同时钉住两件事：
+/// * 后缀字符是 `f` / `l` / `b`（**`b` 是 Blocked 禁用，不是按下态**）；
+/// * 没有 `.` 时派生不出来（返回 `None`，不许编一个名字去查容器）。
+#[test]
+fn button_variant_names_follow_the_reverse_engineered_pattern() {
+    use rt_rat_scene::{variant_name, ButtonVisual};
+
+    assert_eq!(
+        variant_name("ptbtn00.t32", 'f').as_deref(),
+        Some("ptbtn00f.t32")
+    );
+    assert_eq!(
+        variant_name("ptbtn00.t32", 'l').as_deref(),
+        Some("ptbtn00l.t32")
+    );
+    assert_eq!(
+        variant_name("ptbtn00.t32", 'b').as_deref(),
+        Some("ptbtn00b.t32")
+    );
+    // 没有扩展名 → None（原版扫不到 '.'）
+    assert_eq!(variant_name("ptbtn00", 'f'), None);
+
+    // `ButtonVisual::suffix` 是同一张表的另一半；四处必须对齐
+    assert_eq!(ButtonVisual::Normal.suffix(), None);
+    assert_eq!(ButtonVisual::Focus.suffix(), Some('f'));
+    assert_eq!(ButtonVisual::Locked.suffix(), Some('l'));
+    assert_eq!(ButtonVisual::Blocked.suffix(), Some('b'));
+
+    // 加载期确实会依次尝试这三张（`load.rs` 的 `variant_names_for`）
+    assert_eq!(
+        super::load::variant_names_for("ptbtn00.t32"),
+        vec![
+            ('f', "ptbtn00f.t32".to_owned()),
+            ('l', "ptbtn00l.t32".to_owned()),
+            ('b', "ptbtn00b.t32".to_owned()),
+        ]
+    );
+}
+
+/// 变体尺寸必须按「同样的 stretch 百分比」重算，不能套用 base 的 dest。
+///
+/// 实测 `pobtn01.t32` 68×25、`pobtn01f.t32` 78×35 —— 高亮版带一圈金框。
+/// 若把变体塞进 68×25，它会被压扁（画面上看起来像「图没对齐」）。
+#[test]
+fn variant_size_keeps_the_keyframe_stretch_not_the_base_dest() {
+    use super::state::scaled_variant_size;
+
+    // stretch = 100%：变体用**自己的**尺寸
+    assert_eq!(
+        scaled_variant_size((68, 25), (78, 35), (68, 25)),
+        (78, 35),
+        "stretch 100% 时变体应当是它自己的尺寸"
+    );
+
+    // stretch = 50%（dest 是 base 的一半）：变体也减半
+    assert_eq!(scaled_variant_size((68, 25), (78, 35), (34, 12)), (39, 16));
+
+    // stretch = 0（真实数据里按钮压扁的首帧）：变体也必须是 0，
+    // **不许**「至少给 1 像素」，那会留下一排亮点
+    assert_eq!(scaled_variant_size((68, 25), (78, 35), (0, 0)), (0, 0));
+    // 只压扁一个方向时，另一个方向照常缩放
+    assert_eq!(scaled_variant_size((68, 25), (78, 35), (68, 0)), (78, 0));
+
+    // base 尺寸未知（0）：无法反解比例，退回变体原尺寸（而不是除以 0）
+    assert_eq!(scaled_variant_size((0, 0), (78, 35), (68, 25)), (78, 35));
+
+    // 不许溢出：极端值饱和到 u32::MAX
+    assert_eq!(
+        scaled_variant_size((1, 1), (u32::MAX, u32::MAX), (u32::MAX, u32::MAX)),
+        (u32::MAX, u32::MAX)
+    );
+}
+
+/// 系统音效的映射表必须与 `docs/97` §2.2 逐条一致。
+///
+/// `0 → ses_0001.wav`（悬停）、`1 → ses_0003.wav`（确认）、`2 → ses_0002.wav`（取消）。
+/// 三个编号看着像「1/3/2 的顺序」，但它是**实测**的索引内容，不是巧合。
+#[test]
+fn sys_sfx_mapping_matches_the_documented_ids() {
+    use crate::audio::sys_sfx::{sys_sfx_name, SYS_SFX};
+
+    assert_eq!(SYS_SFX[0], (0, "ses_0001.wav"));
+    assert_eq!(SYS_SFX[1], (1, "ses_0003.wav"));
+    assert_eq!(SYS_SFX[2], (2, "ses_0002.wav"));
+    assert_eq!(sys_sfx_name(0), Some("ses_0001.wav"));
+    assert_eq!(sys_sfx_name(1), Some("ses_0003.wav"));
+    assert_eq!(sys_sfx_name(2), Some("ses_0002.wav"));
+    assert_eq!(sys_sfx_name(3), None);
+}
+
+/// 没有容器 / 没有声卡时，`SysSfx` 必须**静默降级**：不 panic、不卡住调用方，
+/// 而且 `play_hover()` 之类的调用仍然返回（UI 不会因为没声音而卡住）。
+#[test]
+fn sys_sfx_degrades_silently_without_containers() {
+    use crate::audio::sys_sfx::SysSfx;
+
+    let mut sfx = SysSfx::open_with(Err("测试用：没有容器".to_owned()));
+    // 映射仍然可查（默认表），只是播不出来
+    assert_eq!(sfx.resolve_name(0).as_deref(), Some("ses_0001.wav"));
+    assert!(!sfx.index_loaded());
+
+    // 三个入口都不 panic、立即返回
+    let started = std::time::Instant::now();
+    sfx.play_hover();
+    sfx.play_confirm();
+    sfx.play_cancel();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "没有容器时播放请求必须是非阻塞的"
+    );
+    let (requested, spawned) = sfx.counts();
+    assert_eq!((requested, spawned), (3, 0));
+    assert!(!sfx.diagnostics().is_empty(), "应当把原因记下来供诊断");
+}
+
+/// 真容器可用时，`ga_syssnd.idx` 必须读到，且与内置映射**一致**（否则会走覆盖）。
+///
+/// 资源目录不可用时跳过（项目统一约定）。
+#[test]
+fn sys_sfx_reads_the_real_index_and_agrees_with_defaults() {
+    use crate::audio::library::Library;
+    use crate::audio::sys_sfx::SysSfx;
+
+    let Ok(lib) = Library::open_default() else {
+        eprintln!("跳过：资源目录不可用");
+        return;
+    };
+    let sfx = SysSfx::open_with(Ok(lib));
+    assert!(
+        sfx.index_loaded(),
+        "ga_syssnd.idx 应当能读到：{:?}",
+        sfx.diagnostics()
+    );
+    assert_eq!(
+        sfx.index_overrides(),
+        &[] as &[(u8, String)],
+        "索引里的名字与文档不一致：数据或文档有一边变了"
+    );
+    // 三个名字都能在容器里找到（`gadat012.pak`），否则播出来一定是静音
+    let Ok(lib2) = Library::open_default() else {
+        return;
+    };
+    for id in 0u8..=2 {
+        let name = sfx.resolve_name(id).expect("三条映射都在表里");
+        let key = asset_source::AssetKey::path(&name);
+        assert!(
+            lib2.locate(&key).is_some(),
+            "se_id {id} 的 {name} 应当能在容器里找到"
+        );
+    }
+}
+
+/// 真实的 `.rat` 里，标题按钮确实只有 `%sf` 变体（没有 `l` / `b`），
+/// 而设置画面的按钮三种齐全 —— 这是「加载期静默跳过缺失变体」的现实依据。
+///
+/// 资源不可用时跳过。
+#[test]
+fn real_rat_variant_availability_matches_the_container() {
+    if !assets_available() {
+        eprintln!("跳过：资源目录不可用");
+        return;
+    }
+    let assets = Assets::open_default().unwrap();
+
+    let has = |name: &str| assets.read_path(name).is_ok();
+    // 标题：只有 f（既不加锁也不禁用，所以 `%sl`/`%sb` 从来没被做过）
+    assert!(has("ptbtn00.t32"), "标题按钮的常态贴图必须在");
+    assert!(has("ptbtn00f.t32"), "标题按钮的 %sf 必须在");
+    assert!(!has("ptbtn00l.t32"), "标题按钮实测没有 %sl");
+    assert!(!has("ptbtn00b.t32"), "标题按钮实测没有 %sb");
+
+    // 设置：三种齐全（CONFIG 的单选项要锁、禁用项要变灰）
+    assert!(has("pobtn01.t32"));
+    assert!(has("pobtn01f.t32"), "设置按钮的 %sf 必须在");
+    assert!(has("pobtn01l.t32"), "设置按钮的 %sl 必须在");
+    // 变体尺寸确实不一样（68×25 → 78×35），这是 `scaled_variant_size` 的理由
+    let size = |name: &str| -> (u32, u32) {
+        let bytes = assets.read_path(name).unwrap();
+        let h = fmt_image::Header::parse(&bytes).unwrap();
+        (h.width, h.height)
+    };
+    assert_eq!(size("pobtn01.t32"), (68, 25));
+    assert_eq!(size("pobtn01f.t32"), (78, 35));
+}
+
+/// 悬停音效只在「焦点真的换到一个按钮上」时播，移出到空白处不播。
+///
+/// 依据 `docs/97` §1.3(1)：`SetFocus` 发 `0x484A(0, 0)`；`KillFocus` **不发**。
+#[test]
+fn hover_sound_only_fires_when_focus_enters_a_button() {
+    use rt_rat_scene::{FocusChange, RatButtonManager, VisualAvailability};
+
+    let mut b = Vec::new();
+    b.extend_from_slice(b"RAT ");
+    b.extend_from_slice(&60u16.to_le_bytes());
+    b.extend_from_slice(&0u16.to_le_bytes());
+    b.extend_from_slice(&10u32.to_le_bytes());
+    b.extend_from_slice(&1u16.to_le_bytes());
+    b.extend_from_slice(&5u16.to_le_bytes());
+    b.extend_from_slice(&0u32.to_le_bytes());
+    b.extend_from_slice(&2u32.to_le_bytes());
+    for (name, id) in [("b1.t32", 1i32), ("b2.t32", 2)] {
+        let mut rec = [0u8; 32];
+        rec[..name.len()].copy_from_slice(name.as_bytes());
+        b.extend_from_slice(&rec);
+        b.extend_from_slice(&(-1i32).to_le_bytes());
+        b.extend_from_slice(&(-1i32).to_le_bytes());
+        b.extend_from_slice(&0x3002u32.to_le_bytes());
+        b.extend_from_slice(&id.to_le_bytes());
+        b.extend_from_slice(&0i32.to_le_bytes());
+        b.extend_from_slice(&0i32.to_le_bytes());
+    }
+    for (i, x) in [(10i32, 0i32), (100, 0)].iter().enumerate() {
+        b.extend_from_slice(&(i as u32).to_le_bytes());
+        b.extend_from_slice(&1u32.to_le_bytes());
+        let mut key = [0u8; 40];
+        key[4..8].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        key[20..24].copy_from_slice(&100i32.to_le_bytes());
+        key[24..28].copy_from_slice(&100i32.to_le_bytes());
+        key[32..36].copy_from_slice(&x.0.to_le_bytes());
+        key[36..40].copy_from_slice(&x.1.to_le_bytes());
+        b.extend_from_slice(&key);
+    }
+    let rat = fmt_rat::Rat::parse(&b).unwrap();
+    let mut table = TextureTable::new();
+    table.insert("b1.t32", 40, 20);
+    table.insert("b2.t32", 40, 20);
+    let plan = plan_frame(&rat, 0, &table);
+    let mut mgr = RatButtonManager::from_rat(&rat);
+    assert_eq!(
+        mgr.button(1).unwrap().available_visuals,
+        VisualAvailability::ALL
+    );
+
+    // 空白 → 无变化（不响）
+    let c = mgr.on_mouse_move_reported(&plan, &rat, 500.0, 400.0, false);
+    assert_eq!(c, FocusChange::None);
+    assert!(!c.should_play_hover());
+
+    // 进入按钮 1：响
+    let c = mgr.on_mouse_move_reported(&plan, &rat, 15.0, 5.0, false);
+    assert_eq!(c, FocusChange::Entered(1));
+    assert!(c.should_play_hover());
+    assert_eq!(mgr.visual_for(1), rt_rat_scene::ButtonVisual::Focus);
+
+    // 停留在同一按钮上：不重复响
+    let c = mgr.on_mouse_move_reported(&plan, &rat, 20.0, 8.0, false);
+    assert!(!c.should_play_hover());
+
+    // 1 → 2：响（焦点换了个按钮）
+    let c = mgr.on_mouse_move_reported(&plan, &rat, 110.0, 5.0, false);
+    assert_eq!(c, FocusChange::Moved { from: 1, to: 2 });
+    assert!(c.should_play_hover());
+
+    // 2 → 空白：**不响**（KillFocus 不发 0x484A）
+    let c = mgr.on_mouse_move_reported(&plan, &rat, 500.0, 400.0, false);
+    assert_eq!(c, FocusChange::Left { from: 2 });
+    assert!(!c.should_play_hover());
+    // 焦点清空后画面回到常态
+    assert_eq!(mgr.visual_for(2), rt_rat_scene::ButtonVisual::Normal);
+}
+
+/// 点击音效的判据只来自按钮自己的 `notify_flags`（`0x2000` → 1，`0x4000` → 2）。
+///
+/// 实测三个界面的按钮 `state`：
+/// * 标题 `0x3002`（`0x2000` 置位）→ 确认音 `ses_0003.wav`；
+/// * 存取档 `0x3002` → 同上；
+/// * 只有 `0x4000` 的按钮才发取消音 `ses_0002.wav`。
+#[test]
+fn click_sound_index_comes_from_the_button_notify_flags() {
+    use rt_rat_scene::click_sound_index;
+
+    // 标题 / 设置 / 存取档 / 对话：`0x3002` = 0x1000|0x2000
+    assert_eq!(click_sound_index(0x3002), Some(1));
+    // 只有 0x4000：取消音
+    assert_eq!(click_sound_index(0x4000), Some(2));
+    // 两条都置位时 0x2000 胜（`0x00404AC6` 先看 lParam != 0）
+    assert_eq!(click_sound_index(0x6000), Some(1));
+    // 只有悬停位：点下去不响
+    assert_eq!(click_sound_index(0x1000), None);
+    assert_eq!(click_sound_index(0), None);
+}
+
+/// `sprites()` 必须**真的**按 `button_mgr.visual_for(id)` 换贴图（而不是只算不画）。
+///
+/// # 为什么这条测试能不开 GPU
+///
+/// `LoadedScene` 的三个字段（`rat` / `table` / `ids` / `variant_ids`）都能手工构造：
+/// `TextureId` 只是个 `u32` 包装，`TextureTable` 与 `fmt_rat::Rat` 都是纯数据。
+/// 于是「悬停 → 用 `%sf` 那张纹理」这件事可以在没有窗口的环境里被逐像素级地断言
+/// （断言的是**提交给渲染器的贴图句柄**）。
+///
+/// 这条正是任务里那句「`sprites()` 必须真实根据 `visual_for(id)` 切换贴图」的守卫：
+/// 只把变体加载进来、`sprites()` 却不看，这个测试会红。
+#[test]
+fn sprites_switch_to_the_focused_variant_and_fall_back_when_missing() {
+    use std::collections::BTreeMap;
+
+    use rt_gfx::TextureId;
+    use rt_rat_scene::ButtonVisual;
+
+    use super::load::LoadedScene;
+    use super::state::SceneState;
+
+    // 一张最小 RAT：底图 + 一个按钮对象（button_id = 1，state = 0x3002）
+    fn rat_bytes() -> Vec<u8> {
+        let objs: [(&str, i32, i32, i32); 2] = [
+            ("base.tbm", -1, 0, 0), // (name, id, x, y)
+            ("bt.t32", 1, 10, 10),
+        ];
+        let mut b = Vec::new();
+        b.extend_from_slice(b"RAT ");
+        b.extend_from_slice(&60u16.to_le_bytes());
+        b.extend_from_slice(&0u16.to_le_bytes());
+        b.extend_from_slice(&10u32.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&5u16.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&(objs.len() as u32).to_le_bytes());
+        for (name, id, _, _) in objs {
+            let mut rec = [0u8; 32];
+            rec[..name.len()].copy_from_slice(name.as_bytes());
+            b.extend_from_slice(&rec);
+            b.extend_from_slice(&(-1i32).to_le_bytes());
+            b.extend_from_slice(&(-1i32).to_le_bytes());
+            b.extend_from_slice(&0x3002u32.to_le_bytes());
+            b.extend_from_slice(&id.to_le_bytes());
+            b.extend_from_slice(&0i32.to_le_bytes());
+            b.extend_from_slice(&0i32.to_le_bytes());
+        }
+        for (i, (_, _, x, y)) in objs.iter().enumerate() {
+            b.extend_from_slice(&(i as u32).to_le_bytes());
+            b.extend_from_slice(&1u32.to_le_bytes());
+            let mut key = [0u8; 40];
+            key[4..8].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+            key[20..24].copy_from_slice(&100i32.to_le_bytes());
+            key[24..28].copy_from_slice(&100i32.to_le_bytes());
+            key[32..36].copy_from_slice(&x.to_le_bytes());
+            key[36..40].copy_from_slice(&y.to_le_bytes());
+            b.extend_from_slice(&key);
+        }
+        b
+    }
+
+    // 三个不同的贴图句柄，一眼能分出「画的是哪一张」
+    const ID_BASE: TextureId = TextureId(100);
+    const ID_FOCUS: TextureId = TextureId(101);
+    const ID_LOCK: TextureId = TextureId(102);
+
+    let rat = fmt_rat::Rat::parse(&rat_bytes()).expect("合成 RAT 必须能解析");
+
+    // 场景 1：只上传了 `%sf`（复刻 `ptscr00.rat` 的真实情况）
+    let mut table = TextureTable::new();
+    assert_eq!(table.insert("base.tbm", 640, 480), 0);
+    assert_eq!(table.insert("bt.t32", 40, 20), 1);
+    let ids = vec![Some(ID_BASE), Some(ID_BASE)]; // 下标 1 = 按钮常态
+    let mut focus_only = BTreeMap::new();
+    // 变体贴图的尺寸**刻意不同**（78×35 vs 40×20），用来验证尺寸也换了
+    focus_only.insert(("bt.t32".to_owned(), 'f'), (ID_FOCUS, 78u32, 35u32));
+    let scene_focus_only = LoadedScene {
+        name: "synthetic.rat".to_owned(),
+        rat,
+        table,
+        ids,
+        textures: Vec::new(),
+        variant_ids: focus_only,
+    };
+
+    let mut state = SceneState::new(scene_focus_only, None, false);
+    assert_eq!(state.visual_for_test(1), ButtonVisual::Normal);
+
+    // 初始（无焦点）：画的是常态句柄与 dest 尺寸
+    let ids_before: Vec<u32> = state.sprites().iter().map(|s| s.texture.0).collect();
+    assert_eq!(ids_before, vec![ID_BASE.0, ID_BASE.0]);
+    let btn_before = state.sprites()[1].clone();
+    assert_eq!(btn_before.size, Some((40.0, 20.0)));
+
+    // 悬停到按钮上（走真实的 `on_mouse_move_reported` 路径）
+    let rat1 = state.rat_test();
+    let plan = plan_frame(&rat1, 0, &state.table_test());
+    state
+        .button_mgr_test()
+        .on_mouse_move_reported(&plan, &rat1, 15.0, 15.0, false);
+    let sprites = state.sprites();
+    assert_eq!(
+        sprites[1].texture, ID_FOCUS,
+        "悬停后必须换成 %sf 那张贴图，实际 {:?}",
+        sprites[1].texture
+    );
+    // 变体尺寸按 stretch 100% 用**自己的** 78×35，而不是常态的 40×20
+    assert_eq!(sprites[1].size, Some((78.0, 35.0)));
+    // 底图不受影响
+    assert_eq!(sprites[0].texture, ID_BASE);
+
+    // 移到空白处：回到常态句柄
+    state
+        .button_mgr_test()
+        .on_mouse_move_reported(&plan, &rat1, 500.0, 400.0, false);
+    assert_eq!(state.sprites()[1].texture, ID_BASE);
+
+    // 场景 2：上传了 `%sf` 与 `%sl` 两套，验证「锁定态」也能切
+    let mut table2 = TextureTable::new();
+    table2.insert("base.tbm", 640, 480);
+    table2.insert("bt.t32", 40, 20);
+    let mut both = BTreeMap::new();
+    both.insert(("bt.t32".to_owned(), 'f'), (ID_FOCUS, 78u32, 35u32));
+    both.insert(("bt.t32".to_owned(), 'l'), (ID_LOCK, 50u32, 22u32));
+    let scene_both = LoadedScene {
+        name: "synthetic2.rat".to_owned(),
+        rat: fmt_rat::Rat::parse(&rat_bytes()).unwrap(),
+        table: table2,
+        ids: vec![Some(ID_BASE), Some(ID_BASE)],
+        textures: Vec::new(),
+        variant_ids: both,
+    };
+    let mut state2 = SceneState::new(scene_both, None, false);
+    let rat2 = state2.rat_test();
+    let plan2 = plan_frame(&rat2, 0, &state2.table_test());
+    state2
+        .button_mgr_test()
+        .on_mouse_move_reported(&plan2, &rat2, 15.0, 15.0, false);
+    assert_eq!(state2.sprites()[1].texture, ID_FOCUS);
+    // 锁定后（焦点仍在）按渲染优先级 Locked > Focus → 换成 `%sl`
+    assert!(state2.button_mgr_test().lock_button(1, true));
+    let locked = state2.sprites();
+    assert_eq!(
+        locked[1].texture, ID_LOCK,
+        "Locked 应当压过 Focus（Blocked > Locked > Focus）"
+    );
+    assert_eq!(locked[1].size, Some((50.0, 22.0)));
+
+    // 禁用它：没有 `%sb` → 回退 `%sl`（已锁定），尺寸也随之变化
+    assert!(state2.button_mgr_test().enable_button(1, false));
+    assert_eq!(state2.sprites()[1].texture, ID_LOCK);
+    // 解锁后禁用态没有 `%sb` 也没有 `%sl` → 回退常态
+    assert!(state2.button_mgr_test().lock_button(1, false));
+    assert_eq!(state2.sprites()[1].texture, ID_BASE);
+}
+
+/// 加载路径必须**真的从容器里读**变体贴图，并且读出**自己的**尺寸。
+///
+/// 这条走的是 `load.rs` 里与 `load_one` 共用的 [`super::load::read_variant_texture`]：
+/// 它做的正是「`variant_name` 派生 → `Assets::read_path` → `fmt_image` 解码」。
+/// 唯一没覆盖的是最后一步 `renderer.upload`（要 GPU），而「读出来是多大」
+/// 恰恰是按钮高亮最容易被搞错的地方（拿常态尺寸去画变体 → 压扁）。
+///
+/// 资源目录不可用时跳过。
+#[test]
+fn variant_textures_are_read_from_the_real_container() {
+    if !assets_available() {
+        eprintln!("跳过：资源目录不可用");
+        return;
+    }
+    use super::load::read_variant_texture;
+
+    let assets = Assets::open_default().unwrap();
+
+    // 标题按钮：只有 %sf，而且它和常态**同尺寸**（182×30）
+    let base = read_variant_texture(&assets, "ptbtn00.t32", 'l');
+    // 先看清前提：%sl 不存在 → 返回 Err（不是 panic，也不是空尺寸）
+    assert!(
+        base.is_err(),
+        "ptbtn00l.t32 实测不存在，应当报错而不是给一张假图"
+    );
+    let (name, w, h) = read_variant_texture(&assets, "ptbtn00.t32", 'f')
+        .expect("%sf 必须能读出来")
+        .expect("ptbtn00f.t32 是贴图");
+    assert_eq!(name, "ptbtn00f.t32");
+    assert_eq!((w, h), (182, 30), "标题按钮的高亮图与常态同尺寸");
+
+    // 设置按钮：%sf / %sl 都在，且**尺寸与常态不同**（68×25 → 78×35）。
+    // 这一差异就是 `scaled_variant_size` 存在的理由。
+    let (base_name, bw, bh) = read_variant_texture(&assets, "pobtn01.t32", 'f')
+        .unwrap()
+        .unwrap();
+    assert_eq!(base_name, "pobtn01f.t32");
+    assert_eq!((bw, bh), (78, 35));
+    let normal = {
+        let bytes = assets.read_path("pobtn01.t32").unwrap();
+        let hdr = fmt_image::Header::parse(&bytes).unwrap();
+        (hdr.width, hdr.height)
+    };
+    assert_eq!(normal, (68, 25));
+    assert_ne!(
+        (bw, bh),
+        normal,
+        "变体尺寸与常态不同 —— 硬塞进常态 dest 会把它压扁"
+    );
+
+    // 没有扩展名：派生不出名字，必须报错而不是猜一个
+    assert!(read_variant_texture(&assets, "ptbtn00", 'f').is_err());
+}
+
+/// 用**真实** `ptscr00.rat` 走一遍 `SceneState::sprites()`：
+/// 悬停按钮后提交给渲染器的贴图句柄必须换成 `%sf` 那一张（且不是常态句柄）。
+///
+/// 这是「`load.rs` 真的上传了变体 + `state.rs` 真的按 `visual_for` 选」的
+/// 端到端证据。它会真开容器、真解码、但**不上传 GPU**
+/// （用一个假的 `TextureId` 代替 `Renderer::upload`），所以能在无窗口环境跑。
+///
+/// 资源目录不可用时跳过。
+#[test]
+fn real_title_scene_switches_to_focus_texture_on_hover() {
+    if !assets_available() {
+        eprintln!("跳过：资源目录不可用");
+        return;
+    }
+    use std::collections::BTreeMap;
+
+    use rt_gfx::TextureId;
+    use rt_rat_scene::{pixel_source, ButtonVisual};
+
+    use super::load::{read_variant_texture, LoadedScene};
+    use super::state::SceneState;
+
+    let assets = Assets::open_default().unwrap();
+    let raw = assets.read_path("ptscr00.rat").unwrap();
+    let rat = fmt_rat::Rat::parse(&raw).unwrap();
+    let names = rt_rat_scene::collect_textures(&rat);
+
+    // 手工建 `LoadedScene`：常态贴图给「真尺寸」，句柄用递增的假 id。
+    // 变体贴图**真的从容器读**（与 `load.rs` 同一段解码代码）。
+    let mut table = TextureTable::new();
+    let mut ids: Vec<Option<TextureId>> = Vec::new();
+    let mut next = 1000u32;
+    for name in &names {
+        let (w, h) = assets
+            .read_path(name)
+            .ok()
+            .and_then(|b| fmt_image::Header::parse(&b).ok())
+            .map(|h| (h.width, h.height))
+            .unwrap_or((0, 0));
+        table.insert(name, w, h);
+        ids.push(Some(TextureId(next)));
+        next += 1;
+    }
+    // base 贴图名 → 它的常态句柄（用来断言「换掉了」）
+    let handles: Vec<TextureId> = ids.iter().map(|i| i.expect("常态贴图应当已上传")).collect();
+    let base_handle = |base: &str| -> TextureId {
+        let i = names
+            .iter()
+            .position(|n| n.eq_ignore_ascii_case(base))
+            .expect("base 贴图应当在 collect_textures 里");
+        handles[i]
+    };
+
+    let mut variant_ids = BTreeMap::new();
+    for name in &names {
+        for suffix in super::load::BUTTON_VARIANT_SUFFIXES {
+            if let Ok(Some((vn, vw, vh))) = read_variant_texture(&assets, name, suffix) {
+                let id = TextureId(next);
+                next += 1;
+                // 变体也进尺寸表（`sprites()` 反解 stretch 时要用 base 的尺寸，
+                // 变体尺寸由 `variant_ids` 自己带，但登记进表能保持表完整）
+                table.insert(&vn, vw, vh);
+                variant_ids.insert((name.to_ascii_lowercase(), suffix), (id, vw, vh));
+            }
+        }
+    }
+    assert!(
+        !variant_ids.is_empty(),
+        "ptscr00.rat 的按钮至少该有 %sf 变体"
+    );
+
+    let scene = LoadedScene {
+        name: "ptscr00.rat".to_owned(),
+        table,
+        ids,
+        textures: Vec::new(),
+        variant_ids,
+        rat: fmt_rat::Rat::parse(&raw).unwrap(),
+    };
+    let mut state = SceneState::new(scene, None, false);
+
+    // 定格在 59（五按钮全不透明）；用与现场一致的那条路径悬停按钮 1
+    let rat = state.rat_test();
+    let plan = plan_frame(&rat, 59, &state.table_test());
+    let quad = plan
+        .visible_quads()
+        .find(|q| rat.objects()[q.source_object].button_id == 1)
+        .expect("按钮 1 在 tick 59 应当可见");
+    let base_name = {
+        let src = pixel_source(&rat, quad.source_object);
+        rat.objects()[src].name.clone()
+    };
+    let normal_handle = base_handle(&base_name);
+
+    let cx = quad.dest.x as f32 + quad.dest.w as f32 / 2.0;
+    let cy = quad.dest.y as f32 + quad.dest.h as f32 / 2.0;
+
+    // 悬停前：画常态句柄
+    let before: Vec<_> = state.sprites();
+    assert!(
+        before.iter().any(|s| s.texture == normal_handle),
+        "悬停前按钮 1 应当画常态贴图"
+    );
+
+    state
+        .button_mgr_test()
+        .on_mouse_move_reported(&plan, &rat, cx, cy, false);
+    assert_eq!(
+        state.visual_for_test(1),
+        ButtonVisual::Focus,
+        "悬停后按钮 1 必须是 Focus 态"
+    );
+    let after: Vec<_> = state.sprites();
+    let focus_handle = state
+        .variant_handle_for_test(&base_name, 'f')
+        .expect("%sf 句柄应当已登记");
+    assert!(
+        after.iter().any(|s| s.texture == focus_handle),
+        "悬停后必须提交 %sf 那张贴图"
+    );
+    assert_ne!(focus_handle, normal_handle, "变体句柄必须与常态不同");
+    assert_eq!(
+        after.len(),
+        before.len(),
+        "换贴图不该改变这一帧的四边形数量"
+    );
+
+    // 移开：回到常态句柄
+    state
+        .button_mgr_test()
+        .on_mouse_move_reported(&plan, &rat, 639.0, 479.0, false);
+    assert_eq!(state.visual_for_test(1), ButtonVisual::Normal);
+    assert!(state.sprites().iter().any(|s| s.texture == normal_handle));
+}
+
+// ---------------------------------------------------------------------------
+// 第 1 层 A：三个事件 → 三个音效的接线
+//
+// 这些测试用一个「没有容器」的 `SysSfx`（`open_with(Err)`）：它**不会真的
+// 起播放线程**（所以 CI 上不会出声、也没有设备依赖），但 `play_counts()`
+// 会如实记录三个命名入口各被调了几次。于是「上下键换选中播悬停音」
+// 这类断言可以精确到次数，而不是靠听。
+// ---------------------------------------------------------------------------
+
+/// 构造一张带若干按钮的合成 `LoadedScene`（不上传 GPU，句柄用假 id）。
+///
+/// 每个按钮都给一个 `%sf` 变体，这样「换选中 → 焦点态 → 贴图变化」也能一起断言。
+fn synthetic_scene_with_buttons_state(button_state: u32) -> super::load::LoadedScene {
+    use std::collections::BTreeMap;
+
+    use rt_gfx::TextureId;
+
+    use super::load::LoadedScene;
+
+    let objs = [
+        ("base.tbm", -1i32, 0i32, 0i32),
+        ("b1.t32", 1, 10, 10),
+        ("b2.t32", 2, 10, 60),
+        ("b3.t32", 3, 10, 110),
+    ];
+    let mut b = Vec::new();
+    b.extend_from_slice(b"RAT ");
+    b.extend_from_slice(&60u16.to_le_bytes());
+    b.extend_from_slice(&0u16.to_le_bytes());
+    b.extend_from_slice(&10u32.to_le_bytes());
+    b.extend_from_slice(&1u16.to_le_bytes());
+    b.extend_from_slice(&5u16.to_le_bytes());
+    b.extend_from_slice(&0u32.to_le_bytes());
+    b.extend_from_slice(&(objs.len() as u32).to_le_bytes());
+    for (name, id, _, _) in objs {
+        let mut rec = [0u8; 32];
+        rec[..name.len()].copy_from_slice(name.as_bytes());
+        b.extend_from_slice(&rec);
+        b.extend_from_slice(&(-1i32).to_le_bytes());
+        b.extend_from_slice(&(-1i32).to_le_bytes());
+        b.extend_from_slice(&button_state.to_le_bytes());
+        b.extend_from_slice(&id.to_le_bytes());
+        b.extend_from_slice(&0i32.to_le_bytes());
+        b.extend_from_slice(&0i32.to_le_bytes());
+    }
+    for (i, (_, _, x, y)) in objs.iter().enumerate() {
+        b.extend_from_slice(&(i as u32).to_le_bytes());
+        b.extend_from_slice(&1u32.to_le_bytes());
+        let mut key = [0u8; 40];
+        key[4..8].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        key[20..24].copy_from_slice(&100i32.to_le_bytes());
+        key[24..28].copy_from_slice(&100i32.to_le_bytes());
+        key[32..36].copy_from_slice(&x.to_le_bytes());
+        key[36..40].copy_from_slice(&y.to_le_bytes());
+        b.extend_from_slice(&key);
+    }
+
+    let mut table = TextureTable::new();
+    table.insert("base.tbm", 640, 480);
+    let mut ids = vec![Some(TextureId(1))];
+    let mut variant_ids = BTreeMap::new();
+    let mut next = 10u32;
+    for (name, id, ..) in objs {
+        if id < 0 {
+            continue;
+        }
+        table.insert(name, 40, 20);
+        ids.push(Some(TextureId(next)));
+        next += 1;
+        variant_ids.insert((name.to_owned(), 'f'), (TextureId(next), 44u32, 24u32));
+        next += 1;
+    }
+
+    LoadedScene {
+        name: "synthetic.rat".to_owned(),
+        rat: fmt_rat::Rat::parse(&b).expect("合成 RAT 必须能解析"),
+        table,
+        ids,
+        textures: Vec::new(),
+        variant_ids,
+    }
+}
+
+/// 标题/菜单按钮的实测 `state`：`0x3002` = `0x2000|0x1000|0x2`
+/// （确认音 + 悬停音 + Focus 位），见 `docs/97` §2.3 的 `ptscr00..01` 行。
+fn synthetic_scene_with_buttons() -> super::load::LoadedScene {
+    synthetic_scene_with_buttons_state(0x3002)
+}
+
+/// 上下键 / 滚轮换选中：焦点跟着走，**每次真的换了按钮**就播一次悬停音。
+///
+/// 依据 `docs/97` §1.3(4)：`Left/Up` → `0x620934C0(dir=0)`，`Right/Down` →
+/// `dir=1`，两者最后都调 `SetFocus`（切 `%sf` + `0x484A(0,0)`）。
+#[test]
+fn keyboard_selection_moves_focus_and_plays_hover_sound() {
+    use super::state::SceneState;
+
+    let mut state = SceneState::new(synthetic_scene_with_buttons(), None, false);
+    state.attach_silent_sfx_for_test();
+    assert_eq!(state.sfx_play_counts_for_test(), (0, 0, 0));
+
+    // 选中第 0 项（按钮 1），焦点对齐过去 → 播一次悬停音
+    state.select(0);
+    assert_eq!(state.focused_button_for_test(), Some(1));
+    assert_eq!(state.sfx_play_counts_for_test(), (1, 0, 0));
+
+    // 下一项：按钮 2 → 第二次悬停音
+    state.select(1);
+    assert_eq!(state.focused_button_for_test(), Some(2));
+    assert_eq!(state.sfx_play_counts_for_test(), (2, 0, 0));
+
+    // 再下一项：按钮 3
+    state.select(1);
+    assert_eq!(state.focused_button_for_test(), Some(3));
+    assert_eq!(state.sfx_play_counts_for_test(), (3, 0, 0));
+
+    // 绕回第一个也是「换了个按钮」→ 继续播
+    state.select(1);
+    assert_eq!(state.focused_button_for_test(), Some(1));
+    assert_eq!(state.sfx_play_counts_for_test(), (4, 0, 0));
+
+    // 往上退一格 → 绕到最后一个
+    state.select(-1);
+    assert_eq!(state.focused_button_for_test(), Some(3));
+    assert_eq!(state.sfx_play_counts_for_test(), (5, 0, 0));
+
+    // 焦点态确实体现在画面上（`%sf` 变体被提交）
+    assert_eq!(
+        state.visual_for_test(3),
+        rt_rat_scene::ButtonVisual::Focus,
+        "键盘选中的按钮必须是 Focus 态"
+    );
+    assert_eq!(
+        state.visual_for_test(1),
+        rt_rat_scene::ButtonVisual::Normal,
+        "没选中的按钮应当回到常态"
+    );
+}
+
+/// 鼠标悬停换按钮：`selected` 跟着走，且只在**换成另一个按钮**时播悬停音。
+///
+/// 走的是真实入口 [`super::state::SceneState::pointer_move`]（`handle` 里
+/// `InputEvent::PointerMove` 就是调它）—— 不是绕过去直接戳 `button_mgr`。
+#[test]
+fn mouse_hover_syncs_selection_and_plays_hover_once_per_button() {
+    use super::state::SceneState;
+
+    let mut state = SceneState::new(synthetic_scene_with_buttons(), None, false);
+    state.attach_silent_sfx_for_test();
+    assert_eq!(state.sfx_play_counts_for_test(), (0, 0, 0));
+
+    // 移到按钮 2 上：焦点 = 2，`selected` 跟过去，悬停音 +1
+    state.pointer_move(15.0, 65.0);
+    assert_eq!(state.focused_button_for_test(), Some(2));
+    assert_eq!(state.selected_button_for_test(), Some(2));
+    assert_eq!(state.sfx_play_counts_for_test(), (1, 0, 0));
+
+    // 在同一个按钮内继续移动：不重复播
+    state.pointer_move(20.0, 70.0);
+    assert_eq!(state.focused_button_for_test(), Some(2));
+    assert_eq!(state.sfx_play_counts_for_test(), (1, 0, 0));
+
+    // 换到按钮 3：再播一次（焦点从 2 变到 3）
+    state.pointer_move(15.0, 115.0);
+    assert_eq!(state.focused_button_for_test(), Some(3));
+    assert_eq!(state.selected_button_for_test(), Some(3));
+    assert_eq!(state.sfx_play_counts_for_test(), (2, 0, 0));
+
+    // 移到空白处：焦点清空、**不播**（KillFocus 不发 0x484A），
+    // 而且键盘游标保持不动（原版鼠标移出按钮不重置选中项）
+    state.pointer_move(600.0, 400.0);
+    assert_eq!(state.focused_button_for_test(), None);
+    assert_eq!(state.selected_button_for_test(), Some(3));
+    assert_eq!(state.sfx_play_counts_for_test(), (2, 0, 0));
+
+    // 鼠标移开后按钮 3 回到常态（焦点已清空）
+    assert_eq!(
+        state.visual_for_test(3),
+        rt_rat_scene::ButtonVisual::Normal,
+        "KillFocus 之后贴图必须回到常态"
+    );
+}
+
+/// `Enter` 确认：按按钮自己的 `notify_flags` 播**确认音**（`ses_0003.wav`）。
+#[test]
+fn confirm_plays_the_confirm_sound_for_0x2000_buttons() {
+    use super::state::SceneState;
+
+    let mut state = SceneState::new(synthetic_scene_with_buttons(), None, false);
+    state.attach_silent_sfx_for_test();
+
+    // 合成按钮的 `state = 0x3002`（含 0x2000 = 确认位）
+    state.select(1); // 选中按钮 2 → 一次悬停音
+    assert_eq!(state.sfx_play_counts_for_test(), (1, 0, 0));
+
+    state.confirm();
+    let (hover, confirm, cancel) = state.sfx_play_counts_for_test();
+    assert_eq!(confirm, 1, "确认必须播 ses_0003.wav（se_id 1）");
+    assert_eq!(cancel, 0, "确认不该播取消音");
+    assert_eq!(hover, 1, "确认不该额外播悬停音");
+}
+
+/// 没有通知位的按钮：悬停**不响**、确认**不响**。
+///
+/// 依据 `docs/97` §1.1：悬停音靠 `flags & 0x1000`（`test ah, 0x10` @ `0x62093AAF`），
+/// 点击音靠 `flags & 0x2000` / `flags & 0x4000`。所以 `state = 0x0002`
+/// （只有 Focus 位，三条通知位全 0）的按钮**一个音都不该发**。
+///
+/// ⚠ 注意 `0x3000` **不是**「没有通知位」：`0x3000 = 0x1000 | 0x2000`，
+/// 正好是悬停位 + 确认位。真实数据里所有按钮都带它俩（`0x3002` / `0x3003`），
+/// 这也是「标题菜单有悬停音和确认音」的直接原因。
+///
+/// 这条守住的是「判据来自数据，不是『点了就响一声』」——后者听起来没区别，
+/// 但会让将来真正不带音效的按钮也出声。
+#[test]
+fn buttons_without_notify_bits_stay_silent() {
+    use super::state::SceneState;
+    use rt_rat_scene::click_sound_index;
+
+    // 只有悬停位：点击不响
+    assert_eq!(click_sound_index(0x1000), None);
+    // 只有确认位：点击响（悬停不响由下面状态覆盖）
+    assert_eq!(click_sound_index(0x2000), Some(1));
+    // 真实按钮的 state：`0x3002` 同时带悬停与确认
+    assert_eq!(click_sound_index(0x3002), Some(1));
+
+    // `0x0002`（只有 Focus 位）= 无 `0x1000/0x2000/0x4000` → 悬停与确认都不响
+    let mut state = SceneState::new(synthetic_scene_with_buttons_state(0x0002), None, false);
+    state.attach_silent_sfx_for_test();
+
+    state.select(1); // 选中按钮 2（焦点换了，但按钮不带悬停通知位）
+    assert_eq!(state.focused_button_for_test(), Some(2));
+    assert_eq!(
+        state.sfx_play_counts_for_test(),
+        (0, 0, 0),
+        "不带 0x1000 的按钮悬停时不许出声"
+    );
+
+    state.confirm();
+    assert_eq!(
+        state.sfx_play_counts_for_test(),
+        (0, 0, 0),
+        "不带 0x2000/0x4000 的按钮确认时不许出声"
+    );
+
+    // Focus 态**仍然**要切图：通知位与贴图是两件事
+    assert_eq!(
+        state.visual_for_test(2),
+        rt_rat_scene::ButtonVisual::Focus,
+        "通知位只控制声音，不影响 %sf 高亮"
+    );
+}
+
+/// `Esc`：**先播取消音**（`ses_0002.wav`），再决定返回上级还是退出。
+///
+/// 依据 `docs/97` §2.3（TITLE `0x00419F3D` / SAVELOAD `0x00416137` 直呼 `PlaySysSE(2)`）。
+#[test]
+fn cancel_plays_the_cancel_sound_before_navigating() {
+    use super::state::SceneState;
+
+    let mut state = SceneState::new(synthetic_scene_with_buttons(), None, false);
+    state.attach_silent_sfx_for_test();
+
+    // 根场景：Esc = 请求退出，但音效照播
+    assert!(state.request_cancel().is_none(), "根场景没有上级");
+    assert_eq!(state.sfx_play_counts_for_test(), (0, 0, 1));
+    assert!(state.take_exit_request(), "根场景 Esc 应当请求退出窗口");
+
+    // 音效只播一次（读数那一步不该再播）
+    assert_eq!(state.sfx_play_counts_for_test(), (0, 0, 1));
+}
+
+/// 换场要保留同一个 `SysSfx`（音频属于窗口，不属于场景）。
+#[test]
+fn scene_jump_keeps_the_sfx_instance() {
+    use super::state::SceneState;
+
+    let mut state = SceneState::new(synthetic_scene_with_buttons(), None, false);
+    state.attach_silent_sfx_for_test();
+    state.select(1);
+    assert_eq!(state.sfx_play_counts_for_test(), (1, 0, 0));
+
+    // `apply_pending` 要真的加载场景（要 GPU + 资源），这里直接验那条搬移语义：
+    // `next.sfx = self.sfx.take()` —— 用 `take_sfx` 复现同一步。
+    let moved = state.take_sfx();
+    assert!(moved.is_some(), "换场时应当把 SysSfx 搬过去");
+    assert!(
+        state.take_sfx().is_none(),
+        "搬走之后旧状态不再持有它（避免两个状态同时播声音）"
+    );
 }

@@ -153,10 +153,20 @@ pub(super) fn report_scene(scene: &LoadedScene, forced_tick: Option<u32>, play: 
     }
 
     println!();
-    println!("  ↑ ↓ / ← →    移动选中项（只打印，画面不变：选中态视觉待实现）");
-    println!("  回车         打印当前选中项");
+    let variants = scene.variant_ids.len();
+    println!(
+        "按钮四态变体贴图：{} 张（%sf/%sl/%sb，容器里没有的已静默跳过）{}",
+        variants,
+        if variants == 0 {
+            "   ← ⚠ 一张都没有：悬停不会换图"
+        } else {
+            ""
+        }
+    );
+    println!("  ↑ ↓ / ← →    移动选中项（换 %sf 高亮贴图 + 播悬停音效）");
+    println!("  回车         确认当前选中项（按 notify_flags 播 ses_0003/wav）");
     println!("  滚轮         同 ↑ ↓");
-    println!("  Esc          退出");
+    println!("  Esc          返回上级 / 退出（先播 ses_0002.wav）");
     println!("  关窗按钮     退出");
     if !play && forced_tick.is_none() {
         println!();

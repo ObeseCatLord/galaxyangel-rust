@@ -14,7 +14,13 @@
 //!    枚举与计数（`EnumRatButtonID` / `GetNumRatButton`）、独占模式（`SetRatExclusiveMode` /
 //!    `IsRatExclusive` / `SetFocusRat`）、指针移动（`OnMouseMove`）、左键按下/松开
 //!    （`OnLButtonDown` / `OnLButtonUp`）、右键取消捕获（`OnRButtonDown`），以及四态贴图命名
-//!    （Normal / `%sf%s` Focus / `%sl%s` Lock / `%sb%s` Block）与降级选择规则。
+//!    （Normal / `%sf%s` Focus / `%sl%s` Locked / `%sb%s` Blocked）与降级选择规则。
+//!
+//! 3. **焦点变化的对外报告（[`FocusChange`]）**：原版 `SetFocus`（`0x62093A70`）在切到
+//!    `%sf` 的同时发 `0x484A(0, 0)` → `PlaySysSE(0)`（`ses_0001.wav`，`docs/97` §2.2）。
+//!    本层不播声音（`rt-rat-scene` 不依赖音频），但必须把「焦点从 A 变成 B」这件事
+//!    明确交出去，否则上层只能靠对比 `focused_id()` 自己猜 —— 那正是 `docs/01` 事故 7
+//!    的形状（同一判据写两遍）。
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -114,7 +120,19 @@ pub fn hit_test_rects<T>(targets: &[ClickTarget<T>], x: f32, y: f32) -> Option<&
     None
 }
 
-/// `CGRatBtnMgr` 按钮的四态贴图槽位（无独立“按下态”贴图，见 `docs/92` §2 Q3）。
+/// `CGRatBtnMgr` 按钮的四态贴图槽位（无独立“按下态”贴图，见 `docs/92` §2 Q3 与 `docs/97` §1.1）。
+///
+/// 后缀语义（`docs/97` §1.1，机器码：格式串指针表 `0x6210C6B4..0x6210C6BC`）：
+///
+/// | 变体 | 格式串 | 状态位 `[esi+0x04]` | 语义 |
+/// |---|---|---|---|
+/// | [`ButtonVisual::Normal`] | 原 `.rat` 对象名 | `0x01` | 常态 |
+/// | [`ButtonVisual::Focus`] | `"%sf%s"` | `0x02` | 鼠标悬停 / 键盘焦点高亮 |
+/// | [`ButtonVisual::Locked`] | `"%sl%s"` | `0x04` | `LockRatButton` 锁定选中态 |
+/// | [`ButtonVisual::Blocked`] | `"%sb%s"` | `0x08` | **禁用**（`EnableRatButton(..., 0)`） |
+///
+/// `%sb` **不是按下态**：`OnLButtonDown`（`0x62093C50`）只置 `g_mouse_flags |= 2` 并
+/// `SetCapture`，`OnLButtonUp`（`0x62093CA0`）只清标志并发 `0x48AB`，两者都不切贴图。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ButtonVisual {
     /// 默认常态（`<stem><ext>`）。
@@ -122,9 +140,31 @@ pub enum ButtonVisual {
     /// 悬停/焦点态（`"%sf%s"` → `<stem>f<ext>`）。
     Focus,
     /// 锁定/选中态（`"%sl%s"` → `<stem>l<ext>`）。
-    Lock,
+    Locked,
     /// 禁用/屏蔽态（`"%sb%s"` → `<stem>b<ext>`）。
-    Block,
+    Blocked,
+}
+
+impl ButtonVisual {
+    /// 本变体对应的派生后缀字符（`None` = 常态，用原名字）。
+    pub const fn suffix(self) -> Option<char> {
+        match self {
+            Self::Normal => None,
+            Self::Focus => Some('f'),
+            Self::Locked => Some('l'),
+            Self::Blocked => Some('b'),
+        }
+    }
+
+    /// 诊断用短名（`normal` / `focus` / `locked` / `blocked`）。
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Focus => "focus",
+            Self::Locked => "locked",
+            Self::Blocked => "blocked",
+        }
+    }
 }
 
 /// 记录某按钮的 `%sf%s` / `%sl%s` / `%sb%s` 变体贴图在容器中是否存在。
@@ -135,9 +175,9 @@ pub enum ButtonVisual {
 pub struct VisualAvailability {
     /// `%sf%s`（Focus）贴图是否可用。
     pub focus: bool,
-    /// `%sl%s`（Lock）贴图是否可用。
+    /// `%sl%s`（Locked）贴图是否可用。
     pub lock: bool,
-    /// `%sb%s`（Block/Disabled）贴图是否可用。
+    /// `%sb%s`（Blocked/Disabled）贴图是否可用。
     pub block: bool,
 }
 
@@ -163,30 +203,85 @@ impl Default for VisualAvailability {
     }
 }
 
+/// 按 `Iks2DGrp.dll` `CGRatBtnMgr::AddButton`（`0x62092710`）规则把基础贴图名派生成变体名。
+///
+/// [A] 依据 `docs/97` §1.2：该函数向后扫描**最后一个** `'.'`（`0x2E`）拆分主干与扩展名，
+/// 再连续 3 次 `sprintf`（`"%sf%s"` / `"%sl%s"` / `"%sb%s"`）+ 名字查找（`0x62088B30`）。
+///
+/// * `variant_name("ptbtn00.t32", 'f') == Some("ptbtn00f.t32")`
+/// * `variant_name("ptbtn00.t32", 'b') == Some("ptbtn00b.t32")`
+/// * **没有 `.` 时返回 `None`** —— 原版此时主干/扩展名拆分失败，不会派生变体名。
+///   调用方应当把它当成「这个按钮没有变体贴图」，静默跳过（不 panic、不猜名字）。
+pub fn variant_name(base: &str, suffix: char) -> Option<String> {
+    let dot = base.rfind('.')?;
+    let (stem, ext) = base.split_at(dot);
+    Some(format!("{stem}{suffix}{ext}"))
+}
+
 /// 按 `Iks2DGrp.dll` `CGRatBtnMgr::AddButton`（`0x62092710`）规则拼接四态贴图名：
 /// - `Normal`: `<stem><ext>`
 /// - `Focus`: `"%sf%s"`（如 `ptbtn00.t32` → `ptbtn00f.t32`）
-/// - `Lock`: `"%sl%s"`（如 `ptbtn00.t32` → `ptbtn00l.t32`）
-/// - `Block`: `"%sb%s"`（如 `ptbtn00.t32` → `ptbtn00b.t32`）
+/// - `Locked`: `"%sl%s"`（如 `ptbtn00.t32` → `ptbtn00l.t32`）
+/// - `Blocked`: `"%sb%s"`（如 `ptbtn00.t32` → `ptbtn00b.t32`）
 pub fn button_variant_name(base_name: &str, visual: ButtonVisual) -> String {
-    let suffix = match visual {
-        ButtonVisual::Normal => return base_name.to_owned(),
-        ButtonVisual::Focus => 'f',
-        ButtonVisual::Lock => 'l',
-        ButtonVisual::Block => 'b',
+    let Some(suffix) = visual.suffix() else {
+        return base_name.to_owned();
     };
-    if let Some(dot) = base_name.rfind('.') {
-        if !base_name[dot..].contains(['/', '\\']) {
-            let (stem, ext) = base_name.split_at(dot);
-            return format!("{stem}{suffix}{ext}");
-        }
+    match variant_name(base_name, suffix) {
+        Some(name) => name,
+        // 没有扩展名（真实数据里不存在，但这是公开函数）：按原版「主干 + 后缀」
+        // 的直觉退化，保持本函数历史上「总能给出一个名字」的约定。
+        None => format!("{base_name}{suffix}"),
     }
-    format!("{base_name}{suffix}")
+}
+
+/// 按「**Blocked > Locked > Focus > Normal**」优先级选择按钮当前该显示哪一态贴图。
+///
+/// 这是第 1 层 A 的显示判据（`docs/97` §1 的状态位语义 + 本层任务书给定的优先级）：
+/// 禁用是硬状态（`EnableRatButton(..., 0)` 连焦点都清掉，见 [`RatButtonManager::enable_button`]），
+/// 所以先判；锁定其次；最后才是悬停焦点。
+///
+/// 缺图时逐级回退（`OpenGObj` 返回 `NULL` 时原版也走回退，见 `docs/97` §1.3(3)）：
+/// 没有 `%sb` → 回退 `%sl` → 回退常态。
+pub const fn priority_visual(
+    enabled: bool,
+    focused: bool,
+    locked: bool,
+    avail: VisualAvailability,
+) -> ButtonVisual {
+    if !enabled {
+        if avail.block {
+            return ButtonVisual::Blocked;
+        }
+        if locked && avail.lock {
+            return ButtonVisual::Locked;
+        }
+        return ButtonVisual::Normal;
+    }
+    if locked && avail.lock {
+        return ButtonVisual::Locked;
+    }
+    if focused && avail.focus {
+        return ButtonVisual::Focus;
+    }
+    ButtonVisual::Normal
 }
 
 /// 按 `CGRatBtnMgr` 优先级与回退规则选择当前应显示的贴图态（`docs/92` §1.11 / §2 Q3）：
-/// - **启用时（`enabled == true`）**：`Focus` > `Lock` > `Normal`；
-/// - **禁用时（`enabled == false`）**：`Block` → `Lock`（若已锁定）→ `Normal`。
+/// - **启用时（`enabled == true`）**：`Focus` > `Locked` > `Normal`；
+/// - **禁用时（`enabled == false`）**：`Blocked` → `Locked`（若已锁定）→ `Normal`。
+///
+/// # 与 [`priority_visual`] 的关系（同一状态字段，两种组合顺序 —— 必须说清楚）
+///
+/// 本函数描述的是 `docs/97` §1.3(3) 的**事件驱动**结果：`LockRatButton(id, 1)` 时若按钮
+/// 正被聚焦，`test al, 0x02 / jne 0x62093131` 会**保持 `%sf`**，等 `KillFocus` 时才显 `%sl`。
+/// 所以「聚焦中」优先于「已锁定」。
+///
+/// 而 [`priority_visual`] 是渲染层直接对**当前状态位**排序（`Blocked > Locked > Focus`），
+/// 不模拟事件时序。两者对「已锁定且正被聚焦」给出不同答案（`Focus` vs `Locked`）；
+/// 现网里没有任何场景同时命中这两种状态（标题按钮 `state = 0x3002` 既不禁用也不锁定），
+/// 所以不影响画面。保留两套是**有意**的：事件状态机（本函数）与渲染判据（另一个）
+/// 各自被测钉住，将来接线 `LockRatButton` 时才知道该动哪一处。
 pub const fn select_button_visual(
     enabled: bool,
     focused: bool,
@@ -197,16 +292,68 @@ pub const fn select_button_visual(
         if focused && avail.focus {
             ButtonVisual::Focus
         } else if locked && avail.lock {
-            ButtonVisual::Lock
+            ButtonVisual::Locked
         } else {
             ButtonVisual::Normal
         }
     } else if avail.block {
-        ButtonVisual::Block
+        ButtonVisual::Blocked
     } else if locked && avail.lock {
-        ButtonVisual::Lock
+        ButtonVisual::Locked
     } else {
         ButtonVisual::Normal
+    }
+}
+
+/// 一次输入事件造成的**焦点变化**（`SetFocus` `0x62093A70` / `KillFocus` `0x62093AE0` 的后果）。
+///
+/// # 为什么要把「从谁变到谁」交出去，而不是让上层对比 `focused_id()`
+///
+/// 原版 `SetFocus` 自己就发 `0x484A(0, 0)` → `PlaySysSE(0)`（`ses_0001.wav`）：
+/// `test ah, 0x10`（`flags & 0x1000`）成立时 `PostMessageA(g_hwnd, 0x484A, 0, 0)`，
+/// 见 `docs/97` §1.3(1) 的 `0x62093AAF..0x62093AC4`。`KillFocus` **不发**音效。
+///
+/// 上层如果自己存一份「上一次的焦点」再对比，就等于把同一个判据写两遍
+/// （`docs/01` 事故 7 的形状）。所以这里直接把结论交出去：
+/// [`FocusChange::entered`] 为 `Some(_)` ⇔ 应当播一次悬停音效。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusChange {
+    /// 焦点没变（包括「本来就没有焦点、现在仍没有」）。
+    None,
+    /// 无焦点 → 这个按钮（`SetFocus`）。
+    Entered(i32),
+    /// 这个按钮 → 另一个按钮（`KillFocus` + `SetFocus`）。
+    Moved {
+        /// 原来的焦点按钮
+        from: i32,
+        /// 新的焦点按钮
+        to: i32,
+    },
+    /// 这个按钮 → 无焦点（`KillFocus`，**不发音效**）。
+    Left {
+        /// 失去焦点的按钮
+        from: i32,
+    },
+}
+
+impl FocusChange {
+    /// 新获得焦点的按钮；`None` = 没有按钮新获得焦点（不该播悬停音效）。
+    pub const fn entered(self) -> Option<i32> {
+        match self {
+            Self::Entered(id) => Some(id),
+            Self::Moved { to, .. } => Some(to),
+            Self::None | Self::Left { .. } => None,
+        }
+    }
+
+    /// 对应 `flags & 0x1000` 的 `0x484A(0, 0)` → `PlaySysSE(0)`（`ses_0001.wav`）。
+    pub const fn should_play_hover(self) -> bool {
+        self.entered().is_some()
+    }
+
+    /// 焦点是否真的变了（任何变体，含 `Left`）。
+    pub const fn changed(self) -> bool {
+        !matches!(self, Self::None)
     }
 }
 
@@ -219,7 +366,7 @@ pub struct RatButtonEntry {
     pub base_texture: String,
     /// 来源对象在 `Rat::objects()` 中的下标。
     pub source_object: usize,
-    /// 是否启用（`false` 时处于 Block/禁用态，对应 `bit3 = 0x08`）。
+    /// 是否启用（`false` 时处于 Blocked/禁用态，对应 `bit3 = 0x08`）。
     pub enabled: bool,
     /// 是否锁定（`bit2 = 0x04`）。
     pub locked: bool,
@@ -248,6 +395,11 @@ impl RatButtonEntry {
     pub fn visual_texture_name(&self) -> String {
         button_variant_name(&self.base_texture, self.visual())
     }
+
+    /// 该按钮当前是否可获焦点（`bit4 = 0x10` 且启用）。
+    pub const fn can_focus(&self) -> bool {
+        self.enabled && self.clickable
+    }
 }
 
 /// 左键抬起成功提交一次按钮点击后的结果（对应 `PostMessageA(..., 0x48AB, buttonID, hRatObj)`）。
@@ -265,13 +417,25 @@ impl ButtonCommit {
     /// - 否则若 `0x4000` 置位 → `Some(2)`；
     /// - 都没有 → `None`。
     pub const fn click_sound_index(self) -> Option<u8> {
-        if self.notify_flags & NOTIFY_CLICK_SOUND_1 != 0 {
-            Some(1)
-        } else if self.notify_flags & NOTIFY_CLICK_SOUND_2 != 0 {
-            Some(2)
-        } else {
-            None
-        }
+        click_sound_index(self.notify_flags)
+    }
+}
+
+/// 只看 `notify_flags` 的点击音效判据（[`ButtonCommit::click_sound_index`] 的内核）。
+///
+/// 拆出来是因为上层未必手上有一个 `ButtonCommit`（例如 `Enter` 键确认走的是
+/// 「当前选中项」而不是一次 `OnLButtonUp`），但两者的判据必须是同一个 ——
+/// 依据 `docs/97` §1.1 的 `0x2000`（`0x484A(1,1)` → `PlaySysSE(1)`）与
+/// `0x4000`（`0x484A(1,0)` → `PlaySysSE(2)`）。
+///
+/// 两条都置位时 `0x2000` 胜（对应 `0x00404AC6` 先看 `lParam != 0`）。
+pub const fn click_sound_index(notify_flags: u32) -> Option<u8> {
+    if notify_flags & NOTIFY_CLICK_SOUND_1 != 0 {
+        Some(1)
+    } else if notify_flags & NOTIFY_CLICK_SOUND_2 != 0 {
+        Some(2)
+    } else {
+        None
     }
 }
 
@@ -479,6 +643,37 @@ impl RatButtonManager {
         self.focused_button
     }
 
+    /// 按钮当前应显示的贴图态，优先级 **Blocked > Locked > Focus > Normal**。
+    ///
+    /// 未注册的 `button_id`（以及非按钮对象）返回 [`ButtonVisual::Normal`]：
+    /// 调用方在渲染路径上一定会对每个可见 quad 问一次，这里不能返回 `Option`
+    /// （那会让「这个对象不是按钮」变成一种需要单独处理的错误，而它是常态）。
+    ///
+    /// 依据：`docs/97` §1.1 的四态后缀语义 + §1.3(3) 的 `%sb`（禁用）优先回退链。
+    pub fn visual_for(&self, button_id: i32) -> ButtonVisual {
+        let Some(entry) = self.buttons.get(&button_id) else {
+            return ButtonVisual::Normal;
+        };
+        priority_visual(
+            entry.enabled,
+            entry.focused,
+            entry.locked,
+            entry.available_visuals,
+        )
+    }
+
+    /// 按钮当前应使用的变体贴图名；未注册时返回 `None`（不是按钮，用原贴图）。
+    ///
+    /// 常态时返回的**就是** `base_texture`（而不是 `variant_name` 的拷贝）：
+    /// 上层把名字拿去查纹理表，两种写法等价，但这样少一次分支。
+    pub fn visual_texture_for(&self, button_id: i32) -> Option<String> {
+        let entry = self.buttons.get(&button_id)?;
+        Some(match entry.visual() {
+            ButtonVisual::Normal => entry.base_texture.clone(),
+            other => button_variant_name(&entry.base_texture, other),
+        })
+    }
+
     /// 当前是否持有左键按下捕获（对应 `g_mouse_flags` bit1 = `0x02`）。
     pub const fn is_capturing(&self) -> bool {
         self.lbutton_captured
@@ -535,8 +730,58 @@ impl RatButtonManager {
         hit_test_rects(&targets, x, y).copied()
     }
 
+    /// 对应 `CGMan::OnMouseMove`（`0x6208AD50` → `0x62093E10`），并报告**焦点变化**。
+    ///
+    /// 返回值可以拼出一个完整的事件不变量：
+    /// * 命中可聚焦按钮 A，之前无焦点 → [`FocusChange::Entered`]`(A)`；
+    /// * 命中 B，之前是 A → [`FocusChange::Moved`]`{ from: A, to: B }`；
+    /// * 移出到空白处，之前是 A → [`FocusChange::Left`]`{ from: A }`；
+    /// * 命中同一个按钮 / 本就没焦点 → [`FocusChange::None`]。
+    ///
+    /// **M1 边界条件**：`suppressed` 仅对应 `[0x62123174]` 的 `bit2 | bit3`（键盘平滑移动插值 /
+    /// `CGRatObj` 淡入抑制），**不检查 `bit1`（左键捕获）**；因此按住左键拖拽期间移动鼠标，
+    /// 焦点仍会实时随指针更新，拖离按钮时会清空焦点从而使后续 `on_lbutton_up` 不提交点击。
+    pub fn on_mouse_move_reported(
+        &mut self,
+        plan: &ScenePlan,
+        rat: &Rat,
+        x: f32,
+        y: f32,
+        suppressed: bool,
+    ) -> FocusChange {
+        if !self.active || suppressed || self.buttons.is_empty() {
+            return FocusChange::None;
+        }
+        let hit = self.hit_test(plan, rat, x, y);
+        match (self.focused_button, hit) {
+            // 命中与本按钮相同的按钮：原版 `OnMouseMove`（`0x62093E10`）在
+            // 「命中已是焦点」时直接返回，不再调 SetFocus（否则每帧都发一次
+            // `0x484A(0,0)`，悬停音效会变成持续的了）
+            (Some(cur), Some(new)) if cur == new => FocusChange::None,
+            (None, None) => FocusChange::None,
+            (previous, hit) => {
+                let from = previous;
+                let to = hit.filter(|&id| self.buttons.get(&id).is_some_and(|e| e.can_focus()));
+                self.clear_focus();
+                if let Some(new_id) = to {
+                    if let Some(entry) = self.buttons.get_mut(&new_id) {
+                        entry.focused = true;
+                        self.focused_button = Some(new_id);
+                    }
+                }
+                match (from, to) {
+                    (None, Some(to)) => FocusChange::Entered(to),
+                    (Some(from), Some(to)) => FocusChange::Moved { from, to },
+                    (Some(from), None) => FocusChange::Left { from },
+                    (None, None) => FocusChange::None,
+                }
+            }
+        }
+    }
+
     /// 对应 `CGMan::OnMouseMove`（`0x6208AD50` → `0x62093E10`）。
     ///
+    /// 返回鼠标当前所在的按钮（无责等于 `focused_id()`）。
     /// **M1 边界条件**：`suppressed` 仅对应 `[0x62123174]` 的 `bit2 | bit3`（键盘平滑移动插值 /
     /// `CGRatObj` 淡入抑制），**不检查 `bit1`（左键捕获）**；因此按住左键拖拽期间移动鼠标，
     /// 焦点仍会实时随指针更新，拖离按钮时会清空焦点从而使后续 `on_lbutton_up` 不提交点击。
@@ -548,23 +793,84 @@ impl RatButtonManager {
         y: f32,
         suppressed: bool,
     ) -> Option<i32> {
-        if !self.active || suppressed || self.buttons.is_empty() {
-            return self.focused_button;
+        self.on_mouse_move_reported(plan, rat, x, y, suppressed);
+        self.focused_button
+    }
+
+    /// 把焦点**强制**移到指定按钮（键盘导航用，对应 `0x620934C0` → `SetFocus`）。
+    ///
+    /// 与原版一致的三条约束：
+    /// * 按钮必须已注册且【enabled && clickable】（`CanFocus`，`0x62093A00`），否则什么也不做；
+    /// * 已经是这个按钮的焦点时什么都不做 —— `SetFocus` 会重发 `0x484A(0, 0)`，
+    ///   但那是在按键导航真的切换了目标时才会走到；这里先手住它，
+    ///   否则按住方向键会不停重播悬停音效；
+    /// * 移动前先 `KillFocus`（清旧按钮的 `focused`），与 `0x62093B80` 的分支一致。
+    pub fn focus_button(&mut self, button_id: i32) -> FocusChange {
+        if !self.active {
+            return FocusChange::None;
         }
-        let hit = self.hit_test(plan, rat, x, y);
-        if hit == self.focused_button {
-            return self.focused_button;
+        if self.focused_button == Some(button_id) {
+            return FocusChange::None;
         }
+        if !self
+            .buttons
+            .get(&button_id)
+            .is_some_and(RatButtonEntry::can_focus)
+        {
+            return FocusChange::None;
+        }
+        let from = self.focused_button;
         self.clear_focus();
-        if let Some(new_id) = hit {
-            if let Some(entry) = self.buttons.get_mut(&new_id) {
-                if entry.enabled && entry.clickable {
-                    entry.focused = true;
-                    self.focused_button = Some(new_id);
+        if let Some(entry) = self.buttons.get_mut(&button_id) {
+            entry.focused = true;
+            self.focused_button = Some(button_id);
+        }
+        match from {
+            None => FocusChange::Entered(button_id),
+            Some(from) => FocusChange::Moved {
+                from,
+                to: button_id,
+            },
+        }
+    }
+
+    /// 按「下一个可聚焦按钮」循环移动焦点（键盘导航，`0x620934C0(dir)`）。
+    ///
+    /// `dir > 0` = 向后（`Right` / `Down`，`0x27`/`0x28`），`dir < 0` = 向前
+    /// （`Left` / `Up`，`0x25`/`0x26`），**绕回两端**（原版是环形遍历）。
+    /// 没有可聚焦按钮时返回 [`FocusChange::None`]。
+    pub fn cycle_focus(&mut self, dir: isize) -> FocusChange {
+        let ids: Vec<i32> = self
+            .buttons
+            .values()
+            .filter(|e| e.can_focus())
+            .map(|e| e.button_id)
+            .collect();
+        if ids.is_empty() {
+            return FocusChange::None;
+        }
+        let n = ids.len() as isize;
+        let step = if dir >= 0 { 1 } else { -1 };
+        let cur = self
+            .focused_button
+            .and_then(|id| ids.iter().position(|&i| i == id))
+            .map(|i| i as isize);
+        let next = match cur {
+            // 尚无焦点：向后从第一个开始，向前从最后一个开始（与 `0x620934C0` 的初始位置一致）
+            None => {
+                if step > 0 {
+                    0
+                } else {
+                    n - 1
                 }
             }
+            Some(i) => (i + step).rem_euclid(n),
+        };
+        let target = ids[next as usize];
+        if self.focused_button == Some(target) {
+            return FocusChange::None;
         }
-        self.focused_button
+        self.focus_button(target)
     }
 
     /// 对应 `CGMan::OnLButtonDown`（`0x6208AC70` → `0x62093C50`）。
@@ -807,11 +1113,11 @@ mod tests {
             "ptbtn00f.t32"
         );
         assert_eq!(
-            button_variant_name("ptbtn00.t32", ButtonVisual::Lock),
+            button_variant_name("ptbtn00.t32", ButtonVisual::Locked),
             "ptbtn00l.t32"
         );
         assert_eq!(
-            button_variant_name("ptbtn00.t32", ButtonVisual::Block),
+            button_variant_name("ptbtn00.t32", ButtonVisual::Blocked),
             "ptbtn00b.t32"
         );
 
@@ -824,17 +1130,17 @@ mod tests {
         assert_eq!(mgr.button(1).unwrap().visual(), ButtonVisual::Normal);
         assert!(mgr.lock_button(1, true));
         assert!(!mgr.lock_button(1, true), "double lock returns false");
-        assert_eq!(mgr.button(1).unwrap().visual(), ButtonVisual::Lock);
+        assert_eq!(mgr.button(1).unwrap().visual(), ButtonVisual::Locked);
 
         // Hovering while locked shows Focus; moving away returns to Lock
         mgr.on_mouse_move(&plan, &rat, 15.0, 15.0, false);
         assert_eq!(mgr.button(1).unwrap().visual(), ButtonVisual::Focus);
         mgr.on_mouse_move(&plan, &rat, 200.0, 200.0, false);
-        assert_eq!(mgr.button(1).unwrap().visual(), ButtonVisual::Lock);
+        assert_eq!(mgr.button(1).unwrap().visual(), ButtonVisual::Locked);
 
         // Disabled with Block available -> Block
         mgr.enable_button(1, false);
-        assert_eq!(mgr.button(1).unwrap().visual(), ButtonVisual::Block);
+        assert_eq!(mgr.button(1).unwrap().visual(), ButtonVisual::Blocked);
 
         // Disabled without Block, while locked -> falls back to Lock
         mgr.set_available_visuals(
@@ -845,7 +1151,7 @@ mod tests {
                 block: false,
             },
         );
-        assert_eq!(mgr.button(1).unwrap().visual(), ButtonVisual::Lock);
+        assert_eq!(mgr.button(1).unwrap().visual(), ButtonVisual::Locked);
 
         // Unlock while disabled & no Block -> falls back to Normal
         assert!(mgr.lock_button(1, false));
@@ -855,6 +1161,363 @@ mod tests {
         // Missing %sl%s prevents locking (faithful to 0x620930C4)
         mgr.set_available_visuals(1, VisualAvailability::NONE);
         assert!(!mgr.lock_button(1, true));
+    }
+
+    // -----------------------------------------------------------------------
+    // 第 1 层 A：`variant_name` / `visual_for` / `FocusChange`
+    // -----------------------------------------------------------------------
+
+    /// `variant_name` 必须**按最后一个 `.` 拆分**，且没有 `.` 时返回 `None`。
+    ///
+    /// 依据 `docs/97` §1.2：`0x62092710` 向后扫描最后一个 `'.'`（`0x2E`）
+    /// 拆成主干 + 扩展名，再 `sprintf("%sf%s")`。没有 `.` 就不可能派生。
+    #[test]
+    fn variant_name_splits_on_the_last_dot_and_rejects_missing_dot() {
+        // 真实按钮名（ptscr00.rat / poscr01.rat / pxscr00.rat 里都有）
+        assert_eq!(
+            variant_name("ptbtn00.t32", 'f'),
+            Some("ptbtn00f.t32".into())
+        );
+        assert_eq!(
+            variant_name("pobtn01.t32", 'l'),
+            Some("pobtn01l.t32".into())
+        );
+        assert_eq!(
+            variant_name("pqbtn00.t32", 'b'),
+            Some("pqbtn00b.t32".into())
+        );
+        // `.tan` 也是真实数据（pxscr00.rat 的 pxbtn01.tan 有 f/l/b 三张）
+        assert_eq!(
+            variant_name("pxbtn01.tan", 'b'),
+            Some("pxbtn01b.tan".into())
+        );
+
+        // 多个点：拆**最后一个**（与机器码「向后扫描」一致）
+        assert_eq!(variant_name("a.b.t32", 'f'), Some("a.bf.t32".into()));
+
+        // 没有 `.` → None（不许凭空编一个名字）
+        assert_eq!(variant_name("ptbtn00", 'f'), None);
+        assert_eq!(variant_name("", 'f'), None);
+        // 后缀插在扩展名前方，`stem` 里有什么都不影响
+        assert_eq!(variant_name("a/b.t32", 'f'), Some("a/bf.t32".into()));
+
+        // `button_variant_name` 是 `variant_name` 之上的便捷封装：
+        // 常态原样返回，变体走 `variant_name`，无扩展名退化为「名字 + 后缀」
+        assert_eq!(
+            button_variant_name("ptbtn00.t32", ButtonVisual::Normal),
+            "ptbtn00.t32"
+        );
+        assert_eq!(
+            button_variant_name("ptbtn00.t32", ButtonVisual::Focus),
+            "ptbtn00f.t32"
+        );
+        assert_eq!(button_variant_name("noext", ButtonVisual::Focus), "noextf");
+    }
+
+    /// `ButtonVisual::suffix` / `key` 与 `docs/97` §1.1 的后缀表一致，
+    /// 且 `%sb` 的语义是 **Blocked（禁用）**，不是按下态。
+    #[test]
+    fn button_visual_suffixes_match_the_documented_table() {
+        assert_eq!(ButtonVisual::Normal.suffix(), None);
+        assert_eq!(ButtonVisual::Focus.suffix(), Some('f'));
+        assert_eq!(ButtonVisual::Locked.suffix(), Some('l'));
+        assert_eq!(ButtonVisual::Blocked.suffix(), Some('b'));
+        assert_eq!(ButtonVisual::Normal.key(), "normal");
+        assert_eq!(ButtonVisual::Focus.key(), "focus");
+        assert_eq!(ButtonVisual::Locked.key(), "locked");
+        assert_eq!(ButtonVisual::Blocked.key(), "blocked");
+        // 四态互不相等（不做成别名）
+        let all = [
+            ButtonVisual::Normal,
+            ButtonVisual::Focus,
+            ButtonVisual::Locked,
+            ButtonVisual::Blocked,
+        ];
+        for (i, a) in all.iter().enumerate() {
+            for (j, b) in all.iter().enumerate() {
+                assert_eq!(i == j, a == b, "{a:?} 与 {b:?} 的相等性不对");
+            }
+        }
+    }
+
+    /// `visual_for` 的优先级：**Blocked > Locked > Focus > Normal**。
+    ///
+    /// 禁用态优先于锁定态优先于悬停态；缺图时逐级回退（`%sb` → `%sl` → 常态）。
+    #[test]
+    fn visual_for_priorities_are_blocked_then_locked_then_focus() {
+        let objs = [
+            ("b1.t32", 1, 0x3000, (10, 10), (40, 20)),
+            ("b2.t32", 2, 0x3000, (10, 100), (40, 20)),
+        ];
+        let rat = build_test_rat(&objs);
+        let plan = plan_for(&rat, &objs);
+        let mut mgr = RatButtonManager::from_rat(&rat);
+
+        // 未注册的 button_id / 非按钮：Normal（渲染路径会对每个 quad 问一次）
+        assert_eq!(mgr.visual_for(999), ButtonVisual::Normal);
+        assert_eq!(mgr.visual_for(-1), ButtonVisual::Normal);
+
+        // Normal → Focus（鼠标悬停）
+        assert_eq!(mgr.visual_for(1), ButtonVisual::Normal);
+        assert_eq!(mgr.on_mouse_move(&plan, &rat, 15.0, 15.0, false), Some(1));
+        assert_eq!(mgr.visual_for(1), ButtonVisual::Focus);
+
+        // Focus → Locked（锁定后鼠标移开）
+        assert!(mgr.lock_button(1, true));
+        assert_eq!(mgr.on_mouse_move(&plan, &rat, 500.0, 400.0, false), None);
+        assert_eq!(mgr.visual_for(1), ButtonVisual::Locked);
+
+        // Locked + 悬停 → 按本任务的优先级 Locked > Focus
+        assert_eq!(mgr.on_mouse_move(&plan, &rat, 15.0, 15.0, false), Some(1));
+        assert_eq!(mgr.visual_for(1), ButtonVisual::Locked);
+
+        // Locked → Blocked（禁用）
+        assert!(mgr.enable_button(1, false));
+        assert_eq!(mgr.visual_for(1), ButtonVisual::Blocked);
+
+        // 缺 %sb → 回退 %sl
+        mgr.set_available_visuals(
+            1,
+            VisualAvailability {
+                focus: true,
+                lock: true,
+                block: false,
+            },
+        );
+        assert_eq!(mgr.visual_for(1), ButtonVisual::Locked);
+
+        // 缺 %sb 且未锁定 → 回退常态（即使曾经聚焦过）
+        assert!(mgr.lock_button(1, false));
+        assert_eq!(mgr.visual_for(1), ButtonVisual::Normal);
+
+        // 复位后验证 Button 2 完全不受影响（状态不串号）
+        assert_eq!(mgr.visual_for(2), ButtonVisual::Normal);
+    }
+
+    /// `visual_for` 是渲染判据（`Blocked > Locked > Focus`），必须与
+    /// [`RatButtonEntry::visual`] 这个**事件状态**判据在除「已锁定且被聚焦」以外的
+    /// 所有组合上给出同一答案；那个唯一分岐要**显式钉住**（详见 [`priority_visual`]。
+    #[test]
+    fn visual_for_agrees_with_entry_visual_except_when_locked_and_focused() {
+        use super::VisualAvailability as V;
+        // 启用/禁用 × 锁定 × 聚焦 × 缺图 = 穷举 2*2*2*3 种组合
+        for enabled in [true, false] {
+            for focused in [true, false] {
+                for locked in [true, false] {
+                    for avail in [
+                        V::ALL,
+                        V::NONE,
+                        V {
+                            focus: true,
+                            lock: false,
+                            block: true,
+                        },
+                    ] {
+                        let event = select_button_visual(enabled, focused, locked, avail);
+                        let render = priority_visual(enabled, focused, locked, avail);
+                        if enabled && focused && locked && avail.lock {
+                            // 已知且**有意**的分岐：事件侧保持 `%sf`（`0x620930CF`
+                            // `test al, 0x02 / jne` 不做切图），渲染侧按本任务的
+                            // Blocked > Locked > Focus 排序。标题场景永不锁定，
+                            // 所以两者不影响画面；将来接线 LockRatButton 时
+                            // 必须回到这里对齐（而不只是改一处）。
+                            assert_eq!(event, ButtonVisual::Focus);
+                            assert_eq!(render, ButtonVisual::Locked);
+                        } else {
+                            assert_eq!(
+                                event, render,
+                                "enabled={enabled} focused={focused} locked={locked}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// `visual_for` 与 `RatButtonEntry::visual_texture_name` 在同一种状态下
+    /// 必须给出同一张贴图名（`visual_for` 是它的投影，不是另一套规则）。
+    #[test]
+    fn visual_texture_for_matches_entry_visual_texture_name() {
+        let objs = [("ptbtn00.t32", 3, 0x3002, (10, 10), (40, 20))];
+        let rat = build_test_rat(&objs);
+        let plan = plan_for(&rat, &objs);
+        let mut mgr = RatButtonManager::from_rat(&rat);
+
+        // 常态：就是基础贴图名本身
+        assert_eq!(mgr.visual_texture_for(3).as_deref(), Some("ptbtn00.t32"));
+        assert_eq!(mgr.visual_for(3), ButtonVisual::Normal);
+
+        // 悬停：`%sf`
+        mgr.on_mouse_move(&plan, &rat, 15.0, 15.0, false);
+        assert_eq!(mgr.visual_for(3), ButtonVisual::Focus);
+        assert_eq!(mgr.visual_texture_for(3).as_deref(), Some("ptbtn00f.t32"));
+
+        // 禁用：`%sb`
+        mgr.enable_button(3, false);
+        assert_eq!(mgr.visual_for(3), ButtonVisual::Blocked);
+        assert_eq!(mgr.visual_texture_for(3).as_deref(), Some("ptbtn00b.t32"));
+
+        // 启用 + 锁定：两边都是 `%sl`（此处无分岐）
+        assert!(mgr.enable_button(3, true));
+        assert!(mgr.lock_button(3, true));
+        mgr.clear_focus();
+        let entry = mgr.button(3).expect("按钮已注册");
+        assert_eq!(mgr.visual_for(3), entry.visual());
+        assert_eq!(
+            mgr.visual_texture_for(3).as_deref(),
+            Some(entry.visual_texture_name().as_str())
+        );
+        assert_eq!(mgr.visual_texture_for(3).as_deref(), Some("ptbtn00l.t32"));
+
+        // 未注册的按钮没有变体名（**不是**空串，免得调用方拿空名字去查纹理）
+        assert_eq!(mgr.visual_texture_for(999), None);
+    }
+
+    /// `on_mouse_move_reported` 必须让调用方知道焦点「从谁变到谁」，
+    /// 且只有**新获得焦点**时才该播悬停音效（`0x484A(0,0)` → `PlaySysSE(0)`）。
+    ///
+    /// 依据 `docs/97` §1.3(1)：`SetFocus` 发 `0x484A(0, 0)`；`KillFocus` **不发**。
+    #[test]
+    fn mouse_move_reports_focus_transitions_for_the_hover_sound() {
+        let objs = [
+            ("b1.t32", 1, 0x1002, (10, 10), (40, 20)),
+            ("b2.t32", 2, 0x1002, (100, 10), (40, 20)),
+        ];
+        let rat = build_test_rat(&objs);
+        let plan = plan_for(&rat, &objs);
+        let mut mgr = RatButtonManager::from_rat(&rat);
+
+        // 空白 → 按钮 1：Entered(1)，要播悬停音效
+        let c = mgr.on_mouse_move_reported(&plan, &rat, 500.0, 400.0, false);
+        assert_eq!(c, FocusChange::None);
+        assert!(!c.should_play_hover());
+
+        let c = mgr.on_mouse_move_reported(&plan, &rat, 15.0, 15.0, false);
+        assert_eq!(c, FocusChange::Entered(1));
+        assert_eq!(c.entered(), Some(1));
+        assert!(c.should_play_hover());
+        assert!(c.changed());
+
+        // 同一按钮上再移动：不重复播（原版命中已聚焦按钮时直接返回）
+        let c = mgr.on_mouse_move_reported(&plan, &rat, 20.0, 20.0, false);
+        assert_eq!(c, FocusChange::None);
+        assert!(!c.should_play_hover());
+
+        // 1 → 2：Moved，要播（SetFocus 切了目标）
+        let c = mgr.on_mouse_move_reported(&plan, &rat, 110.0, 15.0, false);
+        assert_eq!(c, FocusChange::Moved { from: 1, to: 2 });
+        assert_eq!(c.entered(), Some(2));
+        assert!(c.should_play_hover());
+
+        // 2 → 空白：Left，**不播**
+        let c = mgr.on_mouse_move_reported(&plan, &rat, 500.0, 400.0, false);
+        assert_eq!(c, FocusChange::Left { from: 2 });
+        assert_eq!(c.entered(), None);
+        assert!(!c.should_play_hover());
+        assert!(c.changed());
+
+        // 被抑制（淡入 / 键盘插值）时不许改焦点、也不许报变化
+        assert_eq!(
+            mgr.on_mouse_move_reported(&plan, &rat, 15.0, 15.0, true),
+            FocusChange::None
+        );
+        assert_eq!(mgr.focused_id(), None);
+    }
+
+    /// 禁用（Blocked）的按钮**不能**获得焦点：悬停到它上面既不改焦点也不播音效。
+    ///
+    /// 依据 `docs/97` §1.3(3)：`EnableRatButton(id, 0)` 在有 `%sb` 时会清
+    /// `bit1|bit4`（`and ecx, 0xFFFFFFED`），即「禁止获焦点」。
+    #[test]
+    fn disabled_button_never_enters_focus() {
+        let objs = [
+            ("b1.t32", 1, 0x3000, (10, 10), (40, 20)),
+            ("b2.t32", 2, 0x3000, (100, 10), (40, 20)),
+        ];
+        let rat = build_test_rat(&objs);
+        let plan = plan_for(&rat, &objs);
+        let mut mgr = RatButtonManager::from_rat(&rat);
+
+        assert!(mgr.enable_button(2, false));
+        let c = mgr.on_mouse_move_reported(&plan, &rat, 110.0, 15.0, false);
+        assert_eq!(c, FocusChange::None);
+        assert_eq!(mgr.focused_id(), None);
+        assert_eq!(mgr.visual_for(2), ButtonVisual::Blocked);
+
+        // 移回可用按钮时可以正常获得焦点
+        let c = mgr.on_mouse_move_reported(&plan, &rat, 15.0, 15.0, false);
+        assert_eq!(c, FocusChange::Entered(1));
+    }
+
+    /// 键盘导航：`cycle_focus(+1)` 逐个向后走、末尾绕回开头，`-1` 反向。
+    ///
+    /// 依据 `docs/97` §1.3(4)：`0x620934C0(dir)` 环形查找下一个 `CanFocus` 按钮。
+    #[test]
+    fn cycle_focus_walks_the_focusable_buttons_in_a_ring() {
+        let objs = [
+            ("b1.t32", 1, 0x3000, (10, 10), (20, 20)),
+            ("b2.t32", 2, 0x3000, (40, 10), (20, 20)),
+            ("b3.t32", 3, 0x3000, (70, 10), (20, 20)),
+        ];
+        let rat = build_test_rat(&objs);
+        let mut mgr = RatButtonManager::from_rat(&rat);
+
+        // 无焦点时向后从第一个开始，向前从最后一个开始
+        assert_eq!(mgr.cycle_focus(1), FocusChange::Entered(1));
+        assert!(mgr.visual_for(1) == ButtonVisual::Focus);
+        assert_eq!(mgr.cycle_focus(1), FocusChange::Moved { from: 1, to: 2 });
+        assert_eq!(mgr.visual_for(1), ButtonVisual::Normal);
+        assert_eq!(mgr.visual_for(2), ButtonVisual::Focus);
+        assert_eq!(mgr.cycle_focus(1), FocusChange::Moved { from: 2, to: 3 });
+        // 末尾绕回开头
+        assert_eq!(mgr.cycle_focus(1), FocusChange::Moved { from: 3, to: 1 });
+        // 反向：1 → 3
+        assert_eq!(mgr.cycle_focus(-1), FocusChange::Moved { from: 1, to: 3 });
+
+        // 清零后反向首次：从最后一个开始
+        mgr.clear_focus();
+        assert_eq!(mgr.cycle_focus(-1), FocusChange::Entered(3));
+
+        // 禁用的按钮被跳过
+        mgr.enable_button(2, false);
+        mgr.clear_focus();
+        assert_eq!(mgr.cycle_focus(1), FocusChange::Entered(1));
+        assert_eq!(mgr.cycle_focus(1), FocusChange::Moved { from: 1, to: 3 });
+
+        // 全部禁用：只禁 2，还剩 1/3；再把 1、3 也禁掉
+        mgr.enable_button(1, false);
+        mgr.enable_button(3, false);
+        mgr.clear_focus();
+        assert_eq!(mgr.cycle_focus(1), FocusChange::None);
+
+        // 管理器失活时也不许移动焦点
+        assert!(mgr.enable_button(1, true));
+        mgr.set_active(false);
+        assert_eq!(mgr.cycle_focus(1), FocusChange::None);
+    }
+
+    /// `focus_button` 可以指定焦点，但对「已是焦点」/「不可聚焦」都返回 None。
+    #[test]
+    fn focus_button_respects_can_focus_and_never_replays_the_sound() {
+        let objs = [
+            ("b1.t32", 1, 0x1002, (10, 10), (20, 20)),
+            ("b2.t32", 2, 0x1002, (40, 10), (20, 20)),
+        ];
+        let rat = build_test_rat(&objs);
+        let mut mgr = RatButtonManager::from_rat(&rat);
+
+        assert_eq!(mgr.focus_button(9), FocusChange::None);
+        assert_eq!(mgr.focus_button(1), FocusChange::Entered(1));
+        // 已经是焦点：不重复发（否则按住方向键会一直响）
+        assert_eq!(mgr.focus_button(1), FocusChange::None);
+        assert_eq!(mgr.focus_button(2), FocusChange::Moved { from: 1, to: 2 });
+
+        // 禁用后不可聚焦；焦点被清掉后也无法再指过去
+        assert!(mgr.enable_button(2, false));
+        assert_eq!(mgr.focused_id(), None);
+        assert_eq!(mgr.focus_button(2), FocusChange::None);
+        assert_eq!(mgr.focused_id(), None);
     }
 
     #[test]

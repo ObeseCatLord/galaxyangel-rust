@@ -232,6 +232,15 @@ pub(crate) fn windowed_title(
         None
     };
 
+    // 系统音效（悬停 / 确认 / 取消）：`PlaySysSE` 的移植（`docs/97` §2）。
+    //
+    // 与 BGM 不同，系统音效**所有** `.rat` 界面都要（CONFIG / ALBUM / DIALOG /
+    // SAVELOAD 全都共用同一套 `0x484A` → `PlaySysSE`，见 `docs/97` §2.3），
+    // 所以它不挂在 `scene == DEFAULT_SCENE` 这个条件里。
+    //
+    // 失败只打印、不阻断开窗：没有声卡的机器仍然要能按按钮（CI / 远程桌面）。
+    let mut sys_sfx = Some(start_sys_sfx());
+
     // 诊断截图（只在设了 `GA_SHOT_DIR` 时启用，未设时为 `None`，零开销）。
     let mut title_shot = TitleShot::from_env();
 
@@ -263,6 +272,10 @@ pub(crate) fn windowed_title(
 
             report_scene(&loaded, tick, play);
             let mut state = SceneState::new(loaded, tick, play);
+            // 系统音效实例属于**窗口**：`on_ready` 只跑一次，之后换场由
+            // `SceneState::apply_pending` 把同一个实例搬到新的状态上
+            // （见那里的 `next.sfx = self.sfx.take()`），所以这里挂一次就够。
+            state.attach_sfx(sys_sfx.take().expect("on_ready 只跑一次"));
             state.started = Some(Instant::now());
             let sprites = state.sprites();
             // 状态要留给 on_input，所以先算一次绘制列表再存进去
@@ -358,6 +371,17 @@ pub(crate) fn windowed_title(
         report_bgm(bgm.stop());
     }
 
+    // 系统音效的收尾：`SysSfx` 在 `Drop` 里也会停三路，但只有读到它才能
+    // 把「这次运行一共触发了多少次悬停/确认/取消」打出来 ——
+    // 那是「按钮音效真的接线了」在终端里唯一可核对的数字（听感不可断言）。
+    //
+    // 不这样做的话，`--debug title` 跑完后只能看到「每按一次就一行 se_id=N」，
+    // 数不出总数，也没法确认三个入口**各自**都被走到过。
+    match shared.borrow_mut().as_mut() {
+        Some(state) => report_sys_sfx(state.take_sfx()),
+        None => println!("系统音效：本次运行没有加载成功的场景，未触发"),
+    }
+
     // 玩家点过「新游戏」没有。
     //
     // # 为什么不能在这里读状态
@@ -393,6 +417,59 @@ pub(crate) fn windowed_title(
             TitleOutcome::Failed
         }
     }
+}
+
+/// 打印系统音效的收尾统计（与 [`report_bgm`] 同形）。
+///
+/// 停三路会等线程收尾（最多「一个缓冲 + 100 ms 淡出」），换来「关窗不咔」。
+fn report_sys_sfx(sfx: Option<crate::audio::sys_sfx::SysSfx>) {
+    let Some(mut sfx) = sfx else {
+        return;
+    };
+    // 先读数再停（`stop_all` 不改变计数，但读的顺序更直观）
+    let (hover, confirm, cancel) = sfx.play_counts();
+    let (requested, started) = sfx.counts();
+    sfx.stop_all();
+    println!(
+        "系统音效收尾：悬停 {hover} 次 / 确认 {confirm} 次 / 取消 {cancel} 次\
+         （共请求 {requested}，实际起播线程 {started}）"
+    );
+    for why in sfx.diagnostics() {
+        eprintln!("  [系统音效] {why}");
+    }
+}
+
+/// 起系统音效播放器（`PlaySysSE`）。
+///
+/// 不返回 `Option`：`SysSfx::open()` 自己会把「容器打不开」记进诊断，
+/// 之后每次播放都是空操作。这样 `SceneState` 那边不用为「有没有音频」
+/// 分叉 —— 它只需要知道「有个东西可以调 play_hover()」。
+///
+/// 打印一行说明**映射表**，因为「按了按钮没声音」最可能的两种原因是
+/// 「容器里没有 `ses_0001.wav`」和「机器没声卡」，而这两条在终端上
+/// 长得完全一样 —— 先把映射打出来，至少能排除第一种。
+fn start_sys_sfx() -> crate::audio::sys_sfx::SysSfx {
+    use crate::audio::sys_sfx::SYS_SFX;
+    let sfx = crate::audio::sys_sfx::SysSfx::open();
+    let (hover_name, confirm_name, cancel_name) = (SYS_SFX[0].1, SYS_SFX[1].1, SYS_SFX[2].1);
+    println!(
+        "系统音效: 悬停 {hover_name} / 确认 {confirm_name} / 取消 {cancel_name}\
+         （ga_syssnd.idx {}, 增益 {}）",
+        if sfx.index_loaded() {
+            "已读到"
+        } else {
+            "读不到，用内置映射"
+        },
+        crate::audio::gain::DEFAULT_SE_GAIN
+    );
+    for over in sfx.index_overrides() {
+        println!("  [索引覆盖] se_id {} → {}", over.0, over.1);
+    }
+    for why in sfx.diagnostics() {
+        eprintln!("  [系统音效] {why}");
+    }
+    debug_assert_eq!(sfx.counts(), (0, 0), "开窗时不该已经放过声音");
+    sfx
 }
 
 /// 起标题 BGM（原版参数：增益 700、3000 ms sin 淡入、循环）。

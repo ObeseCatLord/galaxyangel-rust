@@ -3,9 +3,25 @@
 //! 职责：`LoadedScene` / `TextureInfo` / `SceneError` 三个数据类型，
 //! 以及 `load_one`（单张贴图）与 `load_scene`（整张场景）两个加载入口。
 //! 不含任何动画、绘制或路由逻辑。
+//!
+//! # 按钮四态变体贴图（第 1 层 A）
+//!
+//! 原版加载 `.rat` 时，只要对象的 `button_id != -1` 且 `%sf%s` / `%sl%s` / `%sb%s`
+//! 三张派生贴图**在容器里存在**，就会把它们一起打开（`0x62092710` 的
+//! 三次 `sprintf` + `0x62088B30` 查找；`docs/97` §1.2）。之后悬停/锁定/禁用
+//! 只是切显示哪一张（`0x62092C60`）。
+//!
+//! 所以这里也必须**在加载期就把变体传上去**：它不只是「多加载几张图」，
+//! 它决定了运行期「这张按钮按下去有没有高亮」。容器里没有的就静默跳过
+//! （原版 `OpenGObj` 返回 `NULL` 时不报错，只是把该态降级）。
+//!
+//! 变体名一律走 [`variant_name`]（`rt-rat-scene`）：名字的拼法只有一处真相，
+//! 上层不必（也不许）自己拼 `format!("{stem}f{ext}")`。
+
+use std::collections::BTreeMap;
 
 use rt_gfx::{Renderer, TextureId};
-use rt_rat_scene::{collect_textures, TextureTable};
+use rt_rat_scene::{collect_textures, variant_name, TextureTable};
 
 use crate::assets_source::Assets;
 
@@ -16,6 +32,12 @@ use crate::assets_source::Assets;
 /// 让诊断输出能写「本来就不是贴图」而不是一句解码错误 —— **不试图去修它**：
 /// 给它们填 0 面积，`plan_frame` 会把对应四边形标成 `visible == false`。
 pub(super) const NON_TEXTURE_EXTENSIONS: [&str; 2] = ["prm", "tan"];
+
+/// 按钮四态变体要额外尝试的后缀（顺序 = `docs/97` §1.1 的 `Focus` / `Locked` / `Blocked`）。
+///
+/// 只穷举**后缀字符**而不写三个具名常量：名字的拼法只有一处真相
+/// （[`variant_name`]），多一层映射只会多一处能写错的地方。
+pub(super) const BUTTON_VARIANT_SUFFIXES: [char; 3] = ['f', 'l', 'b'];
 
 /// 一个已装好的 `.rat` 场景：描述表 + 名称→尺寸表 + 名称→GPU 句柄。
 pub(super) struct LoadedScene {
@@ -29,6 +51,42 @@ pub(super) struct LoadedScene {
     pub(super) ids: Vec<Option<TextureId>>,
     /// 每张贴图的诊断状态（给终端输出用）
     pub(super) textures: Vec<TextureInfo>,
+    /// 已上传的按钮变体贴图。
+    ///
+    /// 键：`(base 贴图名小写, 变体后缀)`；值：该变体的 GPU 句柄与尺寸。
+    ///
+    /// # 为什么键是「贴图名 + 后缀」而不是 `button_id`
+    ///
+    /// 变体名是从**贴图名**派生的（`"%sf%s"` 只吃主干 + 扩展名，根本不知道
+    /// `button_id`，`docs/97` §1.2），所以「这个按钮有没有高亮图」本来就是
+    /// 贴图名层面的问题。用 `button_id` 当键既会漏掉 `lMaster` 副本，
+    /// 又会在两张 `.rat` 用同一个编号指向不同贴图时给出错答案。
+    pub(super) variant_ids: BTreeMap<(String, char), (TextureId, u32, u32)>,
+}
+
+impl LoadedScene {
+    /// 取某张贴图某个变体的 `(GPU 句柄, 宽, 高)`。
+    ///
+    /// 返回 `None` = 容器里没有这张变体（或解码失败），调用方应回退到常态贴图。
+    /// **不做名字拼接**：拼法在 [`variant_name`] 里，这里只查已经在加载期算好的表。
+    pub(super) fn variant(&self, base_name: &str, suffix: char) -> Option<(TextureId, u32, u32)> {
+        self.variant_ids
+            .get(&(base_name.to_ascii_lowercase(), suffix))
+            .copied()
+    }
+
+    /// 对象下标 `obj` 的像素来源贴图名（沿 `lMaster` 解析）。
+    ///
+    /// `sprites()` 用它把「这个 quad 是哪个按钮」翻成「该显示哪张变体」。
+    pub(super) fn object_texture_name(&self, obj: usize) -> Option<&str> {
+        let src = rt_rat_scene::pixel_source(&self.rat, obj);
+        let name = &self.rat.objects().get(src)?.name;
+        if name.is_empty() {
+            None
+        } else {
+            Some(name)
+        }
+    }
 }
 
 /// 一张贴图的加载结果，纯粹为了打印得清楚。
@@ -76,11 +134,10 @@ impl std::error::Error for SceneError {}
 /// 不判也能工作（`Header::parse` 会失败、走同一条「填 0 尺寸」的路），
 /// 但那样终端里会显示一条「解码失败」，读的人会以为资源坏了。
 /// 先按扩展名分开，诊断输出才能诚实地说「这是特效参数，正常」。
-fn load_one(
+fn decode_one(
     assets: &Assets,
-    renderer: &mut Renderer,
     name: &str,
-) -> Result<Option<(u32, u32, TextureId)>, String> {
+) -> Result<Option<(u32, u32, fmt_image::Surface)>, String> {
     let ext = name
         .rsplit_once('.')
         .map(|(_, e)| e.to_ascii_lowercase())
@@ -95,11 +152,110 @@ fn load_one(
 
     let header = fmt_image::Header::parse(&bytes).map_err(|e| format!("头解析失败：{e}"))?;
     let surface = fmt_image::Surface::decode(&bytes).map_err(|e| format!("像素解码失败：{e}"))?;
+    Ok(Some((header.width, header.height, surface)))
+}
 
+/// 「容器里读出来 + 解码」→「上传到 GPU」两半。
+///
+/// # 为什么拆成两半
+///
+/// 上传要真 GPU，所以整条链路没法单测；可「容器里有没有这张图、解不解得开」
+/// 是**能**单测的（[`decode_one`]），而它正是按钮高亮最容易坏的一环
+/// （变体名拼错 / 容器里没有 / `.tan` 不是贴图）。
+/// 合并成一个函数的话，这些分支就只剩「开窗看一眼」这一种验证手段。
+fn load_one(
+    assets: &Assets,
+    renderer: &mut Renderer,
+    name: &str,
+) -> Result<Option<(u32, u32, TextureId)>, String> {
+    let Some((width, height, surface)) = decode_one(assets, name)? else {
+        return Ok(None);
+    };
     // 尺寸以**贴图自己的头**为准：`plan_frame` 的 dest.w/h 是
     // 「贴图宽高 × stretch%」，填错了位置就全错（而且错得很像「图片没对齐」）
     let id = renderer.upload(&surface);
-    Ok(Some((header.width, header.height, id)))
+    Ok(Some((width, height, id)))
+}
+
+/// 把一批按钮变体贴图也上传进场景。
+///
+/// 输入：`names`（`collect_textures` 的结果，即所有会被引用的贴图名）。
+/// 对**每一个** base 名字试 `f` / `l` / `b` 三张派生名；容器里没有的静默跳过
+/// （原版 `OpenGObj` 返回 `NULL` 就是这个效果，见 `docs/97` §1.2 的三次
+/// `test eax, eax / je` 跳过分支）。
+///
+/// # 为什么对「所有贴图名」都试，而不是只对 `button_id != -1` 的对象
+///
+/// 原版的判断挂在按钮对象上（`0x620944CF` 检查 `button_id != -1`）。但那一步
+/// 只影响**要不要派生名字**，派生出来的名字照样只是一个名字 —— 而容器
+/// 里有没有这张图完全由数据说话。对全部名字试一遍的结果：
+///
+/// * 按钮对象：与只对按钮试**完全一致**（非按钮的基础名没有 `f`/`l`/`b` 变体，
+///   实测 `ptbase.tbm` / `pteff03.t32` 都没有）；
+/// * 代价：每个名字多 3 次 `Assets::read_path` 的**索引二分**（不是解压）。
+///   40 个对象的场景 ≈ 120 次二分，微秒级。
+///
+/// 好处是**不会漏**：将来若某个装饰对象也有了 `%sf` 变体，这里不需要改。
+/// 这个取舍写在类型上（`variant_ids` 以贴图名为键）而不是藏在判断里。
+fn load_button_variants(
+    assets: &Assets,
+    renderer: &mut Renderer,
+    names: &[String],
+    table: &mut TextureTable,
+    ids: &mut Vec<Option<TextureId>>,
+    textures: &mut Vec<TextureInfo>,
+    variant_ids: &mut BTreeMap<(String, char), (TextureId, u32, u32)>,
+) {
+    for base in names {
+        // `.prm` / `.tan` 不是贴图，`fmt-image` 解不开；变体也不用试
+        // （实测 `pxbtn01.tan` 确实有 `f`/`l`/`b`，但 `fmt-image` 目前
+        // 只认 T32/TBM，所以这里如实跳过而不是假装上传成功）
+        let ext = base
+            .rsplit_once('.')
+            .map(|(_, e)| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if NON_TEXTURE_EXTENSIONS.contains(&ext.as_str()) {
+            continue;
+        }
+        for suffix in BUTTON_VARIANT_SUFFIXES {
+            let Some(variant) = variant_name(base, suffix) else {
+                // 没有 `.` → 原版也派生不出名字（`docs/97` §1.2 扫不到分隔符）
+                continue;
+            };
+            match load_one(assets, renderer, &variant) {
+                Ok(Some((w, h, id))) => {
+                    // 变体贴图可能已经被 `collect_textures` 收过（装备成常态），
+                    // 但更常见的是不在里面 —— `insert` 对同名是幂等的（更新尺寸）。
+                    table.insert(&variant, w, h);
+                    ids.push(Some(id));
+                    variant_ids.insert((base.to_ascii_lowercase(), suffix), (id, w, h));
+                    textures.push(TextureInfo {
+                        name: variant,
+                        size: (w, h),
+                        uploaded: true,
+                        problem: None,
+                    });
+                }
+                Ok(None) => {
+                    // 变体是 `.prm` / `.tan`：不是贴图，正常
+                    table.insert(&variant, 0, 0);
+                    ids.push(None);
+                    textures.push(TextureInfo {
+                        name: variant,
+                        size: (0, 0),
+                        uploaded: false,
+                        problem: None,
+                    });
+                }
+                // 容器里没有这张变体：**静默跳过**。
+                //
+                // 不往 `textures` 里塞一条「失败」，因为这不是失败 ——
+                // 实测 `ptbtn00l.t32` / `ptbtn00b.t32` 本来就不存在（标题菜单
+                // 既不加锁也不禁用）。把它记成错误会让每次开标题都刷 2 行红字。
+                Err(_) => {}
+            }
+        }
+    }
 }
 
 /// 加载一张 `.rat` 场景并把它的全部贴图上传。
@@ -159,11 +315,99 @@ pub(super) fn load_scene(name: &str, renderer: &mut Renderer) -> Result<LoadedSc
         }
     }
 
+    // 按钮四态变体：必须在常态贴图之后（`table` 已经建好，诊断输出也接在后面）
+    let mut variant_ids = BTreeMap::new();
+    load_button_variants(
+        &assets,
+        renderer,
+        &names,
+        &mut table,
+        &mut ids,
+        &mut textures,
+        &mut variant_ids,
+    );
+
     Ok(LoadedScene {
         name: name.to_owned(),
         rat,
         table,
         ids,
         textures,
+        variant_ids,
     })
+}
+
+/// 只读、只解码：把一张按钮变体贴图从容器里读出来。
+///
+/// 给单测用（真实数据路径的证据），也给 `load_one` 复用。
+/// `Ok(None)` = 本来就不是贴图；`Err` = 容器里没有 / 解不开。
+#[cfg(test)]
+pub(super) fn read_variant_texture(
+    assets: &Assets,
+    base: &str,
+    suffix: char,
+) -> Result<Option<(String, u32, u32)>, String> {
+    let name = variant_name(base, suffix).ok_or_else(|| format!("{base} 没有扩展名"))?;
+    match decode_one(assets, &name)? {
+        Some((w, h, _surface)) => Ok(Some((name, w, h))),
+        None => Ok(None),
+    }
+}
+
+/// 纯函数：一张 base 贴图**应当**尝试哪三个变体名（不给 `Renderer`、不碰容器）。
+///
+/// 抽出来是为了让「派生哪几个名字」可单测 —— 真实加载要 GPU，而这条规则
+/// 是 `docs/97` §1.1 的直接实现，它不该只能靠「开窗看一眼」来验证。
+#[cfg(test)]
+pub(super) fn variant_names_for(base: &str) -> Vec<(char, String)> {
+    BUTTON_VARIANT_SUFFIXES
+        .iter()
+        .filter_map(|&s| variant_name(base, s).map(|n| (s, n)))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 三个后缀必须恰好是 `f` / `l` / `b`，顺序与 `docs/97` §1.1 一致。
+    #[test]
+    fn variant_suffixes_are_f_l_b() {
+        assert_eq!(BUTTON_VARIANT_SUFFIXES, ['f', 'l', 'b']);
+    }
+
+    /// `variant_names_for` 对真实贴图名给出三个派生名。
+    #[test]
+    fn variant_names_for_real_button_textures() {
+        assert_eq!(
+            variant_names_for("ptbtn00.t32"),
+            vec![
+                ('f', "ptbtn00f.t32".to_owned()),
+                ('l', "ptbtn00l.t32".to_owned()),
+                ('b', "ptbtn00b.t32".to_owned()),
+            ]
+        );
+        assert_eq!(
+            variant_names_for("pobtn01.t32"),
+            vec![
+                ('f', "pobtn01f.t32".to_owned()),
+                ('l', "pobtn01l.t32".to_owned()),
+                ('b', "pobtn01b.t32".to_owned()),
+            ]
+        );
+        // 没有扩展名 → 派生不出来，返回空列表（不许编一个名字去查容器）
+        assert!(variant_names_for("ptbtn00").is_empty());
+    }
+
+    /// `.prm` / `.tan` 仍然被判为非贴图（原有断言的回归保护）。
+    #[test]
+    fn prm_and_tan_stay_non_textures() {
+        for name in ["pteff01.prm", "pteef02.prm", "x.tan", "PTEFF01.PRM"] {
+            let ext = name
+                .rsplit_once('.')
+                .map(|(_, e)| e.to_ascii_lowercase())
+                .unwrap_or_default();
+            assert!(NON_TEXTURE_EXTENSIONS.contains(&ext.as_str()), "{name}");
+        }
+    }
 }

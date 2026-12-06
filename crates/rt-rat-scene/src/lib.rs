@@ -98,10 +98,11 @@ mod plan_tests;
 mod tests;
 
 pub use buttons::{
-    button_variant_name, exclusive_winner_index, hit_test_rects, route_click_exclusive,
-    select_button_visual, ButtonCommit, ButtonVisual, ClickTarget, HitKind, RatButtonEntry,
-    RatButtonManager, VisualAvailability, NOTIFY_CLICK_SOUND_1, NOTIFY_CLICK_SOUND_2,
-    NOTIFY_HOVER_SOUND, NOTIFY_MASK,
+    button_variant_name, click_sound_index, exclusive_winner_index, hit_test_rects,
+    priority_visual, route_click_exclusive, select_button_visual, variant_name, ButtonCommit,
+    ButtonVisual, ClickTarget, FocusChange, HitKind, RatButtonEntry, RatButtonManager,
+    VisualAvailability, NOTIFY_CLICK_SOUND_1, NOTIFY_CLICK_SOUND_2, NOTIFY_HOVER_SOUND,
+    NOTIFY_MASK,
 };
 pub use plan::{plan_frame, plan_quads, scaled_side};
 pub use table::TextureTable;
