@@ -734,7 +734,15 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
                         }
                         sync_cursor_scene(&frame_cursor, state.scene_name());
                         let mut sprites = state.frame_sprites(dt.min(0.05), renderer);
+                        if state.is_fading_out_to_exit() {
+                            if let Some(b) = bgm.take() {
+                                report_bgm(b.stop());
+                            }
+                        }
                         if state.take_exit_request() {
+                            if let Some(b) = bgm.take() {
+                                report_bgm(b.stop());
+                            }
                             frame_exiter.request_exit();
                         }
                         if let Some(loaded) = state.take_loaded_save() {

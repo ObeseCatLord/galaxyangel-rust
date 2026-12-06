@@ -129,6 +129,8 @@ pub(super) struct SceneState {
     /// 闭包已经能拿到它。多架一个 `Rc<Cell<bool>>` 只会让「谁负责清位」
     /// 变成两个 owner 的问题。就先放在状态里，读的人从状态里读。
     exit_requested: bool,
+    /// `sub_41ACE0`: 正在播 `SetEffect(2)` 退场动画，播完后置 `exit_requested`。
+    pending_exit: bool,
 
     /// 玩家按了「新游戏」按钮没有。
     ///
@@ -531,6 +533,7 @@ impl SceneState {
             pending: None,
             history: Vec::new(),
             exit_requested: false,
+            pending_exit: false,
             new_game_requested: false,
             pending_dialog: None,
             config: None,
@@ -2007,7 +2010,7 @@ impl SceneState {
             }
             None => {
                 println!("Esc → 根场景退出");
-                self.exit_requested = true;
+                self.request_exit_with_fade();
                 None
             }
         }
@@ -2211,8 +2214,8 @@ impl SceneState {
     fn perform_dialog_action(&mut self, action: DialogAction) {
         match action {
             DialogAction::ExitGame => {
-                println!("             → 结束进程（exit_requested）");
-                self.exit_requested = true;
+                println!("             → 播退场后结束进程（SetEffect(2)）");
+                self.request_exit_with_fade();
             }
             DialogAction::ReturnToTitle => {
                 println!("             → 回标题画面 {DEFAULT_TITLE_SCENE}");
@@ -2734,6 +2737,25 @@ impl SceneState {
         std::mem::take(&mut self.exit_requested)
     }
 
+    pub(super) fn is_fading_out_to_exit(&self) -> bool {
+        self.pending_exit
+    }
+
+    fn request_exit_with_fade(&mut self) {
+        if self.play_anims && self.fade_out_target > self.rest_tick {
+            self.pending_exit = true;
+            if !self.fading_out {
+                self.fading_out = true;
+                self.playing = true;
+                self.tick = self.tick.max(self.rest_tick);
+                let ms_per_frame = self.scene.rat.millis_per_frame().unwrap_or(16).max(1);
+                self.elapsed_secs = (self.tick as f32) * (ms_per_frame as f32) / 1000.0;
+            }
+        } else {
+            self.exit_requested = true;
+        }
+    }
+
     /// 玩家按了「新游戏」按钮没有。宿主读它决定关窗后要不要接着跑 ADV。
     ///
     /// 形状与 [`Self::take_exit_request`] 完全相同（读一次就清位），理由也相同：
@@ -2781,6 +2803,17 @@ impl SceneState {
                     self.pending_dialog = None;
                 }
             }
+        }
+        if self.pending_exit {
+            if self.play_anims
+                && self.fade_out_target > self.rest_tick
+                && self.tick < self.fade_out_target
+            {
+                return false;
+            }
+            self.pending_exit = false;
+            self.exit_requested = true;
+            return false;
         }
         let Some(ref _jump_ref) = self.pending else {
             return false;
