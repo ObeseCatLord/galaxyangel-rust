@@ -399,9 +399,7 @@ pub(crate) fn windowed_title(
                 //
                 // 放在 `state.handle` 之前：`handle` 里的命中测试用的是**同一个**
                 // 坐标，光标层先用它算悬停，两者看的是同一帧的同一位置。
-                if let InputEvent::PointerMove { x, y } | InputEvent::Click { x, y } = event {
-                    track_cursor(&input_cursor, x, y);
-                }
+                track_cursor_coords(&input_cursor, event);
                 let mut slot = input_shared.borrow_mut();
                 let sprites = match slot.as_mut() {
                     Some(state) => {
@@ -573,6 +571,261 @@ pub(crate) fn windowed_title(
             eprintln!("  cargo run --offline -p desktop -- --headless");
             TitleOutcome::Failed
         }
+    }
+}
+
+/// 单窗口完整游戏入口：在同一 `EventLoop` / `Window` 内运行标题与子界面，
+/// 点「新游戏」或「读档确认」后直接在原窗口内无缝切入 ADV（不再关闭重启新窗口）。
+pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
+    enum GamePhase {
+        Title {
+            state: SceneState,
+            bgm: Option<crate::audio::BackgroundBgm>,
+        },
+        Adv(crate::modes::adv::AdvSession),
+        Empty,
+    }
+
+    let scene = DEFAULT_SCENE.to_owned();
+    println!("=== Galaxy Angel · 单窗口完整流程（{} → ADV）===", scene);
+    println!("资源目录: {}", fmt_hub::data_dir().display());
+
+    let phase: Rc<RefCell<GamePhase>> = Rc::new(RefCell::new(GamePhase::Empty));
+    let ready_phase = Rc::clone(&phase);
+    let input_phase = Rc::clone(&phase);
+    let frame_phase = Rc::clone(&phase);
+
+    let mut initial_bgm = start_title_bgm();
+    let mut sys_sfx = Some(start_sys_sfx());
+    let mut title_shot = TitleShot::from_env();
+
+    let cursor: SharedCursor = Rc::new(RefCell::new(None));
+    let ready_cursor = Rc::clone(&cursor);
+    let input_cursor = Rc::clone(&cursor);
+    let frame_cursor = Rc::clone(&cursor);
+
+    let mut cursor_source = Assets::open_default()
+        .map_err(|e| println!("  菜单指针：资源入口不可用（{e}）"))
+        .ok()
+        .and_then(|assets| {
+            crate::modes::adv::cursor::load_table(&assets).map(|table| (assets, table))
+        });
+    let hide_cursor = cursor_source.is_some();
+
+    let app = App::new("Galaxy Angel", (SCREEN_WIDTH, SCREEN_HEIGHT));
+    let exiter = app.exit_handle();
+    let anim = app.animate_handle();
+    let input_exiter = exiter.clone();
+    let frame_exiter = exiter.clone();
+    let input_anim = anim.clone();
+
+    let app = app
+        .exit_on_escape(false)
+        .hide_system_cursor(hide_cursor)
+        .on_ready(Box::new(move |renderer: &mut Renderer| {
+            let loaded = match load_scene(&scene, renderer) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("加载场景 {scene} 失败：{e}");
+                    return Vec::new();
+                }
+            };
+            report_scene(&loaded, None, true);
+            let mut state = SceneState::new(loaded, None, true);
+            state.enter_submode();
+            if let Some((assets, table)) = cursor_source.take() {
+                let mut layer = cursor_layer::CursorLayer::load(assets, table);
+                layer.sync_scene(state.scene_name());
+                *ready_cursor.borrow_mut() = Some(layer);
+            }
+            state.attach_sfx(sys_sfx.take().expect("on_ready 只跑一次"));
+            state.started = Some(Instant::now());
+            state.prepare_gpu(renderer);
+            let mut sprites = state.sprites();
+            push_cursor(&ready_cursor, &mut sprites, renderer);
+            *ready_phase.borrow_mut() = GamePhase::Title {
+                state,
+                bgm: initial_bgm.take(),
+            };
+            sprites
+        }))
+        .on_input(Box::new(move |event: InputEvent, renderer: &mut Renderer| {
+            let mut slot = input_phase.borrow_mut();
+            let switch_to_adv: Option<(
+                Option<saveload::LoadedSaveGame>,
+                Option<crate::audio::sys_sfx::SysSfx>,
+            )> =
+                match &mut *slot {
+                    GamePhase::Title { state, bgm } => {
+                        track_cursor_coords(&input_cursor, event);
+                        let mut sprites = state.handle(event, renderer);
+                        if state.take_exit_request() {
+                            input_exiter.request_exit();
+                        }
+                        if let Some(loaded) = state.take_loaded_save() {
+                            println!(
+                                "  [读档] 槽 {} · {} · 时间 {:04}/{:02}/{:02} {:02}:{:02} · {} 个 flag · 场景号 {:?}（同窗切入 ADV）",
+                                loaded.slot + 1,
+                                loaded.path.display(),
+                                loaded.time.year,
+                                loaded.time.month,
+                                loaded.time.day,
+                                loaded.time.hour,
+                                loaded.time.minute,
+                                loaded.flg_popcount,
+                                loaded.target_scene_id
+                            );
+                            if let Some(b) = bgm.take() {
+                                report_bgm(b.stop());
+                            }
+                            Some((Some(loaded), state.take_sfx()))
+                        } else if state.take_new_game_request() {
+                            println!("  [新游戏] 同窗无缝切入 ADV（0000.scn）");
+                            if let Some(b) = bgm.take() {
+                                report_bgm(b.stop());
+                            }
+                            Some((None, state.take_sfx()))
+                        } else {
+                            push_cursor(&input_cursor, &mut sprites, renderer);
+                            return sprites;
+                        }
+                    }
+                    GamePhase::Adv(session) => {
+                        session.handle(event);
+                        input_anim.set(session.busy());
+                        return session.sprites(renderer);
+                    }
+                    GamePhase::Empty => return Vec::new(),
+                };
+
+            if let Some((_loaded_save, sfx)) = switch_to_adv {
+                match crate::modes::adv::AdvSession::start(
+                    None,
+                    adv_mode,
+                    renderer,
+                    input_exiter.clone(),
+                    sfx,
+                ) {
+                    Ok(mut session) => {
+                        let sprites = session.sprites(renderer);
+                        input_anim.set(session.busy());
+                        *slot = GamePhase::Adv(session);
+                        return sprites;
+                    }
+                    Err(e) => {
+                        eprintln!("切入 ADV 失败：{e}");
+                        input_exiter.request_exit();
+                    }
+                }
+            }
+            Vec::new()
+        }))
+        .on_frame(Box::new(move |dt: f32, renderer: &mut Renderer| {
+            let mut slot = frame_phase.borrow_mut();
+            let switch_to_adv: Option<(
+                Option<saveload::LoadedSaveGame>,
+                Option<crate::audio::sys_sfx::SysSfx>,
+            )> =
+                match &mut *slot {
+                    GamePhase::Title { state, bgm } => {
+                        if let Some(shot) = title_shot.as_mut() {
+                            shot.flush(renderer);
+                        }
+                        sync_cursor_scene(&frame_cursor, state.scene_name());
+                        let mut sprites = state.frame_sprites(dt, renderer);
+                        if state.take_exit_request() {
+                            frame_exiter.request_exit();
+                        }
+                        if let Some(loaded) = state.take_loaded_save() {
+                            if let Some(b) = bgm.take() {
+                                report_bgm(b.stop());
+                            }
+                            Some((Some(loaded), state.take_sfx()))
+                        } else if state.take_new_game_request() {
+                            if let Some(b) = bgm.take() {
+                                report_bgm(b.stop());
+                            }
+                            Some((None, state.take_sfx()))
+                        } else {
+                            if let Some(shot) = title_shot.as_mut() {
+                                shot.maybe_request(
+                                    state.scene_name(),
+                                    state.is_shot_ready(),
+                                    renderer,
+                                );
+                            }
+                            push_cursor(&frame_cursor, &mut sprites, renderer);
+                            anim.set(true);
+                            return sprites;
+                        }
+                    }
+                    GamePhase::Adv(session) => {
+                        session.tick(dt);
+                        let _ = session.maybe_request_shot(renderer);
+                        let sprites = session.sprites(renderer);
+                        session.flush_shot(renderer);
+                        anim.set(session.busy());
+                        return sprites;
+                    }
+                    GamePhase::Empty => return Vec::new(),
+                };
+
+            if let Some((_loaded_save, sfx)) = switch_to_adv {
+                match crate::modes::adv::AdvSession::start(
+                    None,
+                    adv_mode,
+                    renderer,
+                    frame_exiter.clone(),
+                    sfx,
+                ) {
+                    Ok(mut session) => {
+                        let sprites = session.sprites(renderer);
+                        anim.set(session.busy());
+                        *slot = GamePhase::Adv(session);
+                        return sprites;
+                    }
+                    Err(e) => {
+                        eprintln!("切入 ADV 失败：{e}");
+                        frame_exiter.request_exit();
+                    }
+                }
+            }
+            Vec::new()
+        }));
+
+    let result = app.run();
+    match &mut *phase.borrow_mut() {
+        GamePhase::Title { state, bgm } => {
+            if let Some(b) = bgm.take() {
+                report_bgm(b.stop());
+            }
+            report_sys_sfx(state.take_sfx());
+        }
+        GamePhase::Adv(session) => {
+            report_sys_sfx(session.take_sfx());
+        }
+        GamePhase::Empty => {}
+    }
+
+    match result {
+        Ok(()) => {
+            println!("窗口已关闭。");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("窗口模式失败：{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// 若事件携带逻辑坐标（移动或点击），同步给光标层（不重复引入新的输入匹配分支）。
+fn track_cursor_coords(shared: &SharedCursor, event: InputEvent) {
+    match event {
+        InputEvent::PointerMove { x, y } | InputEvent::Click { x, y } => {
+            track_cursor(shared, x, y);
+        }
+        _ => {}
     }
 }
 

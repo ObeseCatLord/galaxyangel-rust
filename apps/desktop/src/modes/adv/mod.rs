@@ -4047,6 +4047,107 @@ impl AdvScene {
     }
 }
 
+/// 供单窗口宿主持有的 ADV 运行时会话（Title → ADV 同窗无缝切换）。
+pub(crate) struct AdvSession(AdvScene);
+
+impl AdvSession {
+    /// 在已有窗口的 `Renderer` 上初始化 ADV 场景（复用同一份 `ExitHandle` 与 `SysSfx`）。
+    pub(crate) fn start(
+        script: Option<&str>,
+        mode: GameMode,
+        renderer: &mut Renderer,
+        exiter: rt_gfx::window::ExitHandle,
+        sys_sfx: Option<crate::audio::sys_sfx::SysSfx>,
+    ) -> Result<Self, String> {
+        let (hash, parsed) = pick_script(script)?;
+        let mut driver = adv_driver::AdvDriver::new(parsed);
+        match driver.enable_audio() {
+            Ok(()) => println!("  音频：已开启（BGM / 音效 / 语音）"),
+            Err(e) => println!("  音频：未开启（{e}）→ 静音运行，剧情照常"),
+        }
+        driver.start_first().map_err(|e| e.to_string())?;
+        println!("脚本 hash: {hash:08X}，场景数 {}", driver.scene_ids().len());
+
+        let initial_adv = driver.advance().map_err(|e| e.to_string())?;
+        let speakers = load_speaker_names();
+        let report = load_windows(DrawOrder::Layered).map_err(|e| e.to_string())?;
+        let font = fmt_font::font::find_heiti()
+            .and_then(|path| fmt_font::SystemFont::load(&path, fmt_font::BODY_CELL_HEIGHT).ok());
+
+        let assets = assets_source::Assets::open_default().ok();
+        let bg_table = assets.as_ref().and_then(bg::load_table);
+        let face_table = assets.as_ref().and_then(face::load_table);
+        let place_table = assets.as_ref().and_then(place::load_table);
+
+        let mut layout = ui_layout::UiLayout::from_report(report, renderer);
+        let mut hidden = Vec::new();
+        for w in &layout.windows {
+            if !mode.shows(&w.key) {
+                hidden.push(w.key.clone());
+            }
+        }
+        for key in &hidden {
+            layout.set_visible(key, false);
+        }
+
+        let rat_layer = match assets.as_ref() {
+            Some(a) => rat_layer::RatLayer::with_assets(a),
+            None => rat_layer::RatLayer::new(),
+        };
+        let buttons = assets
+            .as_ref()
+            .and_then(|a| ui_buttons::ButtonSet::load_default(a).ok());
+        let cursor_table = assets.as_ref().and_then(cursor::load_table);
+
+        let mut scene = AdvScene::new(
+            layout,
+            mode,
+            font,
+            driver,
+            speakers,
+            assets,
+            bg_table,
+            face_table,
+            place_table,
+            rat_layer,
+            buttons,
+            cursor_table,
+            exiter,
+            initial_adv,
+        );
+        scene.attach_sfx(sys_sfx);
+        Ok(Self(scene))
+    }
+
+    pub(crate) fn handle(&mut self, event: InputEvent) {
+        self.0.handle(event);
+    }
+
+    pub(crate) fn tick(&mut self, dt: f32) {
+        self.0.tick(dt);
+    }
+
+    pub(crate) fn sprites(&mut self, renderer: &mut Renderer) -> Vec<SpriteDraw> {
+        self.0.sprites(renderer)
+    }
+
+    pub(crate) fn busy(&self) -> bool {
+        self.0.busy()
+    }
+
+    pub(crate) fn maybe_request_shot(&mut self, renderer: &mut Renderer) -> bool {
+        self.0.maybe_request_shot(renderer)
+    }
+
+    pub(crate) fn flush_shot(&mut self, renderer: &mut Renderer) {
+        self.0.flush_shot(renderer);
+    }
+
+    pub(crate) fn take_sfx(&mut self) -> Option<crate::audio::sys_sfx::SysSfx> {
+        self.0.take_sfx()
+    }
+}
+
 #[cfg(test)]
 mod dirty_tracking_tests {
     //! 文字层脏检查的回归测试。

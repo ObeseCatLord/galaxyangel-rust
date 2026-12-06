@@ -60,6 +60,12 @@ pub(super) struct SceneState {
     /// 见 [`SceneState::advance_by`]：推进由 `rt-gfx` 的 `on_frame` 每帧驱动；
     /// [`SceneState::resample_tick`] 是输入事件路径上的兜底，两者取 `max`。
     playing: bool,
+    /// 是否启用原版 `.rat` 进退场动画（`0..fade_in` 与 `rest_tick..fade_out`）。
+    play_anims: bool,
+    /// 当前是否正在播退场动画（`rest_tick..=fade_out_target`）。
+    fading_out: bool,
+    /// 退场动画结束 tick（`= rat.fade_out.max(rest_tick)`）。
+    fade_out_target: u32,
     /// 开窗时刻，用来按墙钟重采 tick
     pub(super) started: Option<Instant>,
     /// 累加的秒数，由 `on_frame` 的 `dt` 累加而来（`--play` 用）。
@@ -192,6 +198,10 @@ pub(super) struct SceneState {
     slot_glyphs: usize,
     /// 读档成功、待宿主消费的数据包（`main.rs` 看到它就切 ADV）。
     loaded_save: Option<saveload::LoadedSaveGame>,
+    /// 模态确认弹窗（`pdscrNN.rat`）打开时保留的父场景画面快照（背景不再黑屏）。
+    dialog_backdrop: Option<Vec<SpriteDraw>>,
+    /// 弹窗半透明黑幕（`pdeff00.prm`）用的 1×1 黑色纹理（全窗口只上传一次）。
+    dialog_dim_tex: Option<TextureId>,
     /// 测试开关：`true` = 不真的开音频容器（不建播放线程、不出声）。
     ///
     /// 生产路径恒为 `false`。测试里必须关掉它，否则「点一下音量格」真的会响。
@@ -217,6 +227,11 @@ struct AlbumBar {
     bgm_digits: Vec<(TextureId, u32, u32, u32)>,
     /// BGM 曲名贴图缓存（`THUMB` 贴图名 → `(tex, x, y, w, h, prio)`）
     bgm_thumbs: std::collections::BTreeMap<String, (TextureId, i32, i32, u32, u32, u32)>,
+    /// 底部栏独立时间轴（与上层 `pxscr02`/`pxscr03` 解耦，切页时常驻不退场）
+    tick: u32,
+    rest_tick: u32,
+    elapsed_secs: f32,
+    playing: bool,
 }
 
 /// 放大看图用的贴图（按资源名缓存，一生只 `upload` 一次）。
@@ -419,6 +434,7 @@ impl SceneState {
     /// * 都不是（默认）：**定格在 `rest_tick`**，开窗即完整菜单。
     pub(super) fn new(scene: LoadedScene, tick: Option<u32>, play: bool) -> Self {
         let rest_tick = rest_tick_for(&scene.name, &scene.rat, &scene.table);
+        let fade_out_target = u32::from(scene.rat.fade_out).max(rest_tick);
         let (start_tick, playing) = initial_tick(tick, play, rest_tick);
         let scene_name = scene.name.clone();
 
@@ -464,6 +480,9 @@ impl SceneState {
             tick: start_tick,
             rest_tick,
             playing,
+            play_anims: play && tick.is_none(),
+            fading_out: false,
+            fade_out_target,
             started: None,
             elapsed_secs: 0.0,
             buttons,
@@ -488,6 +507,8 @@ impl SceneState {
             slot_glyphs: 0,
             gpu_prepared: false,
             loaded_save: None,
+            dialog_backdrop: None,
+            dialog_dim_tex: None,
             audio_silent: false,
         }
     }
@@ -759,6 +780,14 @@ impl SceneState {
             return;
         }
         self.gpu_prepared = true;
+        if self.in_dialog() && self.dialog_dim_tex.is_none() {
+            let black = fmt_image::Surface {
+                width: 1,
+                height: 1,
+                pixels: vec![0, 0, 0, 255],
+            };
+            self.dialog_dim_tex = Some(renderer.upload(&black));
+        }
         if super::album::is_album_scene(&self.scene.name) {
             self.prepare_album_bar(renderer);
             self.prepare_album_bgm_thumb(renderer);
@@ -825,12 +854,22 @@ impl SceneState {
             buttons.num_buttons(),
             if mask.is_some() { "，遮罩已叠" } else { "" }
         );
+        let bar_rest = rest_tick_for(&scene.name, &scene.rat, &scene.table);
+        let (bar_tick, bar_playing) = if self.play_anims {
+            (0, true)
+        } else {
+            (bar_rest, false)
+        };
         self.album_bar = Some(AlbumBar {
             scene,
             buttons,
             mask,
             bgm_digits,
             bgm_thumbs: std::collections::BTreeMap::new(),
+            tick: bar_tick,
+            rest_tick: bar_rest,
+            elapsed_secs: 0.0,
+            playing: bar_playing,
         });
     }
 
@@ -1142,7 +1181,7 @@ impl SceneState {
     /// 见模块文档）。这里保留是因为输入事件仍会调它 —— 两者取 `max`，
     /// 谁算出来更靠后就用谁，永不倒退。
     pub(super) fn resample_tick(&mut self) {
-        if !self.playing {
+        if !self.playing || self.fading_out {
             return;
         }
         let Some(start) = self.started else {
@@ -1171,6 +1210,22 @@ impl SceneState {
     /// 单调不减同样保留：`dt` 恒为正，但浮点误差理论上可能让
     /// `ticks` 算出比当前更小的值，`max` 挡住。
     pub(super) fn advance_by(&mut self, dt: f32) {
+        if let Some(bar) = self.album_bar.as_mut() {
+            if bar.playing {
+                let ms_per_frame = bar.scene.rat.millis_per_frame().unwrap_or(16).max(1);
+                bar.elapsed_secs += dt.max(0.0);
+                let ticks = (bar.elapsed_secs * 1000.0) / ms_per_frame as f32;
+                let ticks = if ticks.is_finite() && ticks > 0.0 {
+                    u32::try_from(ticks as u64).unwrap_or(u32::MAX)
+                } else {
+                    0
+                };
+                bar.tick = bar.tick.max(ticks.min(bar.rest_tick));
+                if bar.tick >= bar.rest_tick {
+                    bar.playing = false;
+                }
+            }
+        }
         if !self.playing {
             return;
         }
@@ -1184,7 +1239,15 @@ impl SceneState {
         } else {
             0
         };
-        self.tick = self.tick.max(ticks.min(self.rest_tick));
+        let cap = if self.fading_out {
+            self.fade_out_target
+        } else {
+            self.rest_tick
+        };
+        self.tick = self.tick.max(ticks.min(cap));
+        if !self.fading_out && self.tick >= self.rest_tick {
+            self.playing = false;
+        }
     }
 
     /// 这一帧要画的精灵列表（`on_frame` 与 `on_ready` 共用同一条路径）。
@@ -1226,7 +1289,7 @@ impl SceneState {
 
         if self.album_bar_visible() {
             if let Some(bar) = self.album_bar.as_ref() {
-                push_scene_sprites(&mut items, &bar.scene, &bar.buttons, self.tick);
+                push_scene_sprites(&mut items, &bar.scene, &bar.buttons, bar.tick);
                 if let Some(album) = self.album.as_ref() {
                     if let Some(track) = album.current_track() {
                         if let Some(&(tex, x, y, w, h, prio)) = bar.bgm_thumbs.get(&track.thumb) {
@@ -1287,7 +1350,31 @@ impl SceneState {
 
         items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
-        let mut out: Vec<SpriteDraw> = items.into_iter().map(|(_, _, s)| s).collect();
+        let mut out: Vec<SpriteDraw> = Vec::with_capacity(items.len() + 32);
+        if self.in_dialog() {
+            if let Some(backdrop) = self.dialog_backdrop.as_ref() {
+                out.extend_from_slice(backdrop);
+                if let Some(dim_tex) = self.dialog_dim_tex {
+                    let dim_alpha: u8 = self
+                        .scene
+                        .rat
+                        .objects()
+                        .iter()
+                        .enumerate()
+                        .find(|(_, o)| o.name.to_ascii_lowercase().ends_with(".prm"))
+                        .and_then(|(idx, _)| self.scene.rat.sample(idx, self.tick))
+                        .map(|k| ((k.diffuse >> 24) & 0xFF) as u8)
+                        .unwrap_or(0x7F);
+                    if dim_alpha > 0 {
+                        out.push(SpriteDraw {
+                            size: Some((640.0, 480.0)),
+                            ..SpriteDraw::new(dim_tex, 0.0, 0.0).with_alpha(dim_alpha)
+                        });
+                    }
+                }
+            }
+        }
+        out.extend(items.into_iter().map(|(_, _, s)| s));
         self.push_overlays(&mut out);
         out
     }
@@ -1526,14 +1613,11 @@ impl SceneState {
             }
             return;
         }
-        let tick = self.tick;
         let Some(bar) = self.album_bar.as_mut() else {
             return;
         };
-        // 底部栏的时间轴**跟着主场景的 `tick` 走**：两张 `.rat` 是同一个界面的
-        // 两层，原版由同一个 `Update` 推进（`ALBUM::Init` 之后统一）。
-        // 若用 `rest_tick_for(&bar.scene.…）`，悬停会与绘制用不同的帧，
-        // 命中矩形与画出来的位置就会错开。
+        let tick = bar.tick;
+        // 底部栏使用自己的独立时间轴 `bar.tick`（与绘制同步，换页时不退场）。
         let plan = plan_frame(&bar.scene.rat, tick, &bar.scene.table);
         let change = bar
             .buttons
@@ -1555,6 +1639,9 @@ impl SceneState {
     ///
     /// 所以「Esc 返回」与「Esc 退出」都响同一个音 —— 判据只有「按了 Esc」这一条。
     pub(super) fn request_cancel(&mut self) -> Option<String> {
+        if self.fading_out {
+            return None;
+        }
         self.play_cancel_sfx();
 
         // ---- 子界面自己的取消语义（顺序 = 层级从高到低）----
@@ -1649,6 +1736,9 @@ impl SceneState {
     /// 只打印「资源未确定」。绝不为了「看起来有反应」而随便挑一张 `.rat`：
     /// 那会把「还没查清」伪装成「已经做完」。
     pub(super) fn confirm(&mut self) {
+        if self.fading_out {
+            return;
+        }
         // 鉴赏界面：底部栏的按钮不在 `self.buttons` 里（它属于另一张 `.rat`），
         // 所以先看键盘焦点落在哪一边，别把「选了底部栏第 3 个键」误当成主场景。
         if super::album::is_album_scene(&self.scene.name) {
@@ -2155,20 +2245,32 @@ impl SceneState {
                     eprintln!("  [ALBUM] {why}");
                 }
                 self.gpu_prepared = false;
+                if let Some(bar) = self.album_bar.as_mut() {
+                    bar.buttons.lock_button(196, true);
+                }
             }
             AlbumBgmEvent::Pause => {
                 // 播放器只有「停」与「起播」两个动作（`play_with_stop` 不支持暂停），
                 // 所以暂停 = 停这一路（走 100 ms 淡出），状态机那边已经记下
                 // 「不在播」，下一次 `196` 会重新 `Play` 当前曲目。
                 player.stop();
+                if let Some(bar) = self.album_bar.as_mut() {
+                    bar.buttons.lock_button(196, false);
+                }
                 println!("  [ALBUM] BGM 暂停（停这一路，淡出 100 ms）");
             }
             AlbumBgmEvent::Stop => {
                 player.stop();
+                if let Some(bar) = self.album_bar.as_mut() {
+                    bar.buttons.lock_button(196, false);
+                }
                 println!("  [ALBUM] BGM 停止");
             }
             AlbumBgmEvent::Loop { looping } => {
                 player.set_looping(looping);
+                if let Some(bar) = self.album_bar.as_mut() {
+                    bar.buttons.lock_button(199, looping);
+                }
                 println!(
                     "  [ALBUM] BGM 循环 → {looping}（只影响下一次起播，与原版 PlayWave flags 一致）"
                 );
@@ -2326,9 +2428,30 @@ impl SceneState {
     /// 失败时**保持当前场景不动**，并打印原因。半截换场（新场景没加载完
     /// 就把旧的丢掉）会留下一个空画面，比不换更糟。
     pub(super) fn apply_pending(&mut self, renderer: &mut Renderer) -> bool {
+        let Some(ref jump_ref) = self.pending else {
+            return false;
+        };
+        let target_name = match jump_ref {
+            PendingJump::Push(e) | PendingJump::Pop(e) | PendingJump::Replace(e) => e.as_str(),
+        };
+        // 启用原版 `.rat` 动画时：除「在父场景之上弹出确认框」外，切场景前先播完本场景的 `fade_out` 段。
+        let opening_dialog = DialogKind::from_rat_name(target_name).is_some() && !self.in_dialog();
+        if self.play_anims && !opening_dialog && self.fade_out_target > self.rest_tick {
+            if !self.fading_out {
+                self.fading_out = true;
+                self.playing = true;
+                self.tick = self.tick.max(self.rest_tick);
+                let ms_per_frame = self.scene.rat.millis_per_frame().unwrap_or(16).max(1);
+                self.elapsed_secs = (self.tick as f32) * (ms_per_frame as f32) / 1000.0;
+            }
+            if self.tick < self.fade_out_target {
+                return false;
+            }
+        }
         let Some(jump) = self.pending.take() else {
             return false;
         };
+        self.fading_out = false;
         let (entry, kind) = match jump {
             PendingJump::Push(e) => (e, JumpKind::Push),
             PendingJump::Pop(e) => (e, JumpKind::Pop),
@@ -2369,9 +2492,21 @@ impl SceneState {
             }
             JumpKind::Replace => {}
         }
-        let mut next = SceneState::new(loaded, None, false);
+        let was_dialog = self.in_dialog();
+        let is_dialog = DialogKind::from_rat_name(&loaded.name).is_some();
+        let dialog_backdrop = if is_dialog {
+            Some(self.sprites())
+        } else {
+            None
+        };
+        // 关闭确认框回到父场景时不重播父场景淡入；其他正常切换均按 `play_anims` 播放 `0..fade_in`。
+        let play_next = self.play_anims && !(was_dialog && !is_dialog);
+        let mut next = SceneState::new(loaded, None, play_next);
+        next.play_anims = self.play_anims;
         next.history = next_history;
         next.started = Some(Instant::now());
+        next.dialog_backdrop = dialog_backdrop;
+        next.dialog_dim_tex = self.dialog_dim_tex;
         // 音频属于**窗口**而不是场景：换场不该重开设备（`SysSfx::open`
         // 要开 12 个容器的索引，而换场已经要上传一整套新贴图了）。
         // 所以把同一份实例搬过去，而不是 `SceneState::new` 里重建一个。
@@ -2418,6 +2553,9 @@ impl SceneState {
     /// 原版菜单是单条消息 `0x4845` 直接带 `buttonID`（`sub_412D60`），
     /// **点到即选**，没有「先选中再确认」这一步。鼠标点按钮的直觉也是这个。
     fn click_button(&mut self, x: f32, y: f32) {
+        if self.fading_out {
+            return;
+        }
         // 放大看图：画面上只剩 CG 与（隐藏的）底部栏，点哪儿都是「退出这一层」。
         //
         // 原版在放大态由 CG 子页面对象自己收消息（`ALBUM::OnMsg` 先转给
@@ -2495,11 +2633,11 @@ impl SceneState {
         if !self.album_bar_visible() {
             return false;
         }
-        let tick = self.tick;
         let Some(bar) = self.album_bar.as_mut() else {
             return false;
         };
-        // 时间轴与绘制、悬停三处必须用**同一个** `tick`（理由见 `pointer_move_album_bar`）。
+        let tick = bar.tick;
+        // 时间轴与绘制、悬停三处必须用**同一个** `bar.tick`（理由见 `pointer_move_album_bar`）。
         let plan = plan_frame(&bar.scene.rat, tick, &bar.scene.table);
         let hit = bar
             .buttons
