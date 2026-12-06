@@ -795,17 +795,13 @@ pub(crate) fn windowed_adv(script: Option<&str>, mode: GameMode) -> ExitCode {
             }
         }));
 
-    // 系统音效的收尾：`SysSfx` 在 `Drop` 里也会停三路，但只有读到它才能
-    // 把「这次运行一共触发了多少次悬停/确认/取消」打出来 ——
-    // 那是「菜单按钮音效真的接线了」在终端里唯一可核对的数字（听感不可断言）。
-    //
-    // 位置在事件循环启动**之前**：此后各回调已全部结束（`on_ready` 已挂好
-    // 音效），`shared` 里那份 `AdvScene` 不会再被改动，所以这里取走是安全的。
-    // `title::windowed_title` 那边放在循环**之后**（它还要打 BGM 收尾、
-    // 读「新游戏」标志）；两处顺序不同是各自的上下文决定的，不是笔误。
+    let run_result = app.run();
+
+    // 关窗后收尾系统音效：在 `app.run()` 返回之后，`on_ready`/`on_input` 均已结束，
+    // 此时从 `AdvScene` 取走 `SysSfx` 打印三路触发统计并 `stop_all()` 等线程安全退出。
     report_sys_sfx(shared.borrow_mut().as_mut().and_then(AdvScene::take_sfx));
 
-    match app.run() {
+    match run_result {
         Ok(()) => {
             println!("窗口已关闭。");
             ExitCode::SUCCESS

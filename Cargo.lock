@@ -327,6 +327,7 @@ dependencies = [
  "fmt-hub",
  "fmt-image",
  "fmt-rat",
+ "fmt-save",
  "fmt-tbl",
  "nametable",
  "rt-gfx",
