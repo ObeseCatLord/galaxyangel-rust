@@ -95,7 +95,11 @@ mod choice;
 // 原版在 `EndScene` 之后、`Present` 之前单独画一个指针四边形，绕开整棵
 // GObj 优先级树（`docs/55` §4.1），所以它是**绝对最上层** —— 这里对应的
 // 做法是 `sprites()` 末尾最后 push（见 [`AdvScene::sprites`]）。
-mod cursor;
+//
+// `pub(crate)` 而不是私有：`modes::title::cursor_layer` 要**复用**它
+// （`CursorState` / `CursorTable` / `HOTSPOT` / `plan`），而任务书禁止复制
+// 那套查表与解析代码。指针图的文件名仍然只有这一处从 `SLGF_32.tbl:[Cursor]` 读。
+pub(crate) mod cursor;
 // 按钮贴图（`Adv.tbl` 的 #0..#27 → 三组 × 三态）。
 //
 // **这里只声明模块，不接线**：绘制入口由 lead 统一做（和 `effects` 的层序一起排）。
@@ -548,6 +552,16 @@ pub(crate) fn windowed_adv(script: Option<&str>, mode: GameMode) -> ExitCode {
     let input_shared = Rc::clone(&shared);
     let frame_shared = Rc::clone(&shared);
 
+    // 系统音效（`PlaySysSE` 的移植，`docs/97` §2）。
+    //
+    // 与 BGM / 语音不同，它**不依赖脚本**：`0x484A` 是引擎层按钮管理器直接
+    // 投递给主窗口的（`SetFocus` / `OnLButtonUp`），暂停菜单的 `%sf` 高亮与
+    // 悬停/确认音就靠它。失败只打印、不阻断开窗 —— 没有声卡的机器仍然要能玩。
+    //
+    // 在**开窗之前**打开：`SysSfx::open()` 要读 `ga_syssnd.idx` + 12 个容器索引，
+    // 放到 `on_ready` 里会让第一帧多等十几毫秒（那时贴图还没上传，画面是黑的）。
+    let mut sys_sfx = Some(start_sys_sfx());
+
     let mut pending = Some((
         report,
         font,
@@ -731,6 +745,9 @@ pub(crate) fn windowed_adv(script: Option<&str>, mode: GameMode) -> ExitCode {
                 exit_for_scene.clone(),
                 initial_adv,
             );
+            // 系统音效属于**窗口**（原版挂在 `CApp +0x338`，`docs/97` §2.2），
+            // 所以 `on_ready` 只挂一次，之后菜单开关只是「借出/交回」。
+            scene.attach_sfx(sys_sfx.take());
             let sprites = scene.sprites(renderer);
             *ready_shared.borrow_mut() = Some(scene);
             sprites
@@ -778,6 +795,16 @@ pub(crate) fn windowed_adv(script: Option<&str>, mode: GameMode) -> ExitCode {
             }
         }));
 
+    // 系统音效的收尾：`SysSfx` 在 `Drop` 里也会停三路，但只有读到它才能
+    // 把「这次运行一共触发了多少次悬停/确认/取消」打出来 ——
+    // 那是「菜单按钮音效真的接线了」在终端里唯一可核对的数字（听感不可断言）。
+    //
+    // 位置在事件循环启动**之前**：此后各回调已全部结束（`on_ready` 已挂好
+    // 音效），`shared` 里那份 `AdvScene` 不会再被改动，所以这里取走是安全的。
+    // `title::windowed_title` 那边放在循环**之后**（它还要打 BGM 收尾、
+    // 读「新游戏」标志）；两处顺序不同是各自的上下文决定的，不是笔误。
+    report_sys_sfx(shared.borrow_mut().as_mut().and_then(AdvScene::take_sfx));
+
     match app.run() {
         Ok(()) => {
             println!("窗口已关闭。");
@@ -787,6 +814,59 @@ pub(crate) fn windowed_adv(script: Option<&str>, mode: GameMode) -> ExitCode {
             eprintln!("窗口模式失败：{e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// 起系统音效播放器（`PlaySysSE`）。
+///
+/// 不返回 `Option`：`SysSfx::open()` 自己会把「容器打不开」记进诊断，
+/// 之后每次播放都是空操作。这样菜单那边不用为「有没有音频」分叉 ——
+/// 它只需要知道「有个东西可以调 play_hover()」。
+///
+/// 与 `title::start_sys_sfx` 是同一件事的两份实现：`apps/desktop` 是
+/// binary crate（没有 `lib.rs`），`modes::title` 里的那个是私有的，
+/// 跨模块拿不到；放第三处（如 `audio::sys_sfx`）就要改那个文件，
+/// 而它不在本任务写作用域里。两份都只做「open + 打映射表」。
+fn start_sys_sfx() -> crate::audio::sys_sfx::SysSfx {
+    use crate::audio::sys_sfx::SYS_SFX;
+    let sfx = crate::audio::sys_sfx::SysSfx::open();
+    let (hover_name, confirm_name, cancel_name) = (SYS_SFX[0].1, SYS_SFX[1].1, SYS_SFX[2].1);
+    println!(
+        "  系统音效：悬停 {hover_name} / 确认 {confirm_name} / 取消 {cancel_name}\
+         （ga_syssnd.idx {}, 增益 {}）",
+        if sfx.index_loaded() {
+            "已读到"
+        } else {
+            "读不到，用内置映射"
+        },
+        crate::audio::gain::DEFAULT_SE_GAIN
+    );
+    for over in sfx.index_overrides() {
+        println!("  [索引覆盖] se_id {} → {}", over.0, over.1);
+    }
+    for why in sfx.diagnostics() {
+        eprintln!("  [系统音效] {why}");
+    }
+    sfx
+}
+
+/// 打印系统音效的收尾统计（与 `title::report_sys_sfx` 同形）。
+///
+/// 停三路会等线程收尾（最多「一个缓冲 + 100 ms 淡出」），换来「关窗不咔」。
+fn report_sys_sfx(sfx: Option<crate::audio::sys_sfx::SysSfx>) {
+    let Some(mut sfx) = sfx else {
+        return;
+    };
+    // 先读数再停（`stop_all` 不改变计数，但读的顺序更直观）
+    let (hover, confirm, cancel) = sfx.play_counts();
+    let (requested, started) = sfx.counts();
+    sfx.stop_all();
+    println!(
+        "系统音效收尾：悬停 {hover} 次 / 确认 {confirm} 次 / 取消 {cancel} 次\
+         （共请求 {requested}，实际起播线程 {started}）"
+    );
+    for why in sfx.diagnostics() {
+        eprintln!("  [系统音效] {why}");
     }
 }
 
@@ -1409,6 +1489,19 @@ struct AdvScene {
     shot_last_page: u32,
     /// 累计显示过多少页（`begin_page` 递增）。
     pages_shown: u32,
+    /// 系统音效（`PlaySysSE` 的移植，`docs/97` §2）。
+    ///
+    /// # 为什么属于**场景**而不是菜单
+    ///
+    /// 原版的播放入口挂在主窗口上（`CApp +0x338`，`PlaySysSE` @ `0x004055B0`
+    /// 从 `[ecx+0x338]` 取播放器），菜单只是往里投递 `0x484A`。
+    /// 我们的形态是「一个 `AdvScene` + 一层菜单」，所以实例挂在这里，
+    /// 打开菜单时**借给** [`menu::Menu`]（[`menu::Menu::set_sfx`]）、
+    /// 关掉时交回来 —— 每开一次菜单就重开一遍音频设备是明确错的。
+    ///
+    /// `None` = 没有音频（容器打不开 / 单测 / 无设备）。播放方一律走
+    /// [`menu::Menu`] 的命名入口，所以「没有声音」不会在每个调用点变成 `if let`。
+    sfx: Option<crate::audio::sys_sfx::SysSfx>,
 }
 
 /// 诊断截图的运行期配置，由环境变量读出来（见 [`AdvScene::shot`] 字段）。
@@ -1599,9 +1692,30 @@ impl AdvScene {
             shots_taken: 0,
             shot_last_page: u32::MAX,
             pages_shown: 0,
+            sfx: None,
         };
         scene.apply_advance(initial_adv);
         scene
+    }
+
+    /// 挂上系统音效播放器（由 [`windowed_adv`] 在 `on_ready` 里调一次）。
+    ///
+    /// 单独一个方法而不是 `new` 的参数：`new` 在单测里被频繁构造，
+    /// 而 `SysSfx::open()` 会去开容器（十几毫秒 + 12 个索引）。
+    ///
+    /// 参数是 `Option` 而不是 `SysSfx`：`SysSfx` 没有 `Clone`
+    /// （一个实例 = 三条播放线程），所以调用方用 `take()` 交出来，
+    /// 这样「谁拥有音频」不会随菜单开关发生变化。
+    fn attach_sfx(&mut self, sfx: Option<crate::audio::sys_sfx::SysSfx>) {
+        self.sfx = sfx;
+    }
+
+    /// 取走系统音效实例（关窗收尾用：要读计数、停三路并等线程）。
+    ///
+    /// 「取走」而不是「借用一下」：`stop_all` 要 `&mut`，而且线程句柄
+    /// 本来就不该留在已关闭的窗口里（与 `title::SceneState::take_sfx` 同形）。
+    fn take_sfx(&mut self) -> Option<crate::audio::sys_sfx::SysSfx> {
+        self.sfx.take()
     }
 
     /// 当前帧应显示的 A/B/C 按钮组（渲染、点击、热点共用同一判据）。
@@ -1914,7 +2028,20 @@ impl AdvScene {
             self.mouse_pos = Some((x, y));
         }
         if self.menu.is_open() {
+            // 系统音效实例**借给**菜单（`PlaySysSE` 挂在主窗口上，
+            // 不是挂在菜单场景上，见 [`menu::Menu`] 的 `sfx` 字段注释）。
+            //
+            // 用「取走再交回」而不是共享引用：`SysSfx` 没有 `Clone`
+            // （一个实例 = 三条播放线程），而 `Menu::handle` 需要 `&mut` 来播放。
+            // 交回保证「关掉菜单后 ADV 这边仍然持有它」—— 否则下一次按 Esc
+            // 就再也出不了声了。
+            let handed = self.menu.set_sfx(self.sfx.take());
+            debug_assert!(
+                handed.is_none(),
+                "菜单开着期间不该有人再挂一个 SysSfx 上去（一实例 = 三条线程）"
+            );
             let outcome = self.menu.handle(event);
+            self.sfx = self.menu.set_sfx(None);
             self.menu_open = self.menu.is_open();
             match outcome {
                 // 「关闭」= 原版 `state = 5` 退出菜单场景、回 ADV。

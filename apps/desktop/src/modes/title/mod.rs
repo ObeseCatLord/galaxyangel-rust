@@ -92,9 +92,11 @@ use std::process::ExitCode;
 use std::rc::Rc;
 use std::time::Instant;
 
-use rt_gfx::{App, InputEvent, Renderer, SCREEN_HEIGHT, SCREEN_WIDTH};
+use rt_gfx::{App, InputEvent, Renderer, SpriteDraw, SCREEN_HEIGHT, SCREEN_WIDTH};
 
+use crate::assets_source::Assets;
 use crate::modes::router;
+use crate::modes::title::cursor_layer::CursorLayer;
 
 use self::load::load_scene;
 use self::report::report_scene;
@@ -249,6 +251,43 @@ pub(crate) fn windowed_title(
     // 诊断截图（只在设了 `GA_SHOT_DIR` 时启用，未设时为 `None`，零开销）。
     let mut title_shot = TitleShot::from_env();
 
+    // 自绘鼠标指针（`SLGF_32.tbl` 的 `[Cursor]` 段，`docs/55`）。
+    //
+    // # 为什么要跨三个回调共享
+    //
+    // `on_ready` 建它（要 `Renderer` 上传贴图），`on_input` 改它的位置与悬停态，
+    // `on_frame` 把它画到绘制列表**最后**。三个闭包各自 `'static`，
+    // 所以只能靠 `Rc<RefCell<Option<_>>>` —— 与 `SceneState` 同一套做法。
+    //
+    // # 为什么不用 `CursorLayer` 直接包 `Option`
+    //
+    // 「表读不到」是 `on_ready` 里才知道的（要开容器），而三个闭包都得共享
+    // 那个结论。`Option` 在外层，外面那两个助手函数因此不必每处都判一次。
+    let cursor: SharedCursor = Rc::new(RefCell::new(None));
+    let ready_cursor = Rc::clone(&cursor);
+    let input_cursor = Rc::clone(&cursor);
+    let frame_cursor = Rc::clone(&cursor);
+
+    // 指针表在开窗**之前**读好。三个理由：
+    //
+    // 1. `App::hide_system_cursor` 是**建窗前**的 builder 开关 —— 表读到时才该
+    //    藏系统光标（原版 `SetCursorPos` 里就是 `while (ShowCursor(FALSE) > 0)`，
+    //    `docs/55` §6.1）；
+    // 2. `cursor::load_table` 只需要 `Assets`，不碰 GPU（它只读表和 T32 头）；
+    // 3. 表读不到时**不能**藏系统光标 —— 否则玩家会完全没有指针
+    //    （这与 ADV 那边的取舍不同：ADV 宁可没有指针也不要两个，
+    //    而 .rat 界面的按钮不依赖指针形态，没指针比没按钮更难玩）。
+    let mut cursor_source = Assets::open_default()
+        .map_err(|e| println!("  菜单指针：资源入口不可用（{e}）"))
+        .ok()
+        .and_then(|assets| {
+            crate::modes::adv::cursor::load_table(&assets).map(|table| (assets, table))
+        });
+    let hide_cursor = cursor_source.is_some();
+    if !hide_cursor {
+        println!("  菜单指针：`SLGF_32.tbl` 不可用，指针层降级（系统光标保留）");
+    }
+
     // 先建 `App`、先取句柄，再挂回调 —— 因为回调闭包**拿不到 `&mut App`**
     // （见 `rt_gfx::ExitHandle` 的文档：回调执行时 `App` 已被可变借用），
     // 而 `App::new(...).on_ready(...)` 这样的链式调用是**消费 `self`** 的，
@@ -265,7 +304,11 @@ pub(crate) fn windowed_title(
         // Esc 在标题根菜单退出，但在跳转进的子界面（如 pfscr00.rat 读档画面）要返回上级场景
         // （`docs/95` §2.2 `sub_416120`），所以交由 `SceneState::handle(InputEvent::Cancel)` 统一处理。
         .exit_on_escape(false)
-        .on_ready(Box::new(move |renderer: &mut Renderer| {            let loaded = match load_scene(&scene, renderer) {
+        // 自绘指针的模式必须关掉系统光标，否则屏幕上有两个指针。
+        // 只有指针表真的读到时才关（见上面 `cursor_source` 的注释）。
+        .hide_system_cursor(hide_cursor)
+        .on_ready(Box::new(move |renderer: &mut Renderer| {
+            let loaded = match load_scene(&scene, renderer) {
                 Ok(s) => s,
                 Err(e) => {
                     eprintln!("加载场景 {scene} 失败：{e}");
@@ -277,18 +320,48 @@ pub(crate) fn windowed_title(
 
             report_scene(&loaded, tick, play);
             let mut state = SceneState::new(loaded, tick, play);
+
+            // 自绘光标层：`SLGF_32.tbl:[Cursor]` → 10 张图（`docs/55`）。
+            //
+            // # 降级链（一层都不能省）
+            //
+            // 容器打不开 / 表读不到 / 一张图都没有 → `cursor::load_table` 返回 `None`
+            // （已在开窗前判过，`cursor_source` 为 `None`）→ 不建 `CursorLayer`，
+            // 且系统光标**一直显示着**（见 `hide_system_cursor` 的参数）。
+            //
+            // # 悬停几何
+            //
+            // 由 `CursorLayer::sync_scene` 按场景名算（它走的就是 `plan_frame`
+            // 的 `dest`，与 `RatButtonManager` 的命中测试同一份矩形），
+            // 所以这里只负责把表和场景名交给它。换场时 `on_frame` 会再同步一次。
+            if let Some((assets, table)) = cursor_source.take() {
+                let mut layer = cursor_layer::CursorLayer::load(assets, table);
+                layer.sync_scene(state.scene_name());
+                *ready_cursor.borrow_mut() = Some(layer);
+            }
             // 系统音效实例属于**窗口**：`on_ready` 只跑一次，之后换场由
             // `SceneState::apply_pending` 把同一个实例搬到新的状态上
             // （见那里的 `next.sfx = self.sfx.take()`），所以这里挂一次就够。
             state.attach_sfx(sys_sfx.take().expect("on_ready 只跑一次"));
             state.started = Some(Instant::now());
-            let sprites = state.sprites();
+            let mut sprites = state.sprites();
+            // 指针压在最上层（`docs/55` §4.1）。只在光标层建好时才 push ——
+            // 没建好时系统光标是显示着的，画面不会没有指针。
+            push_cursor(&ready_cursor, &mut sprites, renderer);
             // 状态要留给 on_input，所以先算一次绘制列表再存进去
             *ready_shared.borrow_mut() = Some(state);
             sprites
         }))
         .on_input(Box::new(
             move |event: InputEvent, renderer: &mut Renderer| {
+                // 指针位置先交给光标层：`PointerMove` 与 `Click` 都带坐标，
+                // 两者都要更新「悬停态」—— 点下去的那一刻指针就在那个按钮上。
+                //
+                // 放在 `state.handle` 之前：`handle` 里的命中测试用的是**同一个**
+                // 坐标，光标层先用它算悬停，两者看的是同一帧的同一位置。
+                if let InputEvent::PointerMove { x, y } | InputEvent::Click { x, y } = event {
+                    track_cursor(&input_cursor, x, y);
+                }
                 let mut slot = input_shared.borrow_mut();
                 let sprites = match slot.as_mut() {
                     Some(state) => {
@@ -328,12 +401,18 @@ pub(crate) fn windowed_title(
                             // 这是**实测踩到的**：第一版在这里只调了 `request_exit`，
                             // 而 `app.run()` 之后那句 `take_new_game_request()`
                             // 永远是 false —— 窗口关了，但 ADV 没起来。
-                            input_saw_new_game.set(true);                        }
+                            input_saw_new_game.set(true);
+                        }
                         s
                     }
                     // 理论上走不到（输入只可能在窗口建好之后来）；给空列表即可
                     None => Vec::new(),
                 };
+                // 输入回调返回的列表只在**没注册 `on_frame`** 时参与绘制，
+                // 但指针仍然要跟上 —— 两条路径给出的列表必须一致，
+                // 否则将来去掉 `on_frame` 时指针会少一层（这类差异极难查）。
+                let mut sprites = sprites;
+                push_cursor(&input_cursor, &mut sprites, renderer);
                 sprites
             },
         ))
@@ -356,10 +435,16 @@ pub(crate) fn windowed_title(
                     if let Some(shot) = title_shot.as_mut() {
                         shot.flush(renderer);
                     }
-                    let sprites = state.frame_sprites(dt, renderer);
+                    // 换场后让光标层的悬停矩形跟上新场景。
+                    // 场景名没变就是一次字符串比较，不会每帧重读 `.rat`。
+                    sync_cursor_scene(&frame_cursor, state.scene_name());
+                    let mut sprites = state.frame_sprites(dt, renderer);
                     if let Some(shot) = title_shot.as_mut() {
                         shot.maybe_request(state.scene_name(), state.is_shot_ready(), renderer);
                     }
+                    // 指针压在所有 sprite 之上（`docs/55` §4.1）。
+                    // **必须是最后一行** —— 它是「绝对最上层」的唯一落地点。
+                    push_cursor(&frame_cursor, &mut sprites, renderer);
                     sprites
                 }
                 // 场景没加载成功：空列表 = 清屏，等价于「这一帧什么都不画」
@@ -421,6 +506,44 @@ pub(crate) fn windowed_title(
             eprintln!("  cargo run --offline -p desktop -- --headless");
             TitleOutcome::Failed
         }
+    }
+}
+
+/// 把光标层挂到这几条回调上（在 `SceneState` 之后调用，见各处的调用点）。
+///
+/// # 为什么单独一个类型
+///
+/// 光标层要跨三个回调共享（`on_ready` 建、`on_input` 改位置、`on_frame` 画），
+/// 而每个回调已经是各自独立的 `'static` 闭包。把它放进 `Rc<RefCell<_>>`
+/// 与 `SceneState` **并列**（而不是塞进 `SceneState`）：后者是 `state.rs` 的
+/// 类型，本任务不动那个文件；而且光标是**窗口级**表现层（换场不重建），
+/// 与「场景状态」的寿命本来就不同。
+type SharedCursor = Rc<RefCell<Option<CursorLayer>>>;
+
+/// 给绘制列表补上自绘光标（**必须是最后一步**，`docs/55` §4.1）。
+///
+/// 光标层没建立（表读不到）时什么都不做 —— 那时系统光标是显示着的，
+/// 画面里有一个箭头，不会出现「没有指针」。
+fn push_cursor(shared: &SharedCursor, sprites: &mut Vec<SpriteDraw>, renderer: &mut Renderer) {
+    let mut slot = shared.borrow_mut();
+    if let Some(layer) = slot.as_mut() {
+        layer.append(sprites, renderer);
+    }
+}
+
+/// 把指针位置交给光标层（`PointerMove` / `Click`）。
+fn track_cursor(shared: &SharedCursor, x: f32, y: f32) {
+    let mut slot = shared.borrow_mut();
+    if let Some(layer) = slot.as_mut() {
+        layer.update_pointer(x, y);
+    }
+}
+
+/// 换场后让光标层的悬停矩形跟上新场景（场景名没变就是一次字符串比较）。
+fn sync_cursor_scene(shared: &SharedCursor, scene_name: &str) {
+    let mut slot = shared.borrow_mut();
+    if let Some(layer) = slot.as_mut() {
+        layer.sync_scene(scene_name);
     }
 }
 
