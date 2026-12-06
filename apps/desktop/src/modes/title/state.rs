@@ -1990,8 +1990,7 @@ impl SceneState {
         if super::config::is_config_scene(&self.scene.name) {
             println!("Esc → [CONFIG] 取消（不写盘）");
             if let Some(mut session) = self.config.take() {
-                let _ = session.on_button(43); // 还原镜像（与按钮 43 同一条路）
-                session.sync_button_locks(&mut self.button_mgr);
+                let _ = session.on_button(43); // 还原内存设置（与按钮 43 同路，不重刷退场画面按钮）
             }
             let parent = self.history.last().cloned();
             self.close_config();
@@ -2405,9 +2404,7 @@ impl SceneState {
                     "  [CONFIG] 取消：不写盘，恢复进入前的设置（音量 A/B/C = {}/{}/{}）",
                     gas1.settings.volume_a, gas1.settings.volume_b, gas1.settings.volume_c
                 );
-                // 把还原后的设置镜像重新映到 `%sl` 上：会话已经从 `self.config` 取走，
-                // 但镜像仍是可读的（`CancelAndRevert` 已把它还原成 `original`）。
-                session.sync_button_locks(&mut self.button_mgr);
+                // 与原版一致：不写盘直接退场，保留当前画面按钮态播完 fade_out，不在退出前视觉回跳。
                 self.close_config();
             }
             ConfigOutcome::Ignored => {
