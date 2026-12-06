@@ -33,10 +33,10 @@
 //! * 全屏 CG（`CgZoom`）本模块只负责**状态与资源名**，真正的贴图合成要
 //!   `rt-rat-scene` / `rt-gfx`，那是集成步的事（`docs/97` §4.1 的 `[3]`/`[17]`）。
 
-// 待 Layer 2 集成接线：本模块按任务单**独立交付**，接线由主线集成步完成。
-// 在那之前 `AlbumState` / `AlbumBgmPlayer` 的公开方法没有应用内调用者，
-// 逐条挂 allow 会把「模块没接线」这件事碎成二十处注释，所以统一在模块根放行。
-#![allow(dead_code, reason = "待 Layer 2 集成接线（见上方模块文档）")]
+// Layer 2 集成已完成：`title/state.rs` 的 `enter_submode`（`Album.tbl` + 状态机）、
+// `on_album_button`（180..200 全部分发）、`prepare_gpu`（底部栏 / 放大图）、
+// `apply_album_bgm`（真实播放）真的用上了本模块，所以模块级的 `dead_code`
+// 放行与下面那几个「给集成步准备的」`unused_imports` 放行都已删掉。
 
 pub(crate) mod bgm_player;
 pub(crate) mod state;
@@ -45,15 +45,10 @@ pub(crate) mod table;
 #[cfg(test)]
 mod tests;
 
-// 这几个 `pub(crate) use` 是给**集成步**准备的统一入口（`album::AlbumState`…）。
-// 接线之前没有应用内使用者，于是 rustc 报 `unused_imports` —— 那是
-// 「模块还没接线」这件事的另一种写法，不是真的多余，所以在这里统一放行。
-#[allow(unused_imports, reason = "待 Layer 2 集成接线（见上方模块文档）")]
+// 统一入口（`album::AlbumState`…）：`title/state.rs` 用 `super::album::*` 引它们。
 pub(crate) use bgm_player::AlbumBgmPlayer;
-#[allow(unused_imports, reason = "待 Layer 2 集成接线（见上方模块文档）")]
 pub(crate) use state::{AlbumAction, AlbumBgmEvent, AlbumState, AlbumView};
-#[allow(unused_imports, reason = "待 Layer 2 集成接线（见上方模块文档）")]
-pub(crate) use table::{AlbumCategory, AlbumEntry, AlbumTable, AlbumTableError};
+pub(crate) use table::{AlbumTable, AlbumTableError};
 
 /// 鉴赏界面的 `.rat` 前缀（`pxscr00.rat..pxscr09.rat`）。
 ///

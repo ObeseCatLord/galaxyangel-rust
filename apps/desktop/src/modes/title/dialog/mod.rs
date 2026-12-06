@@ -32,12 +32,9 @@
 //! * 淡入淡出、`0x4845` 消息、场景切换（`title::state`，接线由 Layer 2 集成完成）
 //! * 存档读写（`title::config::gas1_io` / `fmt-save`）
 //
-// 待 Layer 2 集成接线：`title/mod.rs` 与 `title/state.rs` 还没有调用本模块，
-// 接线时把这些标注连同 `dead_code` 一起删掉。
-#![allow(
-    dead_code,
-    reason = "待 Layer 2 集成接线：title/state.rs 尚未调用本模块，接线后移除该标注"
-)]
+// Layer 2 集成已完成：`title/state.rs` 的 `enter_submode` / `confirm` /
+// `request_cancel` 真的用上了本模块（弹窗 pending、110/111/112 分发），
+// 所以模块级的 `dead_code` 放行已经删掉 —— 以后再没人调用就是真告警。
 
 /// `dialog.tbl` `[DIALOG]` 段里 6 条的名字 + 对应 `.rat` + `type` 号（`0x004D4478`）。
 ///
@@ -123,6 +120,7 @@ impl DialogKind {
     ///
     /// **不能**把未知编号兜底成 `Exit`：那会让「表读错了」表现成
     /// 「弹了退出确认框」—— 玩家一点「是」就退出了游戏。
+    #[cfg(test)]
     pub(crate) fn from_type_id(id: u32) -> Option<Self> {
         Self::ALL.into_iter().find(|k| k.type_id() == id)
     }
@@ -242,6 +240,15 @@ pub(crate) enum DialogAction {
         overwrite: bool,
     },
     /// 进入下一章 / 下一阶段。
+    ///
+    /// 由 `pdscr04.rat`（`dialog.tbl` 的 `go_next`，`0x0040DDD0` 的 type = 5）
+    /// 承载。标题模式里没有章节推进，所以本模块与宿主目前都不会构造它 ——
+    /// 但「确认了 `go_next` 该怎么办」必须有一个明确的答案，
+    /// 否则六种弹窗里就有一种点「是」会静默无事发生。
+    #[allow(
+        dead_code,
+        reason = "pdscr04(go_next) 已接线为「回标题」，但标题模式不发起它（见上）"
+    )]
     GoNext,
 }
 
@@ -284,6 +291,7 @@ impl DialogResolution {
     }
 
     /// 确认的话取出动作；取消返回 `None`。
+    #[cfg(test)]
     pub(crate) const fn confirmed_action(&self) -> Option<DialogAction> {
         match self {
             Self::Confirmed(action) => Some(*action),
@@ -292,6 +300,7 @@ impl DialogResolution {
     }
 
     /// 取消的话取出返回场景；确认返回 `None`。
+    #[cfg(test)]
     pub(crate) fn cancelled_scene(&self) -> Option<&str> {
         match self {
             Self::Confirmed(_) => None,

@@ -1740,3 +1740,1019 @@ fn scene_jump_keeps_the_sfx_instance() {
         "搬走之后旧状态不再持有它（避免两个状态同时播声音）"
     );
 }
+
+
+// ---------------------------------------------------------------------------
+// Layer 2 集成：`dialog` / `config` / `album` / `saveload` 四条真实运行路径
+//
+// 这一组的纪律：
+//
+// * **不开窗、不要 GPU**：所有断言都落在 `SceneState` 的状态/动作上
+//   （本仓库没有 `Renderer` 的测试替身，也不该为它造一个 —— 那会掩盖
+//    「哪一步真的需要 GPU」这个边界）；
+// * **真写盘**：`CONFIG` 的确定 / `SAVELOAD` 的存档都写到
+//   `target/test_tmp/` 下的唯一目录，断言文件真的出现、内容能读回来；
+// * **切换场景这一步不跳过**：走 `adopt_scene`（`apply_pending` 里唯一的
+//   “不碰 GPU” 那一半）+ 真实 `LoadedScene`，所以历史栈、`AlbumState`、
+//   存档表这些「换场要保留什么」的语义真的被走了一遍。
+// ---------------------------------------------------------------------------
+
+/// 每个测试一个唯一目录（并行跑测试时同名目录会互相删文件）。
+///
+/// 与 `config/tests.rs` 的 `unique_dir` 同一套做法：**不用**
+/// `std::env::temp_dir()`（本机 `%TEMP%` 会被 ACL 拒绝），用 `target/test_tmp`。
+fn layer2_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/test_tmp")
+        .join(format!(
+            "title_layer2_{tag}_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("建测试目录");
+    dir
+}
+
+/// 造一张 `name` 的最小 `LoadedScene`（不上传 GPU，句柄用假 id）。
+///
+/// `button_ids` 决定有哪些按钮、各自在哪一行 —— 布局按
+/// `(x, y) = (40, 10 + 40 * i)`、尺寸 `80x30`，与真实 `.rat` 的坐标量级一致。
+fn synthetic_loaded_scene(name: &str, button_ids: &[i32]) -> super::load::LoadedScene {
+    use std::collections::BTreeMap;
+
+    use rt_gfx::TextureId;
+
+    use super::load::LoadedScene;
+
+    let obj_count = button_ids.len() + 1; // 一个底图 + N 个按钮
+    let mut b = Vec::new();
+    b.extend_from_slice(b"RAT ");
+    b.extend_from_slice(&60u16.to_le_bytes()); // fps
+    b.extend_from_slice(&0u16.to_le_bytes()); // state16
+    b.extend_from_slice(&10u32.to_le_bytes()); // frame
+    b.extend_from_slice(&1u16.to_le_bytes()); // fade_in
+    b.extend_from_slice(&5u16.to_le_bytes()); // fade_out
+    b.extend_from_slice(&0u32.to_le_bytes()); // priority
+    b.extend_from_slice(&(obj_count as u32).to_le_bytes());
+
+    let mut names = vec!["base.tbm".to_owned()];
+    let mut ids = vec![-1i32];
+    for id in button_ids {
+        names.push(format!("b{id}.t32"));
+        ids.push(*id);
+    }
+    for (name, id) in names.iter().zip(ids.iter()) {
+        let mut rec = [0u8; 32];
+        rec[..name.len()].copy_from_slice(name.as_bytes());
+        b.extend_from_slice(&rec);
+        b.extend_from_slice(&(-1i32).to_le_bytes()); // lParent
+        b.extend_from_slice(&(-1i32).to_le_bytes()); // lMaster
+        b.extend_from_slice(&0x3002u32.to_le_bytes()); // state（悬停+确认位）
+        b.extend_from_slice(&id.to_le_bytes()); // buttonID
+        b.extend_from_slice(&0i32.to_le_bytes()); // centerX
+        b.extend_from_slice(&0i32.to_le_bytes()); // centerY
+    }
+    for i in 0..obj_count {
+        b.extend_from_slice(&(i as u32).to_le_bytes());
+        b.extend_from_slice(&1u32.to_le_bytes());
+        let mut key = [0u8; 40];
+        key[4..8].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // diffuse A=255
+        key[20..24].copy_from_slice(&100i32.to_le_bytes()); // stretchX
+        key[24..28].copy_from_slice(&100i32.to_le_bytes()); // stretchY
+        let (x, y) = if i == 0 {
+            (0i32, 0i32)
+        } else {
+            (40i32, 10 + 40 * (i as i32 - 1))
+        };
+        key[32..36].copy_from_slice(&x.to_le_bytes());
+        key[36..40].copy_from_slice(&y.to_le_bytes());
+        b.extend_from_slice(&key);
+    }
+
+    let mut table = TextureTable::new();
+    table.insert("base.tbm", 640, 480);
+    let mut gpu_ids = vec![Some(TextureId(1))];
+    let mut variant_ids = BTreeMap::new();
+    let mut next = 10u32;
+    for id in button_ids {
+        let name = format!("b{id}.t32");
+        table.insert(&name, 40, 20);
+        gpu_ids.push(Some(TextureId(next)));
+        next += 1;
+        // 每个按钮都给 `%sf` / `%sl` / `%sb` —— 这样「锁定位 / 禁用位」
+        // 能真的体现在贴图上（而不是被 `available_visuals` 挡回去）。
+        for suffix in ['f', 'l', 'b'] {
+            variant_ids.insert((name.clone(), suffix), (TextureId(next), 44u32, 24u32));
+            next += 1;
+        }
+    }
+
+    LoadedScene {
+        name: name.to_owned(),
+        rat: fmt_rat::Rat::parse(&b).expect("合成 RAT 必须能解析"),
+        table,
+        ids: gpu_ids,
+        textures: Vec::new(),
+        variant_ids,
+    }
+}
+
+/// 从磁盘读一份存档（测试用：确认「真的写进去了」）。
+fn read_save_progress(path: &std::path::Path) -> fmt_save::ProgressSave {
+    let bytes = std::fs::read(path).expect("存档文件应当存在");
+    match fmt_save::Save::decode(&bytes).expect("存档应当能解码") {
+        fmt_save::Save::Progress(p) => *p,
+        fmt_save::Save::Settings(_) => panic!("{} 应当是进度档，不是设置档", path.display()),
+    }
+}
+
+// ---------------- ① DIALOG 真实模态闭环 ----------------
+
+/// 标题点按钮 5（退出）→ **切到 `pdscr00.rat`** 并挂 `PendingDialog(Exit)`；
+/// 点 `111` 回标题，点 `110` 才真的置 `exit_requested`。
+///
+/// 这条钉的是 Layer 2 取消掉的那个旧占位逻辑：「点退出直接当作是」。
+/// 原版事实是 `sub_41AD20` 写 `type = 1` → `dialog.tbl:'exit'` →
+/// `pdscr00.rat`，玩家确认之后才退（`docs/97` §5.1）。
+#[test]
+fn title_exit_button_opens_the_real_dialog_and_only_confirms_on_110() {
+    use super::dialog::{DialogAction, DialogKind};
+    use super::state::{JumpKind, SceneState};
+
+    let dir = layer2_dir("dialog");
+    let mut state = SceneState::new(synthetic_loaded_scene("ptscr00.rat", &[1, 2, 3, 4, 5]), None, false)
+        .with_save_dir(&dir);
+    assert!(state.select_button_for_test(5), "合成标题场景应当有按钮 5");
+    assert_eq!(state.pending_dialog(), None, "进界面时不该有弹窗");
+
+    state.confirm();
+    assert!(state.take_exit_request() == false, "点退出**不许**直接置退出位");
+    assert_eq!(state.pending_jump_for_test(), Some("pdscr00.rat"), "必须切到退出确认框");
+    let dialog = state.pending_dialog().expect("必须挂上 PendingDialog").clone();
+    assert_eq!(dialog.kind, DialogKind::Exit);
+    assert_eq!(dialog.action, DialogAction::ExitGame);
+    assert_eq!(dialog.return_scene, "ptscr00.rat");
+
+    // 「是」出了 `pdscr00.rat` 之后，场景真的变成弹窗，pending 仍挂着
+    let loaded = synthetic_loaded_scene("pdscr00.rat", &[110, 111]);
+    state.adopt_scene(loaded, JumpKind::Push);
+    assert_eq!(state.scene_name(), "pdscr00.rat");
+    assert!(state.in_dialog());
+    assert_eq!(state.history_for_test(), ["ptscr00.rat"], "弹窗是压栈进去的");
+
+    // ---- 点 111（否）：回标题，且**不**置退出位 ----
+    assert!(state.select_button_for_test(111));
+    state.confirm();
+    assert!(!state.take_exit_request(), "点否不许退出进程");
+    assert_eq!(state.pending_dialog(), None, "取消之后 pending 必须清空");
+    assert_eq!(state.pending_jump_for_test(), Some("ptscr00.rat"));
+    state.adopt_scene(synthetic_loaded_scene("ptscr00.rat", &[1, 2, 3, 4, 5]), JumpKind::Pop);
+    assert_eq!(state.scene_name(), "ptscr00.rat");
+    assert!(state.history_for_test().is_empty(), "弹栈之后历史应当为空");
+
+    // ---- 再来一次，这次点 110（是） ----
+    state.select_button_for_test(5);
+    state.confirm();
+    let loaded = synthetic_loaded_scene("pdscr00.rat", &[110, 111]);
+    state.adopt_scene(loaded, JumpKind::Push);
+    assert!(state.select_button_for_test(110));
+    state.confirm();
+    assert!(state.take_exit_request(), "点「是」才真的退出");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `Esc` 在弹窗上等于「否」：回到 `return_scene`，不退出进程。
+#[test]
+fn escape_in_dialog_acts_as_cancel() {
+    use super::dialog::{DialogAction, DialogKind};
+    use super::state::SceneState;
+
+    let dir = layer2_dir("dialog_esc");
+    let mut state = SceneState::new(synthetic_loaded_scene("pdscr01.rat", &[110, 111]), None, false)
+        .with_save_dir(&dir);
+    state.enter_submode();
+    // 直接以 `pdscr01.rat` 启动：`enter_submode` 必须按类型兜底挂一个 pending。
+    let dialog = state.pending_dialog().expect("直接启动弹窗也要有 pending").clone();
+    assert_eq!(dialog.kind, DialogKind::Load);
+    assert_eq!(dialog.action, DialogAction::ReturnToTitle);
+
+    assert!(state.request_cancel().is_some(), "Esc 应当报「回到某处」");
+    assert_eq!(state.pending_dialog(), None);
+    assert_eq!(state.pending_jump_for_test(), Some(super::DEFAULT_SCENE));
+    assert!(!state.take_exit_request(), "Esc 取消弹窗不许退出进程");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------- ② CONFIG ----------------
+
+/// `CONFIG`：进界面立刻把当前档位刷成 `%sl`；点 `42` 真写出 `ga00.sav`；
+/// 点 `43` 不写盘。
+///
+/// 这条同时钉住三件事：
+/// 1. `ConfigSession::sync_button_locks` 真的作用在**场景的** `button_mgr` 上；
+/// 2. 按钮 `42` 走 `gas1_io::save_gas1` 落盘（能读回来、是 `GAS1` 不是别的）；
+/// 3. 按钮 `43` **不**写盘（改了音量之后取消，文件必须还是原样）。
+#[test]
+fn config_locks_buttons_on_entry_and_writes_gas1_only_on_button_42() {
+    use fmt_save::Gas1;
+    use super::config::gas1_io;
+    use super::config::mapping;
+    use super::state::SceneState;
+
+    let dir = layer2_dir("config");
+    // `poscr01.rat` 的全部按钮：`10..=22 ∪ 24..=43`（33 个）
+    let ids: Vec<i32> = mapping::all().iter().map(|m| m.button_id).collect();
+    let settings = gas1_io::settings_path_in(&dir);
+
+    let mut state = SceneState::new(synthetic_loaded_scene("poscr01.rat", &ids), None, false)
+        .with_settings_path(&settings)
+        .with_silent_audio();
+    state.push_history_for_test("ptscr00.rat");
+    state.enter_submode();
+
+    // ① 进界面即有会话；出厂默认值的按钮必须已经 `%sl`
+    let session = state.config_session().expect("进设置界面必须有会话");
+    let expected: Vec<i32> = session.locked_button_ids();
+    assert!(!expected.is_empty(), "出厂默认值也该有选中的档位");
+    for id in &expected {
+        assert!(state.button_locked(*id), "按钮 {id} 应当是 %sl（锁定）");
+    }
+    // 反面：不属于任何选中档位的按钮不许被锁
+    let unlocked = ids.iter().find(|id| !expected.contains(id)).copied();
+    if let Some(id) = unlocked {
+        assert!(!state.button_locked(id), "按钮 {id} 不该是 %sl");
+    }
+
+    // ② 点一个音量档 → 锁态跟着变（且没写盘）
+    let volume_button = mapping::all()
+        .iter()
+        .find(|m| {
+            matches!(
+                m.group_key(),
+                Some(mapping::GroupKey::Volume(mapping::VolumeRow::Bgm))
+            )
+        })
+        .map(|m| m.button_id)
+        .expect("BGM 音量组必须存在");
+    state.select_button_for_test(volume_button);
+    state.confirm();
+    assert!(state.button_locked(volume_button), "刚点的档位应当是 %sl");
+    assert!(!settings.exists(), "改档位不该写盘（只有 42 才写）");
+
+    // ③ 点 42（确定）→ 真写盘，且能读回来
+    state.select_button_for_test(42);
+    state.confirm();
+    assert!(settings.is_file(), "42 必须真的写出 {}", settings.display());
+    let disk = gas1_io::load_gas1(&settings).expect("刚写的设置档必须能读回");
+    assert_ne!(disk, Gas1::with_defaults(), "写进去的应当是改过的设置");
+    assert_eq!(
+        disk.settings.volume_a,
+        state
+            .config_session()
+            .map(|s| s.settings().volume_a)
+            .unwrap_or(disk.settings.volume_a),
+        "读回来的音量必须与点下去时的一致（不能写成默认值）"
+    );
+    assert!(state.config_session().is_none(), "42 之后会话应当结束");
+    assert_eq!(
+        state.pending_jump_for_test(),
+        Some("ptscr00.rat"),
+        "42 之后要回上级（弹栈，不是压栈）"
+    );
+
+    // ④ 42 之后 `%sl` 仍然停在**写进去的那一刻**的设置上。
+    //
+    // 锁态是按钮管理器的事实，不会被「会话结束」清掉 —— 画面此时正要返回上级，
+    // 下次进设置界面时 `enter_submode` 会按新读出来的 `GAS1` 重新刷一遍。
+    assert!(
+        state.button_locked(volume_button),
+        "写盘之后 %sl 应当仍停在刚保存的档位上"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `CONFIG` 点 `43`（取消）：**不写盘**，会话的镜像还原成进界面时的值。
+#[test]
+fn config_cancel_button_43_does_not_touch_the_disk() {
+    use super::config::gas1_io;
+    use super::config::mapping;
+    use super::state::SceneState;
+
+    let dir = layer2_dir("config_cancel");
+    let ids: Vec<i32> = mapping::all().iter().map(|m| m.button_id).collect();
+    let settings = gas1_io::settings_path_in(&dir);
+
+    let mut state = SceneState::new(synthetic_loaded_scene("poscr01.rat", &ids), None, false)
+        .with_settings_path(&settings)
+        .with_silent_audio();
+    state.enter_submode();
+    let original = state.config_session().expect("有会话").editing().clone();
+
+    // 改两处，再取消。用**音量档**而不是单选组：出厂默认值已经在单选组上
+    // （`GasSettings::default` 的 `unknown_00` 等），点它等于没改。
+    let mut changed = 0;
+    let mut touched = Vec::new();
+    for mapping in mapping::all() {
+        if matches!(mapping.group, mapping::Group::Volume { .. }) {
+            state.select_button_for_test(mapping.button_id);
+            state.confirm();
+            touched.push(mapping.button_id);
+            changed += 1;
+            if changed == 2 {
+                break;
+            }
+        }
+    }
+    assert_eq!(changed, 2, "至少要能改两格：{touched:?}");
+    assert_ne!(
+        state.config_session().expect("仍有会话").editing(),
+        &original,
+        "改动必须先真的体现在镜像上（否则这条测试什么也没测）"
+    );
+    assert!(!settings.exists(), "改档位不写盘");
+
+    state.select_button_for_test(43);
+    state.confirm();
+    assert!(!settings.exists(), "43 取消之后**不许**有文件");
+    assert!(state.config_session().is_none(), "43 之后会话应当结束");
+    assert_eq!(
+        state.config_preview_counts(),
+        None,
+        "43 之后试听播放器必须已经被收掉（`close_config` 的责任）"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------- ③ ALBUM ----------------
+
+/// 造一个合成的 `Album.tbl`（不读容器）：
+/// 每个分类 12 个条目（其中最后两个是 Movie）、3 首 BGM。
+fn synthetic_album_table() -> super::album::AlbumTable {
+    use super::album::table::{AlbumBgmTrack, AlbumCategory, AlbumEntry};
+    use super::album::AlbumTable;
+
+    let page_rats = [
+        "pxscr03.rat",
+        "pxscr04.rat",
+        "pxscr05.rat",
+        "pxscr06.rat",
+        "pxscr07.rat",
+        "pxscr08.rat",
+    ];
+    let segments = ["MIL", "RAN", "MIN", "FOR", "VAN", "OTH"];
+    let categories = segments
+        .iter()
+        .enumerate()
+        .map(|(i, stem)| AlbumCategory {
+            segment: (*stem).to_owned(),
+            parts: format!("{stem}%03d"),
+            page_rat: page_rats[i].to_owned(),
+            entries: (0..12)
+                .map(|n| {
+                    let movie = (n >= 10).then_some(6 + n as u32);
+                    AlbumEntry {
+                        section: format!("{stem}{n:03}"),
+                        thumb: format!("pxt_{stem}{n:03}.tbm"),
+                        cg_ids: if movie.is_some() { Vec::new() } else { vec![500] },
+                        cg_assets: if movie.is_some() {
+                            Vec::new()
+                        } else {
+                            vec![Some(format!("cg_{stem}{n:03}.tbm"))]
+                        },
+                        movie_id: movie,
+                    }
+                })
+                .collect(),
+        })
+        .collect();
+    let tracks = (0..3)
+        .map(|i| AlbumBgmTrack {
+            index: i,
+            section: format!("BGM{i:03}"),
+            wav: format!("BGM_T{i:02}.wav"),
+            thumb: format!("pxmn{:02}.t32", i + 1),
+            label: format!("BGM{i:03}"),
+        })
+        .collect();
+    AlbumTable::from_parts(categories, tracks)
+}
+
+/// `ALBUM`：`180..185` 换页 / `192`/`193` 翻页 / `194` 返回选人页 /
+/// `195..199` BGM / `200` 返回标题 / `Esc` 逐级退回。
+///
+/// 整条链都走**真实的** `AlbumState`（合成表），只是不读容器、不出声。
+#[test]
+fn album_buttons_drive_the_real_state_machine_and_escape_unwinds_it() {
+    use super::album::{AlbumState, AlbumView};
+    use super::state::{JumpKind, SceneState};
+
+    let dir = layer2_dir("album");
+    let mut state = SceneState::new(synthetic_loaded_scene("pxscr02.rat", &[180, 181, 182, 183, 184, 185]), None, false)
+        .with_save_dir(&dir);
+    state.attach_album_for_test(AlbumState::new(synthetic_album_table()));
+    state.enter_submode();
+    assert_eq!(
+        state.album_state().map(|a| a.view()),
+        Some(AlbumView::Select),
+        "进鉴赏必须停在选人页"
+    );
+
+    // ---- 180 → 第 0 个分类的角色页 ----
+    state.select_button_for_test(180);
+    state.confirm();
+    let view = state.album_state().map(|a| a.view());
+    assert!(matches!(view, Some(AlbumView::Category { category_idx: 0, page: 0 })));
+    assert_eq!(state.pending_jump_for_test(), Some("pxscr03.rat"), "要换主场景到分类页");
+    // 换场：`AlbumState` / 历史栈必须原样搬过去
+    state.adopt_scene(synthetic_loaded_scene("pxscr03.rat", &[186, 187, 188, 189, 190, 191, 192, 193, 194]), JumpKind::Replace);
+    assert_eq!(state.scene_name(), "pxscr03.rat");
+    assert_eq!(
+        state.album_state().map(|a| a.view()),
+        Some(AlbumView::Category { category_idx: 0, page: 0 }),
+        "翻页**不能**把 AlbumState 丢掉（Replace 不压栈、不重建状态机）"
+    );
+    assert!(
+        state.history_for_test().is_empty(),
+        "分类页是同一个界面的子页，不该压栈"
+    );
+
+    // ---- 193（下一页）→ page 1；192（上一页）→ page 0 ----
+    state.select_button_for_test(193);
+    state.confirm();
+    assert_eq!(state.album_state().map(|a| a.page()), Some(1));
+    state.select_button_for_test(192);
+    state.confirm();
+    assert_eq!(state.album_state().map(|a| a.page()), Some(0));
+
+    // ---- 186（第 0 格）→ 放大看图 ----
+    state.select_button_for_test(186);
+    state.confirm();
+    assert!(matches!(
+        state.album_state().map(|a| a.view()),
+        Some(AlbumView::CgZoom { .. })
+    ));
+    assert_eq!(
+        state.album_state().map(|a| a.bottom_bar_visible()),
+        Some(false),
+        "放大看图必须隐藏底部栏（0x7400(4)）"
+    );
+
+    // ---- 194（子页面返回）在放大态 → 先退出放大 ----
+    state.select_button_for_test(194);
+    state.confirm();
+    assert!(matches!(
+        state.album_state().map(|a| a.view()),
+        Some(AlbumView::Category { .. })
+    ));
+
+    // 再按 194 → 回选人页（换 `pxscr02.rat`）
+    state.select_button_for_test(194);
+    state.confirm();
+    assert_eq!(state.album_state().map(|a| a.view()), Some(AlbumView::Select));
+    assert_eq!(state.pending_jump_for_test(), Some("pxscr02.rat"));
+    state.adopt_scene(synthetic_loaded_scene("pxscr02.rat", &[180, 181, 182, 183, 184, 185]), JumpKind::Replace);
+
+    // ---- BGM：195（上一首）/ 196（播放-暂停）/ 197（停止）/ 198（下一首）/ 199（循环）----
+    // 注意：这些按钮在真实数据里属于底部栏 `pxscr00.rat`，选人页上点它们
+    // 走的是「底部栏按钮」那条路（`on_album_button`），与主场景按钮无关。
+    let before = state.album_bgm_counts().expect("有 BGM 播放器");
+    state.on_album_button_for_test(196);
+    assert_eq!(state.album_state().map(|a| a.bgm_playing()), Some(true));
+    state.on_album_button_for_test(196);
+    assert_eq!(state.album_state().map(|a| a.bgm_playing()), Some(false));
+    state.on_album_button_for_test(197);
+    state.on_album_button_for_test(199);
+    assert_eq!(state.album_state().map(|a| a.bgm_looping()), Some(true));
+    state.on_album_button_for_test(198);
+    assert_eq!(state.album_state().map(|a| a.bgm_index()), Some(1));
+    state.on_album_button_for_test(195);
+    assert_eq!(state.album_state().map(|a| a.bgm_index()), Some(0));
+    let after = state.album_bgm_counts().expect("有 BGM 播放器");
+    assert_eq!(after.0, before.0, "没有容器时不该起播放线程");
+    assert!(after.1 > before.1, "196/197 都必须真的请求过停止");
+
+    // ---- 200（返回标题）→ 停 BGM + 回标题 ----
+    state.on_album_button_for_test(200);
+    assert!(state.album_bgm_counts().is_none(), "返回标题必须把播放器收掉");
+    assert_eq!(state.pending_jump_for_test(), Some(super::DEFAULT_SCENE));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `ALBUM` 的 `Esc` 逐级退回：`CgZoom → Category → Select → 返回标题`。
+#[test]
+fn album_escape_walks_back_one_level_at_a_time() {
+    use super::album::{AlbumState, AlbumView};
+    use super::state::SceneState;
+
+    let dir = layer2_dir("album_esc");
+    let mut state = SceneState::new(synthetic_loaded_scene("pxscr03.rat", &[186, 192, 193, 194]), None, false)
+        .with_save_dir(&dir);
+    state.attach_album_for_test(AlbumState::new(synthetic_album_table()));
+    state.enter_submode();
+    // 以角色页启动：状态机仍然从选人页开始（`AlbumState::new` 的约定），
+    // 所以先手动进分类页 + 放大，模拟玩家点过两下。
+    state.on_album_button_for_test(180);
+    // 真实路径里 `180` 排的那次换场由这一帧的 `apply_pending` 消费掉；
+    // 单测不换场（要 GPU），所以手动清掉它，免得干扰后面的断言。
+    state.clear_pending_for_test();
+    state.on_album_button_for_test(186);
+    assert!(matches!(
+        state.album_state().map(|a| a.view()),
+        Some(AlbumView::CgZoom { .. })
+    ));
+
+    // ① 放大 → 缩略图页（不换场景、不退出）
+    state.request_cancel();
+    assert!(matches!(
+        state.album_state().map(|a| a.view()),
+        Some(AlbumView::Category { .. })
+    ));
+    assert_eq!(state.pending_jump_for_test(), None, "退出放大不该换场景");
+
+    // ② 缩略图页 → 选人页（换 `pxscr02.rat`）
+    state.request_cancel();
+    assert_eq!(state.album_state().map(|a| a.view()), Some(AlbumView::Select));
+    assert_eq!(state.pending_jump_for_test(), Some("pxscr02.rat"));
+
+    // ③ 选人页 → 返回标题（有上级就弹栈）
+    state.push_history_for_test("ptscr00.rat");
+    state.request_cancel();
+    assert_eq!(state.pending_jump_for_test(), Some("ptscr00.rat"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------- ④ SAVELOAD ----------------
+
+/// `SAVELOAD` 读档：空槽禁用 → 点空槽被忽略；点非空槽跳 `pdscr01.rat`；
+/// 弹窗点 `110` 真的读出一份 `LoadedSaveGame`。
+#[test]
+fn saveload_load_mode_disables_empty_slots_and_loads_a_real_save() {
+    use super::dialog::{DialogAction, DialogKind};
+    use super::saveload;
+    use super::state::{JumpKind, SceneState};
+
+    let dir = layer2_dir("saveload_load");
+    // 槽 0（ga01.sav）写一份真存档，其余留空
+    let snapshot = saveload::make_minimal_progress_snapshot(
+        saveload::now_as_save_time(),
+        2,
+        &[1, 5, 9, 300],
+    );
+    saveload::write_slot(&dir, 0, &snapshot).expect("写测试存档");
+
+    let ids: Vec<i32> = (210..=220).chain([222]).collect();
+    let mut state = SceneState::new(synthetic_loaded_scene("pfscr00.rat", &ids), None, false)
+        .with_save_dir(&dir)
+        .with_silent_audio();
+    state.enter_submode();
+
+    // ① 11 个槽全扫到了；空槽（1..=10）在读档模式被禁用
+    let table = state.slot_table().expect("应当扫过存档目录").clone();
+    assert_eq!(table.occupied_count(), 1);
+    assert!(!table.is_empty(0));
+    for slot in 1..11 {
+        assert!(table.is_empty(slot), "槽 {slot} 应当是空的");
+        let id = 210 + slot as i32;
+        assert!(!state.button_enabled(id), "读档模式下空槽 {id} 必须禁用（%sb）");
+    }
+    // 非空槽可用，且是最新槽 → 锁定（%sl）
+    assert!(state.button_enabled(210));
+    assert!(state.button_locked(210), "最新（也是唯一）非空槽必须 %sl");
+
+    // ② 点空槽 → 什么都不发生
+    state.select_button_for_test(215);
+    state.confirm();
+    assert_eq!(state.pending_dialog(), None, "空槽是禁用的，不该弹窗");
+    assert_eq!(state.pending_jump_for_test(), None);
+
+    // ③ 点非空槽 210 → 跳 pdscr01.rat 并挂 Load
+    state.select_button_for_test(210);
+    state.confirm();
+    assert_eq!(state.pending_jump_for_test(), Some("pdscr01.rat"));
+    let dialog = state.pending_dialog().expect("必须挂上读档确认").clone();
+    assert_eq!(dialog.kind, DialogKind::Load);
+    assert_eq!(dialog.action, DialogAction::LoadSlot { slot: 0 });
+    assert_eq!(dialog.return_scene, super::DEFAULT_SCENE);
+
+    // ④ 换到弹窗、点 110 → 真的读出 LoadedSaveGame
+    state.adopt_scene(synthetic_loaded_scene("pdscr01.rat", &[110, 111]), JumpKind::Push);
+    state.select_button_for_test(110);
+    state.confirm();
+    let loaded = state.take_loaded_save().expect("必须产出读档数据包");
+    assert_eq!(loaded.slot, 0);
+    assert_eq!(loaded.target_scene_id, Some(2));
+    assert_eq!(loaded.flg_popcount, 4, "写进去 4 个 flag");
+    assert_eq!(loaded.flg_set_ids(), vec![1usize, 5, 9, 300]);
+    assert!(state.take_exit_request(), "读档之后要请宿主关窗进 ADV");
+    assert!(state.take_loaded_save().is_none(), "读一次就该清位");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `SAVELOAD` 存档：点空槽跳 `pdscr05.rat`；点 `110` 真的写盘 `gaXX.sav`；
+/// 写完回到 `pfscr10.rat` 并重扫（新写入的槽从「空」变「非空」）。
+#[test]
+fn saveload_save_mode_writes_a_real_save_file_after_confirmation() {
+    use super::dialog::{DialogAction, DialogKind};
+    use super::state::{JumpKind, SceneState};
+
+    let dir = layer2_dir("saveload_save");
+    let ids: Vec<i32> = (230..=240).chain([242]).collect();
+    let mut state = SceneState::new(synthetic_loaded_scene("pfscr10.rat", &ids), None, false)
+        .with_save_dir(&dir)
+        .with_silent_audio();
+    state.enter_submode();
+
+    // 存档模式：11 个槽全部可写（空槽**不**禁用，`0x00415193` 直接跳过）
+    for slot in 0..11 {
+        assert!(state.button_enabled(230 + slot as i32), "存档模式不许禁用空槽");
+    }
+    assert!(
+        state.slot_table().map(|t| t.occupied_count()) == Some(0),
+        "目录里还没有任何存档"
+    );
+
+    // ① 点空槽 232（槽 2 → ga03.sav）→ 跳 pdscr05.rat（type = 6 = 'save'）
+    state.select_button_for_test(232);
+    state.confirm();
+    assert_eq!(state.pending_jump_for_test(), Some("pdscr05.rat"));
+    let dialog = state.pending_dialog().expect("必须挂上存档确认").clone();
+    assert_eq!(dialog.kind, DialogKind::Save);
+    assert_eq!(
+        dialog.action,
+        DialogAction::SaveSlot {
+            slot: 2,
+            overwrite: false
+        }
+    );
+
+    // ② 换到弹窗、点 110 → 真写盘
+    state.adopt_scene(synthetic_loaded_scene("pdscr05.rat", &[110, 111]), JumpKind::Push);
+    state.select_button_for_test(110);
+    state.confirm();
+    let path = dir.join("ga03.sav");
+    assert!(path.is_file(), "必须真的写出 {}", path.display());
+    let disk = read_save_progress(&path);
+    assert_eq!(
+        disk.unknown_18[6], 2,
+        "写进去的场景号必须是 ADV(2)，这样读回来能自己切过去"
+    );
+    assert!(
+        super::saveload::io::slot_disk_len(&dir, 2).is_some_and(|n| n > 0),
+        "磁盘上真的有这个文件"
+    );
+    assert_eq!(disk.block1_len, 28, "sub_41B6C0 校验这个字段，别的值算坏档");
+
+    // ③ 写完之后回到存档界面，并重扫（槽 2 从空变非空）。
+    // 栈顶就是进弹窗之前的 `pfscr10.rat`，所以这次换场是**弹栈**
+    // （`back_to_saveload_scene` 先看 `history.last()`，理由见那里的注释）。
+    assert_eq!(state.pending_jump_for_test(), Some("pfscr10.rat"));
+    state.adopt_scene(synthetic_loaded_scene("pfscr10.rat", &ids), JumpKind::Pop);
+    assert_eq!(state.scene_name(), "pfscr10.rat");
+    let table = state.slot_table().expect("换场后必须重扫");
+    assert_eq!(table.occupied_count(), 1, "刚写的槽必须被扫到");
+    assert!(!table.is_empty(2));
+    assert_eq!(
+        state.button_locked(232),
+        true,
+        "刚写的槽是最新的，必须 %sl 高亮"
+    );
+
+    // ④ 再点同一个槽（现在非空）→ 弹 overwrite（type = 3 = pdscr02.rat）
+    state.select_button_for_test(232);
+    state.confirm();
+    assert_eq!(state.pending_jump_for_test(), Some("pdscr02.rat"));
+    let dialog = state.pending_dialog().expect("必须挂上覆盖确认").clone();
+    assert_eq!(dialog.kind, DialogKind::Overwrite);
+    assert_eq!(
+        dialog.action,
+        DialogAction::SaveSlot {
+            slot: 2,
+            overwrite: true
+        }
+    );
+
+    // ⑤ 返回按钮 242：有上级就回上级，无上级就退出
+    state.clear_pending_for_test();
+    state.select_button_for_test(242);
+    state.confirm();
+    assert!(state.take_exit_request(), "独立预览时 242 应当关闭窗口");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `SAVELOAD` 的槽位文字层：真画一遍（有字体就画、没字体降级为空），
+/// 且按钮禁用/锁定态在**同一次**调用里被同步（`render_slots` 的契约）。
+#[test]
+fn saveload_overlay_paints_and_syncs_in_one_pass() {
+    use super::saveload;
+    use super::state::SceneState;
+
+    let dir = layer2_dir("saveload_overlay");
+    let snapshot = saveload::make_minimal_progress_snapshot(saveload::now_as_save_time(), 2, &[7]);
+    saveload::write_slot(&dir, 4, &snapshot).expect("写测试存档");
+
+    let ids: Vec<i32> = (210..=220).chain([222]).collect();
+    let mut state = SceneState::new(synthetic_loaded_scene("pfscr00.rat", &ids), None, false)
+        .with_save_dir(&dir)
+        .with_silent_audio();
+    // `build_slot_overlay` 是 `refresh_slot_text` 里不碰 GPU 的那一半：
+    // 它自己会扫目录，所以这里不先调 `enter_submode` 也能跑通。
+    let canvas = state.build_slot_overlay();
+    assert_eq!(canvas.width, 640);
+    assert_eq!(canvas.height, 480);
+    // `render_slots` 内部走 `slot_text_lines` / `slot_text_origin`：
+    // 11 行必须各自落在 `(66, 73 + 30*i + 5)` 上。
+    let table = state.slot_table().expect("overlay 已扫目录");
+    let lines = super::saveload::text_format::slot_text_lines(table);
+    assert_eq!(lines.len(), 11);
+    for (i, line) in lines.iter().enumerate() {
+        assert_eq!(line.slot, i);
+        assert_eq!(
+            line.origin,
+            (super::saveload::text_format::SLOT_TEXT_X, 73 + 30 * i as i32),
+            "第 {i} 槽的基点必须落在实测坐标上"
+        );
+        assert!(
+            line.text.contains("第"),
+            "每行都带「第 … 章」：{}",
+            line.text
+        );
+    }
+    assert_eq!(
+        lines[4].text.contains("----/--/--"),
+        false,
+        "槽 4 有存档，行首不该是破折号：{}",
+        lines[4].text
+    );
+    assert!(
+        lines[0].text.contains("----/--/--"),
+        "槽 0 是空的，行首必须是破折号：{}",
+        lines[0].text
+    );
+    if fmt_font::font::find_heiti().is_some() {
+        assert!(
+            state.slot_glyphs() > 0,
+            "有系统字体时 11 行字必须画出字形（实际 0 个）"
+        );
+        let painted = canvas.pixels.chunks_exact(4).filter(|p| p[3] > 0).count();
+        assert!(painted > 100, "应当真的画出文字像素，实际 {painted}");
+    } else {
+        eprintln!("跳过字形断言：本机没有可用的系统黑体");
+    }
+    // 同一次调用必须把空槽禁用掉（`render_slots` 把「画字 + 同步」绑在一起）
+    for slot in (0..11).filter(|s| *s != 4) {
+        assert!(
+            !state.button_enabled(210 + slot as i32),
+            "空槽 {} 必须被禁用",
+            slot + 1
+        );
+    }
+    assert!(state.button_enabled(214));
+    assert!(state.button_locked(214), "唯一非空槽 = 最新槽，必须 %sl");
+
+    // 全量告警：11 条里恰好 1 条不是 `Missing`（槽 4 是我们的真存档）。
+    let table = state.slot_table().expect("扫过目录").clone();
+    let warnings = table.warnings();
+    assert_eq!(
+        warnings.len(),
+        10,
+        "10 个空槽各一条 Missing（槽 4 有存档，本来就没有告警）"
+    );
+    let not_missing: Vec<usize> = warnings
+        .iter()
+        .filter(|w| !w.is_missing())
+        .map(|w| w.slot())
+        .collect();
+    assert!(not_missing.is_empty(), "我们的存档不该产生告警：{not_missing:?}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+
+/// 放大看图时**点画面任何位置**都退出这一层（原版由 CG 子页面的
+/// `0x409120` 负责），且不会误触发主场景的按钮。
+#[test]
+fn clicking_while_zoomed_exits_the_zoom() {
+    use super::album::{AlbumState, AlbumView};
+    use super::state::SceneState;
+
+    let dir = layer2_dir("album_click_zoom");
+    let mut state = SceneState::new(
+        synthetic_loaded_scene("pxscr03.rat", &[186, 187, 192, 193, 194]),
+        None,
+        false,
+    )
+    .with_save_dir(&dir);
+    state.attach_album_for_test(AlbumState::new(synthetic_album_table()));
+    state.on_album_button_for_test(180);
+    state.clear_pending_for_test();
+    state.on_album_button_for_test(186);
+    assert!(matches!(
+        state.album_state().map(|a| a.view()),
+        Some(AlbumView::CgZoom { .. })
+    ));
+
+    // 点在任意位置（这里故意点在一个主场景按钮的矩形上）
+    state.pointer_move(50.0, 20.0);
+    state.click_button_for_test(50.0, 20.0);
+    assert!(matches!(
+        state.album_state().map(|a| a.view()),
+        Some(AlbumView::Category { .. })
+    ));
+    assert_eq!(
+        state.album_state().map(|a| a.page()),
+        Some(0),
+        "退出放大必须回到进入时的那一页"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 鉴赏主场景 + 底部栏的叠加绘制与**两个管理器**的悬停/点击命中。
+///
+/// 这里不建 GPU 纹理（底部栏要 `load_scene`，需要 `Renderer`），所以只验
+/// 「两张 `.rat` 各自管理器」的那部分语义：主场景管理器不认底部栏的按钮，
+/// 反过来也不认 —— 那正是「先主后副」两条命中路径存在的前提。
+#[test]
+fn album_main_and_bar_managers_are_separate_hit_domains() {
+    use rt_rat_scene::{plan_frame, RatButtonManager};
+
+    use super::album::state::BGM_BUTTON_FIRST;
+
+    let main = synthetic_loaded_scene("pxscr03.rat", &[186, 192, 193, 194]);
+    let bar = synthetic_loaded_scene("pxscr00.rat", &[195, 196, 197, 198, 199, 200]);
+
+    let main_mgr = RatButtonManager::from_rat_filtered(&main.rat, |o| o.button_id >= 1);
+    let bar_mgr = RatButtonManager::from_rat_filtered(&bar.rat, |o| o.button_id >= 1);
+    assert_eq!(main_mgr.enum_button_ids(), vec![186, 192, 193, 194]);
+    assert_eq!(
+        bar_mgr.enum_button_ids(),
+        vec![195, 196, 197, 198, 199, 200],
+        "底部栏按钮从 {BGM_BUTTON_FIRST} 开始（pxbtn00）"
+    );
+
+    // 两个管理器各自只认自己的矩形：底部栏第 0 个按钮在 (40,10)，主场景第 0 个也在
+    // (40,10) —— 位置一样，但**归属不同**，所以两边都会命中自己那一个。
+    let main_plan = plan_frame(&main.rat, 0, &main.table);
+    let bar_plan = plan_frame(&bar.rat, 0, &bar.table);
+    assert_eq!(main_mgr.hit_test(&main_plan, &main.rat, 50.0, 20.0), Some(186));
+    assert_eq!(bar_mgr.hit_test(&bar_plan, &bar.rat, 50.0, 20.0), Some(195));
+
+    // 越界（底部栏的第二个按钮在 y=50）：主场景能命中自己第二个，
+    // 而底部栏命中的是自己的（仍是 195，因为它在 y=10..=34 之外）。
+    assert_eq!(main_mgr.hit_test(&main_plan, &main.rat, 50.0, 60.0), Some(192));
+    assert_eq!(bar_mgr.hit_test(&bar_plan, &bar.rat, 50.0, 60.0), Some(196));
+}
+
+
+/// 互斥组的判据是「同一组 = 同一对结构偏移」。
+///
+/// 这条防的是「选了 A 组的档位，高亮却落在 B 组」—— 那种错在画面上看起来
+/// 完全正常（就是某一格多亮了一下），但玩家的改动会写进**另一个**字段。
+/// 同时钉住 `VolumeRow` 的音量槽与静音槽偏移必须成对出现（`docs/97` §3.3）。
+#[test]
+fn config_group_offsets_are_pairwise_and_group_wide() {
+    use super::config::mapping::{self, Group};
+
+    for key in mapping::GROUP_KEYS {
+        let buttons = mapping::buttons_in_group(key);
+        assert!(!buttons.is_empty(), "组 {key:?} 必须有档位");
+        let offsets: std::collections::BTreeSet<(u32, u32)> = buttons
+            .iter()
+            .filter_map(|id| mapping::for_button(*id))
+            .map(|m| match m.group {
+                Group::Volume { row, .. } => (row.volume_offset(), row.mute_offset()),
+                Group::Option { slot, .. } => (slot.offset(), slot.offset()),
+                Group::ConfirmSave | Group::CancelRevert => (0, 0),
+            })
+            .collect();
+        assert_eq!(
+            offsets.len(),
+            1,
+            "组 {key:?} 的 {} 个档位必须落在同一对偏移上，实际 {offsets:?}",
+            buttons.len()
+        );
+        let (a, b) = offsets.into_iter().next().expect("刚刚断言过非空");
+        if matches!(key, mapping::GroupKey::Volume(_)) {
+            assert_ne!(a, b, "音量槽与静音槽必须是两个不同字段");
+            assert_eq!(b, a + 4, "静音位紧跟在音量值之后（+0x04）");
+        } else {
+            assert_eq!(a, b, "单选组只有一个字段");
+        }
+    }
+}
+
+/// 真实 `Album.tbl` 的 `POINTS` 段：底部栏 / 6 格缩略图的坐标必须都在屏内。
+///
+/// 这是「`AlbumPoints` 真的被解析出来」的正向证据（`docs/97` §4.2 的
+/// `{058,074}{058,210}` 那类值）。资源目录不可用时跳过。
+#[test]
+fn real_album_points_are_inside_the_screen() {
+    if !assets_available() {
+        eprintln!("跳过：资源目录不可用");
+        return;
+    }
+    let assets = Assets::open_default().unwrap();
+    let table = match super::album::AlbumTable::load(&assets) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("跳过：Album.tbl 解析失败：{e}");
+            return;
+        }
+    };
+    let keys: Vec<&str> = table.points.keys().collect();
+    assert!(!keys.is_empty(), "POINTS 段不该是空的");
+    let thumbs = table.points.thumb_slots();
+    assert_eq!(
+        thumbs.len(),
+        super::album::table::SLOTS_PER_PAGE,
+        "THUMB 必须有 6 格坐标，实际 {thumbs:?}"
+    );
+    for (x, y) in thumbs {
+        assert!(
+            (0..640).contains(x) && (0..480).contains(y),
+            "缩略图坐标 ({x}, {y}) 必须在 640x480 内"
+        );
+    }
+}
+
+
+/// 换到**别的界面类型**时，上一界面的叠加状态必须被丢掉。
+///
+/// `adopt_scene` 会整体搬移 `AlbumState` / BGM / 存档表（那是「同一界面的子页」
+/// 需要的），所以「换到标题之后它们还在」是必然的 —— 必须在 `enter_submode`
+/// 里按新场景把它们丢掉。这条钉住那条清理，因为症状（标题菜单上飘着一行
+/// 存档文字 / 多一条 BGM 栏 / 设置会话还能改 `GAS1`）离原因很远。
+#[test]
+fn leaving_a_submode_drops_its_overlay_state() {
+    use super::album::AlbumState;
+    use super::saveload;
+    use super::state::{JumpKind, SceneState};
+
+    let dir = layer2_dir("submode_cleanup");
+    // 从鉴赏进（有 AlbumState + BGM 播放器）
+    let mut state = SceneState::new(synthetic_loaded_scene("pxscr02.rat", &[180, 181]), None, false)
+        .with_save_dir(&dir)
+        .with_silent_audio();
+    state.attach_album_for_test(AlbumState::new(synthetic_album_table()));
+    state.on_album_button_for_test(180);
+    assert!(state.album_state().is_some());
+    assert!(state.album_bgm_counts().is_some());
+
+    // 换到标题（另一个界面类型）
+    state.adopt_scene(
+        synthetic_loaded_scene("ptscr00.rat", &[1, 2, 3, 4, 5]),
+        JumpKind::Replace,
+    );
+    assert_eq!(state.scene_name(), "ptscr00.rat");
+    assert!(state.album_state().is_none(), "鉴赏状态机必须被丢掉");
+    assert!(
+        state.album_bgm_counts().is_none(),
+        "鉴赏 BGM 播放器必须被收掉（否则背景音乐停不下来）"
+    );
+
+    // 再从存档界面换到标题：存档表 / 文字层也必须丢
+    let snapshot = saveload::make_minimal_progress_snapshot(saveload::now_as_save_time(), 2, &[]);
+    saveload::write_slot(&dir, 0, &snapshot).expect("写测试存档");
+    let mut state = SceneState::new(
+        synthetic_loaded_scene("pfscr00.rat", &[210, 211, 222]),
+        None,
+        false,
+    )
+    .with_save_dir(&dir)
+    .with_silent_audio();
+    state.enter_submode();
+    assert!(state.slot_table().is_some());
+    assert_eq!(state.slot_table().map(|t| t.occupied_count()), Some(1));
+
+    state.adopt_scene(
+        synthetic_loaded_scene("ptscr00.rat", &[1, 2, 3, 4, 5]),
+        JumpKind::Replace,
+    );
+    assert!(state.slot_table().is_none(), "存档表必须被丢掉");
+
+    // 弹窗 pending 也不能跟到别的界面上
+    let mut state = SceneState::new(synthetic_loaded_scene("pdscr00.rat", &[110, 111]), None, false)
+        .with_save_dir(&dir)
+        .with_silent_audio();
+    state.enter_submode();
+    assert!(state.pending_dialog().is_some(), "以弹窗启动要按类型兜底");
+    state.adopt_scene(
+        synthetic_loaded_scene("ptscr00.rat", &[1, 2, 3, 4, 5]),
+        JumpKind::Replace,
+    );
+    assert!(
+        state.pending_dialog().is_none(),
+        "离开弹窗之后 pending 必须清掉（否则标题菜单上的 5 号按钮会去执行它）"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

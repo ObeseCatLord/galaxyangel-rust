@@ -84,6 +84,7 @@ impl AlbumCategory {
     }
 
     /// 某一页的 6 个槽位（不足 6 个的尾部是 `None`）。
+    #[cfg(test)]
     pub(crate) fn page_slots(&self, page: usize) -> [Option<&AlbumEntry>; SLOTS_PER_PAGE] {
         let mut out: [Option<&AlbumEntry>; SLOTS_PER_PAGE] = Default::default();
         let start = page.saturating_mul(SLOTS_PER_PAGE);
@@ -126,6 +127,7 @@ impl AlbumEntry {
     /// 原版走 `0x00407E4C..0x00407E6B` 的分支：Movie 条目既不加载 CG 也不进
     /// 放大看图，而是 `RequestSceneChange(9, 2, 0x10000 | movie_id)`
     /// （`docs/97` §4.2 的按钮 `186..191` 一行）。
+    #[cfg(test)]
     pub(crate) fn is_movie(&self) -> bool {
         self.movie_id.is_some()
     }
@@ -187,16 +189,19 @@ pub(crate) struct AlbumPoints {
 
 impl AlbumPoints {
     /// 某个键的坐标表（没有该键时返回空切片）。
+    #[cfg(test)]
     pub(crate) fn get(&self, key: &str) -> &[(i32, i32)] {
         self.entries.get(key).map(|v| v.as_slice()).unwrap_or(&[])
     }
 
     /// 6 格缩略图的坐标（`THUMB`）。上层要把缩略图叠在 `pxtbtn0..5` 位置上时用它。
+    #[cfg(test)]
     pub(crate) fn thumb_slots(&self) -> &[(i32, i32)] {
         self.get("THUMB")
     }
 
     /// 全部键（诊断用）。
+    #[cfg(test)]
     pub(crate) fn keys(&self) -> impl Iterator<Item = &str> {
         self.entries.keys().map(|s| s.as_str())
     }
@@ -211,6 +216,15 @@ pub(crate) enum AlbumTableError {
     /// `IIDX` 结构本身解析失败。
     Iidx(String),
     /// 段不存在。
+    ///
+    /// 当前解析器对「段缺失」一律报 [`Self::MissingKey`]（`Iidx::get_*` 的
+    /// 返回值分不出这两种情况）。保留它是因为「整段都没有」与「这一条没有」
+    /// 对玩家的含义不同（前者是数据装错，后者是数据缺项）——
+    /// 等 `fmt-tbl` 能给出区分时直接用，不必再加变体。
+    #[allow(
+        dead_code,
+        reason = "为「整段缺失」预留的诊断变体（当前解析器只能报 MissingKey）"
+    )]
     MissingSection(String),
     /// 段里没有这个键 / 这个 ordinal 编号。
     MissingKey {
@@ -403,6 +417,7 @@ impl AlbumTable {
     /// 无数据环境（CI、新克隆的机器）里必须还能测状态机与 BGM 索引回绕 ——
     /// 那些逻辑与 `Album.tbl` 的字节无关。这比「没有数据就 skip 全组测试」
     /// 强：至少状态机永远有断言。
+    #[cfg(test)]
     pub(crate) fn from_parts(categories: Vec<AlbumCategory>, tracks: Vec<AlbumBgmTrack>) -> Self {
         Self {
             base_rat: "pxscr00.rat".to_string(),

@@ -49,39 +49,28 @@
 //!
 //! # 与主线的接线状态
 //!
-//! 本目录是 `feat/layer2-saveload` 分支的**独立子模块**，运行时还没被
-//! `title/mod.rs` 调用（那一步留给 Layer 2 集成）。因此模块顶层开了
-//! `#![allow(dead_code)]`：**待 Layer 2 集成接线**之后应当去掉这个 allow，
-//! 让「没人调用的 API」重新变成告警。
-#![allow(dead_code)] // 待 Layer 2 集成接线（见模块文档末尾）
+//! Layer 2 集成已完成：`title/state.rs` 的 `enter_submode`（扫 11 槽 + 同步
+//! 空槽禁用 / 最新槽锁定）、`build_slot_overlay`（`render_slots` 画 11 行字）、
+//! `on_saveload_button`（`decide` → 弹窗）、`perform_dialog_action`
+//! （`load_slot` / `write_slot`）真的用上了本模块，所以模块级的
+//! `#![allow(dead_code)]` 已经删掉 —— 以后再没人调用就是真告警。
 
-mod io;
+pub(crate) mod io;
 mod slots;
-mod text_format;
+pub(crate) mod text_format;
 
 #[cfg(test)]
 mod tests;
 
-// 这些重导出是**给集成层准备的 API 面**：本目录自己用到的名字都走 `super::` /
-// `io::` / `slots::` 全路径，所以这批 `pub(crate) use` 在当前分支里无人引用。
-// 待 Layer 2 集成接线之后应当去掉这个 allow，让「没人使用的 API」重新变成告警。
-#[allow(unused_imports)] // 待 Layer 2 集成接线
+// 统一 API 面：`title/state.rs` 用 `saveload::decide` / `load_slot` /
+// `write_slot` / `SlotTable` / `render_slots` 这些名字，所以下面这批
+// `pub(crate) use` 都是真实入口（不再是「给集成层准备的」）。
 pub(crate) use io::{
-    decide, load_slot, make_minimal_progress_snapshot, now_as_save_time, target_scene_id_of,
-    write_slot, LoadedSaveGame, SaveLoadDecision,
+    decide, load_slot, make_minimal_progress_snapshot, now_as_save_time, write_slot,
+    LoadedSaveGame, SaveLoadDecision,
 };
-#[allow(unused_imports)] // 待 Layer 2 集成接线
-pub(crate) use slots::{
-    default_save_dir, looks_like_save_dir, slot_file_name, time_key, SlotMeta, SlotTable,
-    SlotWarning, SLOT_COUNT,
-};
-#[allow(unused_imports)] // 待 Layer 2 集成接线
-pub(crate) use text_format::{
-    dim_slots_for, draw_slot_texts, format_chapter, format_slot_line, render_slots,
-    slot_text_lines, slot_text_origin, truncate_summary, SlotTextLine, EMPTY_SUMMARY,
-    SLOT_TEXT_CELL_HEIGHT, SLOT_TEXT_STEP, SLOT_TEXT_X, SLOT_TEXT_Y0, SLOT_TEXT_Y_OFFSET,
-    SUMMARY_MAX_CHARS,
-};
+pub(crate) use slots::{default_save_dir, slot_file_name, SlotTable, SLOT_COUNT};
+pub(crate) use text_format::render_slots;
 
 /// 读档界面的槽位按钮基号（`210` = `0xD2`，`docs/95` §2.2）。
 pub(crate) const LOAD_SLOT_BUTTON_BASE: i32 = 210;
@@ -102,9 +91,14 @@ pub(crate) const LOAD_SCENE_NAME: &str = "pfscr00.rat";
 pub(crate) const SAVE_SCENE_NAME: &str = "pfscr10.rat";
 
 /// 读档场景号（`docs/97` §5.2）。
+///
+/// 生产路径按**文件名**认界面（[`SaveLoadMode::from_scene_name`]）；
+/// 场景号只用于诊断与测试（原版 `RequestSceneChange` 才吃它）。
+#[cfg(test)]
 pub(crate) const LOAD_SCENE_ID: u32 = 12;
 
 /// 存档场景号。
+#[cfg(test)]
 pub(crate) const SAVE_SCENE_ID: u32 = 13;
 
 /// 存取档界面的两个模式。
@@ -129,7 +123,8 @@ impl SaveLoadMode {
         }
     }
 
-    /// 引擎里的场景号（`12` / `13`）。
+    /// 引擎里的场景号（`12` / `13`；原版 `RequestSceneChange` 吃它）。
+    #[cfg(test)]
     pub(crate) const fn scene_id(self) -> u32 {
         match self {
             Self::Load => LOAD_SCENE_ID,
@@ -194,6 +189,7 @@ impl SaveLoadMode {
     }
 
     /// 场景号 → 模式；不是 `12` / `13` 时返回 `None`。
+    #[cfg(test)]
     pub(crate) const fn from_scene_id(id: u32) -> Option<Self> {
         match id {
             LOAD_SCENE_ID => Some(Self::Load),
@@ -213,6 +209,10 @@ impl SaveLoadMode {
 /// 越界时**照样**给出算式结果（`210 + slot`）：调用方用它拼诊断信息时
 /// 不希望拿到一个「静默变成 210」的值。合法性判断用
 /// [`SaveLoadMode::slot_button_id`]。
+#[allow(
+    dead_code,
+    reason = "Load 模式槽位编号的便捷入口：行为路径统一走 SaveLoadMode::slot_button_id"
+)]
 pub(crate) const fn slot_button_id(slot: usize) -> i32 {
     LOAD_SLOT_BUTTON_BASE + slot as i32
 }
@@ -231,6 +231,10 @@ pub(crate) fn button_id_to_slot(button_id: i32) -> Option<usize> {
 ///
 /// 存档界面是 `242`，用 [`SaveLoadMode::return_button_id`]。
 /// 两个编号都认的判定用 [`SaveLoadMode::is_return_button`]。
+#[allow(
+    dead_code,
+    reason = "222 的便捷常量入口：行为路径统一走 SaveLoadMode::return_button_id"
+)]
 pub(crate) const fn return_button_id() -> i32 {
     LOAD_RETURN_BUTTON_ID
 }

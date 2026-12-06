@@ -71,6 +71,7 @@ pub(crate) struct LoadedSaveGame {
 
 impl LoadedSaveGame {
     /// 置位的 flag id 列表（升序）。
+    #[cfg(test)]
     pub(crate) fn flg_set_ids(&self) -> Vec<usize> {
         self.progress.record.flg_set_ids()
     }
@@ -266,6 +267,7 @@ pub(crate) fn write_slot(
 }
 
 /// 槽 `.sav` 在磁盘上的字节数（诊断用；不存在时 `None`）。
+#[cfg(test)]
 pub(crate) fn slot_disk_len(save_dir: &Path, slot_idx: usize) -> Option<u64> {
     fs::metadata(save_dir.join(slot_file_name(slot_idx)))
         .ok()

@@ -76,6 +76,13 @@ pub(crate) const SLOT_TEXT_Y_OFFSET: i32 = 5;
 /// 槽位文字的字号（原版 `CreateFontA(-20, "黑体")`，见 `docs/10` §3.1）。
 ///
 /// 与正文同号：`fmt-font` 的 [`fmt_font::BODY_CELL_HEIGHT`] 就是 `20.0`。
+///
+/// 当前用的是 `fmt_font::BODY_CELL_HEIGHT`（同一个值）；这里保留具名常量
+/// 是为了让「槽位该用多大字」在代码里仍是一个可被单独引用的**决定**。
+#[allow(
+    dead_code,
+    reason = "与 fmt_font::BODY_CELL_HEIGHT 同值；保留为槽位字号的独立声明"
+)]
 pub(crate) const SLOT_TEXT_CELL_HEIGHT: f32 = 20.0;
 
 /// 章节标题最多取多少个 GBK **字节**（`%1.24s` 的 `24`）。

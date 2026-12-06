@@ -116,6 +116,7 @@ pub(crate) enum SlotWarning {
 
 impl SlotWarning {
     /// 涉及的槽索引。
+    #[cfg(test)]
     pub(crate) const fn slot(&self) -> usize {
         match self {
             Self::Missing { slot }
@@ -213,11 +214,13 @@ impl SlotMeta {
     }
 
     /// 置位的 flag 个数（`docs/52` §五 的「周目推进」指标）。
+    #[cfg(test)]
     pub(crate) fn flg_popcount(&self) -> u32 {
         self.progress.record.flg_popcount()
     }
 
     /// 这张存档文件在磁盘上的字节数（读不到时为 `None`）。
+    #[cfg(test)]
     pub(crate) fn file_len(&self) -> Option<u64> {
         std::fs::metadata(&self.path).ok().map(|m| m.len())
     }
@@ -289,11 +292,19 @@ impl SlotTable {
     }
 
     /// 扫描时用的目录。
+    ///
+    /// 生产路径的日志用的是 `self.save_directory()`（扫描之前就知道那条路径），
+    /// 这个访问器留给测试与将来的诊断。
+    #[cfg(test)]
     pub(crate) fn dir(&self) -> &Path {
         &self.dir
     }
 
     /// 全部告警（含 11 条 `Missing`，新档时是正常的）。
+    ///
+    /// 生产路径只打 [`Self::problems`]（去掉 `Missing`）—— 新玩家的 11 个空槽
+    /// 不该刷 11 行错。这个给需要全量的测试用。
+    #[cfg(test)]
     pub(crate) fn warnings(&self) -> &[SlotWarning] {
         &self.warnings
     }

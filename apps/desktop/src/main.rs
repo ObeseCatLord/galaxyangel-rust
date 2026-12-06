@@ -119,18 +119,52 @@ fn main() -> ExitCode {
         // 之前这里是 `plain::windowed()`，只画一张 `pawwin.t32` —— 一个没有
         // 任何按钮的死画面，看起来像「游戏坏了」。
         //
-        // # 两段式：标题 → 新游戏 → ADV
+        // # 三段结局：新游戏 / 读档 → ADV，退出 → 结束
         //
         // 点了「新游戏」时，`windowed_title` 返回 `TitleOutcome::NewGame`
         // 而不是退出码 —— 因为「接着跑 ADV」既不是成功也不是失败，
         // 它是**换一段继续跑**（`docs/85` §6）。
         //
-        // 这里不是循环，只有这一条衔接（「退出」直接结束），
-        // 所以一个 `if` 就够了。等以后有第二条（比如 ADV → 标题）再谈循环。
+        // 这里不是循环：`NewGame` 与 `LoadSave` 都交给 `relaunch_as_adv`，
+        // `Quit` / `Failed` 直接结束。两条衔接走同一个重启动作，
+        // 区别只在 ADV 起来之后该从哪继续（新游戏是 `0000.scn`，
+        // 读档带着 `LoadedSaveGame` 的场景号）。
         Action::Default => {
             let outcome = modes::title::windowed_title(None, None, false, None);
             match outcome {
                 modes::title::TitleOutcome::NewGame => relaunch_as_adv(cli.mode),
+                modes::title::TitleOutcome::LoadSave(loaded) => {
+                    // 读档：打印真实读到的东西（槽号 / 时间 / flag 数），再切 ADV。
+                    //
+                    // # 为什么必须在切 ADV 之前打印
+                    //
+                    // `relaunch_as_adv` 会把进程换成子进程，父进程之后只带退出码。
+                    // 这三行是「读档真的读到了数据」在终端里唯一的证据 ——
+                    // ADV 那边看不到这份数据包（v1 的 A′ 方案不带参传递）。
+                    println!(
+                        "  [读档] 槽 {} · {} · 时间 {:04}/{:02}/{:02} {:02}:{:02} · {} 个 flag · 场景号 {:?}",
+                        loaded.slot + 1,
+                        loaded.path.display(),
+                        loaded.time.year,
+                        loaded.time.month,
+                        loaded.time.day,
+                        loaded.time.hour,
+                        loaded.time.minute,
+                        loaded.flg_popcount,
+                        loaded.target_scene_id
+                    );
+                    if let Some(id) = loaded.target_scene_id {
+                        if id != 2 {
+                            // 真实存档里这个字段出现过 5/9/18/19，与「ADV = 2」并不总
+                            // 吻合（`saveload/io.rs` 的 `target_scene_id_of` 已登记）。
+                            // 认不出就不假装认识 —— 但要说出来。
+                            println!(
+                                "  [读档] 场景号 {id} 不是 ADV(2)；A′ 方案只能进 ADV，先按 ADV 继续"
+                            );
+                        }
+                    }
+                    relaunch_as_adv(cli.mode)
+                }
                 other => other.exit_code(),
             }
         }

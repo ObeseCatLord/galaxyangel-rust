@@ -75,6 +75,7 @@ pub(crate) enum OptionSlot {
 
 impl OptionSlot {
     /// 结构内偏移（诊断/测试用，也是「同一组」的判据）。
+    #[cfg(test)]
     pub(crate) const fn offset(self) -> u32 {
         match self {
             Self::Unknown00 => 0x00,
@@ -125,6 +126,7 @@ pub(crate) enum VolumeRow {
 
 impl VolumeRow {
     /// 音量槽的偏移。
+    #[cfg(test)]
     pub(crate) const fn volume_offset(self) -> u32 {
         match self {
             Self::Bgm => 0x14,
@@ -134,6 +136,7 @@ impl VolumeRow {
     }
 
     /// 静音标志槽的偏移。
+    #[cfg(test)]
     pub(crate) const fn mute_offset(self) -> u32 {
         match self {
             Self::Bgm => 0x18,
@@ -180,6 +183,17 @@ impl VolumeRow {
     }
 
     /// 本行的 5 档音量（静音格不在里面）。
+    ///
+    /// # 为什么保留它（而不是直接从常量表取）
+    ///
+    /// 生产路径只按 `buttonID` 查 [`BUTTONS`]（每行已经写死了 `level`），
+    /// 所以这里没有调用者。但**「这一行的 5 档具体是哪 5 个值」是数据契约**：
+    /// 表里 24..=41 的 `level` 必须与这三张常量表逐项一致 ——
+    /// 用这个访问器就能在测试里把「同一个判据只写一遍」这条钉住。
+    #[allow(
+        dead_code,
+        reason = "行 → 档位表的访问器：表里的 level 必须与它一致（测试钉住）"
+    )]
     pub(crate) const fn levels(self) -> &'static [i32; 5] {
         match self {
             Self::Bgm => &BGM_LEVELS,
@@ -189,6 +203,10 @@ impl VolumeRow {
     }
 
     /// 本行音量的出厂默认值（`docs/52` §二 2.1 的三个 `.data` 常量）。
+    #[allow(
+        dead_code,
+        reason = "行 → 出厂默认值的访问器（`docs/52` §二 2.1 的三个 .data 常量）"
+    )]
     pub(crate) const fn default_volume(self) -> i32 {
         match self {
             Self::Bgm => fmt_save::DEFAULT_VOLUME_A,

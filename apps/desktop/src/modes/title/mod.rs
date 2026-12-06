@@ -110,6 +110,15 @@ use self::state::SceneState;
 /// 后者指向 `ptscr00.rat` —— 见 `apps/desktop/src/assets_source.rs` 的测试）。
 const DEFAULT_SCENE: &str = "ptscr00.rat";
 
+/// 标题主菜单的场景名，供**子界面**（`state.rs` 的弹窗 / 鉴赏 / 设置）引用。
+///
+/// 与 [`DEFAULT_SCENE`] 是同一个值，但不能直接把它 `pub(super)` 掉：
+/// 那个常量属于本模块的入口层（`windowed_title` 的默认值），
+/// 而这里这份是「子界面退回去的那个场景」—— 两者为什么相同是一个**事实**，
+/// 不是同一个常量。写成一个别名搭桥，将来「默认启动场景」与
+/// 「回标题的目标」如果分家，改这里就行。
+pub(super) const DEFAULT_TITLE_SCENE: &str = DEFAULT_SCENE;
+
 /// 标题画面 BGM 的资源名（`dat\gadat010.pak+title.wav`，实测 44100 Hz /
 /// 2ch IMA ADPCM / 100.100 秒）。
 const TITLE_BGM: &str = "title.wav";
@@ -131,9 +140,15 @@ const TITLE_BGM: &str = "title.wav";
 /// 用返回值的话，单测可以直接断言「点按钮 1 → 得到 `NewGame`」，
 /// 不需要开窗、不需要 GPU。这与 [`SceneState::take_exit_request`] 的取向一致：
 /// **请求是状态的一部分，由宿主读一次消化掉。**
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// 注：**不是** `Copy` 了 —— `LoadSave` 携带一份 `LoadedSaveGame`（里面有
+/// `Box<ProgressSave>`），复制它会默默多一份存档在内存里。
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TitleOutcome {
-    /// 正常关窗 / 按了「退出」确认框 —— 进程该结束了。
+    /// 正常关窗 / 在「退出确认框」`pdscr00.rat` 上点了「是」—— 进程该结束了。
+    ///
+    /// 注意「点标题菜单的退出按钮」**不**直接得到这个结局：它先弹确认框
+    /// （[`TitleOutcome::LoadSave`] 的邻居 `PendingDialog` 那条链），
+    /// 点了「是」才走到这里。
     Quit,
     /// 玩家点了「新游戏」：关掉标题画面，接着跑 ADV 第一句。
     ///
@@ -146,13 +161,22 @@ pub(crate) enum TitleOutcome {
     /// 把它压进 `Quit` 会让 `--debug route 9` 从失败码变成成功码，
     /// 而那正是「假绿」的一种。
     Failed,
+    /// 玩家在读档界面确认了某个槽：关窗，然后**带着这份存档**去 ADV。
+    ///
+    /// 与新游戏的区别只有一个：ADV 得从存档的场景号继续，而不是从
+    /// `id.tbl[ID_0001]` 重新开始（`docs/97` §5.2 的 `[GameData+0x270]`）。
+    ///
+    /// 这个变体不能塞进 `NewGame`：那样 `main.rs` 会把「继续游戏」
+    /// 当成「新游戏」跑（丢进度），而症状是「读档后从头开始」——
+    /// 玩家会以为存档坏了。
+    LoadSave(saveload::LoadedSaveGame),
 }
 
 impl TitleOutcome {
     /// 转成进程退出码。
     pub(crate) fn exit_code(self) -> ExitCode {
         match self {
-            Self::Quit | Self::NewGame => ExitCode::SUCCESS,
+            Self::Quit | Self::NewGame | Self::LoadSave(_) => ExitCode::SUCCESS,
             Self::Failed => ExitCode::FAILURE,
         }
     }
@@ -300,6 +324,14 @@ pub(crate) fn windowed_title(
     let exiter = app.exit_handle();
     let input_exiter = exiter.clone();
 
+    // 确认读档过没有。与 `saw_new_game` 同形（**只置不清**）：
+    //
+    // `take_loaded_save()` 是「读一次就清位」，而输入回调里已经读过一次
+    // （它要在那里决定是否 `request_exit`），所以真正的结论必须由闭包外的
+    // `Rc<RefCell<...>>` 带出来。
+    let loaded_save: Rc<RefCell<Option<saveload::LoadedSaveGame>>> = Rc::new(RefCell::new(None));
+    let input_loaded_save = Rc::clone(&loaded_save);
+
     let app = app
         // Esc 在标题根菜单退出，但在跳转进的子界面（如 pfscr00.rat 读档画面）要返回上级场景
         // （`docs/95` §2.2 `sub_416120`），所以交由 `SceneState::handle(InputEvent::Cancel)` 统一处理。
@@ -320,6 +352,10 @@ pub(crate) fn windowed_title(
 
             report_scene(&loaded, tick, play);
             let mut state = SceneState::new(loaded, tick, play);
+            // Layer 2：进场景的纯状态初始化（弹窗 pending / `GAS1` 会话 /
+            // `Album.tbl` / 11 槽扫描）。**必须在第一次 `sprites()` 之前**：
+            // 否则第一帧的按钮锁定态 / 空槽禁用还没同步上去。
+            state.enter_submode();
 
             // 自绘光标层：`SLGF_32.tbl:[Cursor]` → 10 张图（`docs/55`）。
             //
@@ -344,6 +380,10 @@ pub(crate) fn windowed_title(
             // （见那里的 `next.sfx = self.sfx.take()`），所以这里挂一次就够。
             state.attach_sfx(sys_sfx.take().expect("on_ready 只跑一次"));
             state.started = Some(Instant::now());
+            // GPU 侧的进场景准备（鉴赏底部栏 / 槽位文字层 / 放大图）。
+            // 与 `enter_submode` 拆成两步：这一步要 `&mut Renderer`，
+            // 而那一步被单测直接调（没有 GPU）。
+            state.prepare_gpu(renderer);
             let mut sprites = state.sprites();
             // 指针压在最上层（`docs/55` §4.1）。只在光标层建好时才 push ——
             // 没建好时系统光标是显示着的，画面不会没有指针。
@@ -376,6 +416,22 @@ pub(crate) fn windowed_title(
                         // 正是 `docs/01` 事故 7 的形状。
                         if state.take_exit_request() {
                             println!("  [退出] 已请求关闭窗口（帧末执行，不会截断当前帧）");
+                            input_exiter.request_exit();
+                        }
+
+                        // 「确认读档」：把数据包搬到闭包外，再关窗。
+                        //
+                        // 关窗是必须的：`winit` 的 `EventLoop` 全进程只能建一次
+                        // （`crates/rt-gfx/src/window.rs` 的 `EventLoop::new()`），
+                        // 所以本进程开不出 ADV 窗口 —— 由 `main.rs` 重启自身。
+                        if let Some(loaded) = state.take_loaded_save() {
+                            println!(
+                                "  [读档] 槽 {}（{}）：{} 个 flag，交给宿主进入 ADV",
+                                loaded.slot + 1,
+                                loaded.path.display(),
+                                loaded.flg_popcount
+                            );
+                            *input_loaded_save.borrow_mut() = Some(loaded);
                             input_exiter.request_exit();
                         }
 
@@ -486,11 +542,22 @@ pub(crate) fn windowed_title(
     // * `take_*`：管「事件循环这一帧要不要关窗」
     // * `saw_*`：管「`windowed_title` 的最终结局是什么」
     let new_game = saw_new_game.get();
+    // 读档结局（同样由闭包外的格子带出来）。
+    let loaded_save = loaded_save.borrow_mut().take();
 
     match result {
         Ok(()) => {
             println!("窗口已关闭。");
-            if new_game {
+            if let Some(loaded) = loaded_save {
+                // 「新游戏」与「读档」都可能同时被置过（玩家先点了新游戏又去读档 ——
+                // 实际上不会，但读档优先更安全：它携带数据，丢了就没了）。
+                println!(
+                    "  [读档] 标题画面已结束，交给宿主从槽 {} 的存档进入 ADV（场景号 {:?}）",
+                    loaded.slot + 1,
+                    loaded.target_scene_id
+                );
+                TitleOutcome::LoadSave(loaded)
+            } else if new_game {
                 // 不在这里直接调 ADV：`windowed_title` 的职责是**报告结局**，
                 // 由宿主（`main.rs`）决定下一步。这样单测能只测「按了按钮 1
                 // → 结局是 NewGame」，不必真的开一个 ADV。

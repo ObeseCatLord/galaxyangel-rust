@@ -48,12 +48,9 @@
 //! * 淡入淡出与 `0x4845` 消息（`title::state`）
 //! * `GameData+0x00..+0x34` 的内存镜像（那是运行期全局，本模块只管 `GAS1` 文件那一份）
 //
-// 待 Layer 2 集成接线：`title/mod.rs` 与 `title/state.rs` 还没有调用本模块，
-// 接线时把这些标注连同 `dead_code` 一起删掉。
-#![allow(
-    dead_code,
-    reason = "待 Layer 2 集成接线：title/state.rs 尚未调用本模块，接线后移除该标注"
-)]
+// Layer 2 集成已完成：`title/state.rs` 的 `enter_submode`（读 `GAS1` + 刷 `%sl`）、
+// `on_config_button`（改档 / 试听 / 确定写盘 / 取消还原）、`request_cancel`
+// 真的用上了本模块，所以模块级的 `dead_code` 放行已经删掉。
 
 pub(crate) mod gas1_io;
 pub(crate) mod mapping;
@@ -99,6 +96,10 @@ pub(crate) fn is_config_scene(name: &str) -> bool {
 }
 
 /// 某个键对应的 `.rat`（诊断/测试用；未知键返回 `None`）。
+///
+/// 生产路径只按**文件名**认界面（[`is_config_scene`]），键 → 文件这一步
+/// 只有诊断与测试需要（`config.tbl` 的四个键名是数据，不该在代码里再查一遍）。
+#[cfg(test)]
 pub(crate) fn rat_for_key(key: &str) -> Option<&'static str> {
     CONFIG_VARIANTS
         .iter()

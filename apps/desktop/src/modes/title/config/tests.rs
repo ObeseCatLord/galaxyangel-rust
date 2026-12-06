@@ -901,3 +901,33 @@ fn keys_map_to_the_documented_rats() {
     );
     assert_eq!(rat_for_key("NOPE"), None);
 }
+
+/// 表里 24..=41 的 `level` 必须与 `VolumeRow::levels()` 逐项一致。
+///
+/// 这条把「行的档位表」与「按钮表里的具体值」绑在一起：改了其中一处而漏掉
+/// 另一处，玩家点下去听到的音量与界面上高亮的位置就会不一致。
+#[test]
+fn volume_button_levels_match_the_row_tables() {
+    for row in [VolumeRow::Bgm, VolumeRow::Voice, VolumeRow::Se] {
+        let table = row.levels();
+        let from_buttons: Vec<i32> = mapping::all()
+            .iter()
+            .filter(|m| matches!(m.group, Group::Volume { row: r, action: VolumeAction::Level { .. } } if r == row))
+            .map(|m| match m.group {
+                Group::Volume { action: VolumeAction::Level { level }, .. } => level,
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(
+            from_buttons,
+            table.to_vec(),
+            "行 {row:?} 的按钮档位必须与 levels() 一致"
+        );
+        // 出厂默认值必须出现在档位表里（否则「默认」点不出高亮）
+        assert!(
+            table.contains(&row.default_volume()),
+            "行 {row:?} 的出厂默认值 {} 必须在档位表 {table:?} 里",
+            row.default_volume()
+        );
+    }
+}

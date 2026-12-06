@@ -32,6 +32,7 @@
 
 use std::path::PathBuf;
 
+#[cfg(test)]
 use fmt_save::GasSettings;
 use rt_rat_scene::RatButtonManager;
 
@@ -119,6 +120,10 @@ impl ConfigSession {
     }
 
     /// 编辑镜像里的设置块。
+    ///
+    /// 生产路径读的是 [`Self::editing`]（要同时看三个音量槽）；
+    /// 这个只取 `GasSettings` 的访问器留给测试与将来的诊断输出。
+    #[cfg(test)]
     pub(crate) const fn settings(&self) -> &GasSettings {
         &self.editing.settings
     }

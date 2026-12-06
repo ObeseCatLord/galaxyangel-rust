@@ -130,6 +130,18 @@ pub(crate) enum AlbumBgmEvent {
     /// 停止（按钮 `197`：50ms 淡出后清播放位）。
     Stop,
     /// 下一首（按钮 `198` / `0x40A5B0`）：回绕到第一首并重播。
+    ///
+    /// # 为什么它与 [`Self::Play`] 并存却当前没人构造
+    ///
+    /// `198` 的机器码（`0x40A5B0`）与 `195`（`0x40A4A0`）只差「加还是减」，
+    /// 之后**都跳到同一次重播**，所以 `on_button` 对两者都返回 `Play`。
+    /// 保留 `Next` 是为了让「上一首 / 下一首 / 起播」在**类型上**仍可区分
+    /// （测试要能断言「按 198 走的是哪条分支」而不靠反推），
+    /// 宿主侧 [`AlbumBgmEvent`] 的三个变体也走同一段播放代码。
+    #[allow(
+        dead_code,
+        reason = "与 Play 语义相同但保留「下一首」的类型区分（见上方注释）"
+    )]
     Next {
         /// 新曲目下标
         index: usize,
@@ -255,6 +267,7 @@ impl AlbumState {
     }
 
     /// 当前分类的最后一页下标（没有分类时为 `0`）。
+    #[cfg(test)]
     pub(crate) fn max_page(&self) -> usize {
         self.current_category().map(|c| c.max_page()).unwrap_or(0)
     }
@@ -267,6 +280,7 @@ impl AlbumState {
     ///
     /// 上层用它把缩略图叠画在 `pxtbtn0..5` 的位置上（坐标见
     /// [`super::table::AlbumPoints::thumb_slots`]）。
+    #[cfg(test)]
     pub(crate) fn current_page_slots(&self) -> [Option<&AlbumEntry>; SLOTS_PER_PAGE] {
         match self.view {
             AlbumView::Category { category_idx, page } => self
@@ -297,21 +311,25 @@ impl AlbumState {
     }
 
     /// 当前 BGM 曲目下标。
+    #[cfg(test)]
     pub(crate) fn bgm_index(&self) -> usize {
         self.bgm_index
     }
 
     /// 是否在播。
+    #[cfg(test)]
     pub(crate) fn bgm_playing(&self) -> bool {
         self.bgm_playing
     }
 
     /// 是否循环。
+    #[cfg(test)]
     pub(crate) fn bgm_looping(&self) -> bool {
         self.bgm_looping
     }
 
     /// 当前曲目（没有曲目时 `None`）。
+    #[cfg(test)]
     pub(crate) fn current_track(&self) -> Option<&super::table::AlbumBgmTrack> {
         self.table.track(self.bgm_index)
     }

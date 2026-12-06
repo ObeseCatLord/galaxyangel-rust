@@ -4,21 +4,38 @@
 //! 回车查路由、换场排队与执行）。不负责入口装配（在 `mod.rs`），
 //! 也不负责诊断输出（在 `report.rs`）。
 
+use std::path::PathBuf;
 use std::time::Instant;
 
-use rt_gfx::{InputEvent, Renderer, SpriteDraw};
+use rt_gfx::{InputEvent, Renderer, SpriteDraw, TextureId, SCREEN_HEIGHT, SCREEN_WIDTH};
 use rt_rat_scene::{
-    click_sound_index, plan_frame, FocusChange, RatButtonManager, VisualAvailability,
+    click_sound_index, plan_frame, FocusChange, RatButtonManager, SceneQuad, VisualAvailability,
     NOTIFY_HOVER_SOUND,
 };
 
 use crate::audio::sys_sfx::SysSfx;
-use crate::modes::router::{self, SaveLoadAction};
+use crate::modes::router;
 
+use super::{
+    album::{AlbumAction, AlbumBgmEvent, AlbumBgmPlayer, AlbumState, AlbumView},
+    dialog::{DialogAction, DialogKind, DialogResolution, PendingDialog},
+    DEFAULT_TITLE_SCENE,
+};
 use super::anim::{initial_tick, rest_tick_for};
+use super::config::gas1_io;
+use super::config::preview::ConfigPreviewAudio;
+use super::config::state::{ConfigOutcome, ConfigSession};
 use super::label::label_for;
 use super::load::{load_scene, LoadedScene};
 use super::report::JumpReport;
+use super::saveload::{self, SaveLoadDecision, SaveLoadMode, SlotTable};
+
+/// 写存档时记进 `GAP0+0x30`（`unknown_18[6]`）的场景号：ADV = `2`。
+///
+/// 依据 `docs/97` §5.2：`LoadSlot` 把槽数据回填 `GameData` 之后，
+/// `SAVELOAD::OnMsg` 读 `[GameData+0x270]` 并 `RequestSceneChange(scene_id, 1, 1)`，
+/// 而真实存档里那个值就是 **2 = ADV**（`docs/97` 附表）。
+const SAVE_SCENE_ID_ADV: u32 = 2;
 
 /// 标题菜单「新游戏」的 `buttonID`。
 ///
@@ -120,13 +137,174 @@ pub(super) struct SceneState {
     /// 所以它是独立字段，而且**必须**在 `pending` 那段逻辑**之前**处理 —
     /// 见 [`Self::confirm`] 里那句注释。
     new_game_requested: bool,
+
+    // -----------------------------------------------------------------
+    // Layer 2：四个子界面的运行期状态（`dialog` / `config` / `album` / `saveload`）
+    // -----------------------------------------------------------------
+    ///
+    /// 已弹出、正等玩家点「是/否」的确认框（`pdscr00..05.rat`）。
+    ///
+    /// `None` = 当前没有弹窗。它的三件事（弹哪种 / 确认后做什么 / 取消回哪）
+    /// 都在 [`PendingDialog`] 里，**本结构体不再另存一份**（`docs/01` 事故 7）。
+    pending_dialog: Option<PendingDialog>,
+
+    /// `CONFIG` 界面（`poscr01..04.rat`）的编辑会话。
+    ///
+    /// 进入设置界面时建，离开时丢掉。`Option` 而不是「一个空会话」：
+    /// 「当前不在设置界面」与「会话里恰好是默认值」必须能分辨，
+    /// 否则任何一个误触按钮都可能在标题菜单上改 `GAS1`。
+    config: Option<ConfigSession>,
+    /// `GAS1` 设置档的读写路径（默认 [`gas1_io::default_settings_path`]；测试注入临时目录）。
+    settings_path: Option<PathBuf>,
+    /// 三路试听（BGM / VOICE / SE）。`CONFIG` 界面 Drop 时自动停播。
+    config_preview: Option<ConfigPreviewAudio>,
+
+    /// `ALBUM` 鉴赏界面（`pxscr00..09.rat`）的状态机。
+    ///
+    /// **跨场景保留**：`180..185` 换的是「主场景 `pxscr02..08`」，
+    /// 同一个 `AlbumState` 里还记着页码、BGM 曲目、播放标志 —— 每次换页重建一个
+    /// 会把「正在播的那首歌」和「第几页」一起丢掉。
+    album: Option<AlbumState>,
+    /// 鉴赏底部栏（`pxscr00.rat`）的缓存：场景 + 自己的按钮管理器 + 遮罩层。
+    album_bar: Option<AlbumBar>,
+    /// 鉴赏 BGM 播放器（非阻塞流式；离开鉴赏时停播）。
+    album_bgm: Option<AlbumBgmPlayer>,
+    /// 放大看图的贴图缓存（按贴图名只上传一次；`rt-gfx` 没有回收 API）。
+    album_zoom: Option<AlbumZoom>,
+
+    /// `SAVELOAD` 界面（`pfscr00.rat` / `pfscr10.rat`）的 11 槽扫描结果。
+    slots: Option<SlotTable>,
+    /// 存档目录（默认 [`saveload::default_save_dir`]；测试注入临时目录）。
+    save_dir: Option<PathBuf>,
+    /// 槽位文字叠加层（`fmt-font` 画的 640×480 透明画布 → GPU 纹理）。
+    slot_text: Option<SlotTextLayer>,
+    /// GPU 侧的叠加层是否已经按**当前**视图准备好（底部栏 / 放大图 / 槽位文字）。
+    ///
+    /// `frame_sprites` 每帧都会调 [`Self::prepare_gpu`]（那是「懒加载」的唯一
+    /// 时机 —— `on_ready` 只有一次，而换页 / 进放大态都可能发生在之后）。
+    /// 用这个布尔把「每帧做几次字符串比较」降成「每帧读一个 bool」：
+    /// 只有**视图或场景真的变了**的地方会把它置 `false`。
+    gpu_prepared: bool,
+    /// 上一次画槽位文字时画上去的字形数（诊断 / 测试）。
+    ///
+    /// 0 有两种含义：「没有系统字体」与「表里一个字都没有」—— 两者都是
+    /// 静默降级的合法状态，所以不区分。
+    slot_glyphs: usize,
+    /// 读档成功、待宿主消费的数据包（`main.rs` 看到它就切 ADV）。
+    loaded_save: Option<saveload::LoadedSaveGame>,
+    /// 测试开关：`true` = 不真的开音频容器（不建播放线程、不出声）。
+    ///
+    /// 生产路径恒为 `false`。测试里必须关掉它，否则「点一下音量格」真的会响。
+    audio_silent: bool,
 }
+
+/// 鉴赏底部栏（`pxscr00.rat`）的缓存。
+///
+/// # 为什么要单独一个类型
+///
+/// 底部栏是**另一张 `.rat`**（`pxscr00.rat`，6 个按钮 `195..200`），
+/// 而主场景是选人页 / 角色页。两张 `.rat` 各有自己的对象表、贴图表、
+/// 按钮管理器与时间轴，所以「主场景」那个 `LoadedScene` + `button_mgr`
+/// 装不下它。这里把它自己的三件东西打包，与主场景**并列**。
+struct AlbumBar {
+    /// 场景数据（`pxscr00.rat` 的对象 / 贴图 / 句柄）
+    scene: LoadedScene,
+    /// 它自己的按钮管理器（`195..=200`，**与主场景分开**）
+    buttons: RatButtonManager,
+    /// 需要叠画在底部栏之上的遮罩层（`pxscr01.rat`；读不到时为 `None`）
+    mask: Option<LoadedScene>,
+}
+
+/// 放大看图用的贴图（按资源名缓存，一生只 `upload` 一次）。
+struct AlbumZoom {
+    /// 上传时用的资源名（换图时才重新上传）
+    asset: String,
+    /// GPU 句柄
+    texture: TextureId,
+    /// 原图尺寸（用于居中 / 等比缩放）
+    size: (u32, u32),
+}
+
+/// `SAVELOAD` 的槽位文字叠加层。
+///
+/// # 为什么不是每帧重画
+///
+/// 11 行文字的像素只在「扫描结果变了」之后才变（写盘 / 换目录），
+/// 而 `Renderer::upload` 每次都会新建 Texture + Sampler + BindGroup 且**没有回收 API**。
+/// 所以只有 [`SceneState::refresh_slot_text`] 会重建它，`sprites()` 只读。
+struct SlotTextLayer {
+    /// 上传后的 GPU 句柄
+    texture: TextureId,
+}
+
+/// 槽位文字的颜色：正常 / 禁用（空槽）。
+///
+/// 取自 `Font.tbl` 色表（[`fmt_font::FONT_COLORS`]）：`0` = 白、`7` = 黑（暗）。
+/// 用 `color_for_index` 而不是写死 RGB，是为了让「原版色表」仍然只有一份真相。
+const SLOT_TEXT_COLOR: [u8; 3] = [
+    (fmt_font::FONT_COLORS[0] >> 16) as u8,
+    (fmt_font::FONT_COLORS[0] >> 8) as u8,
+    fmt_font::FONT_COLORS[0] as u8,
+];
+const SLOT_TEXT_DIM_COLOR: [u8; 3] = [
+    (fmt_font::FONT_COLORS[7] >> 16) as u8,
+    (fmt_font::FONT_COLORS[7] >> 8) as u8,
+    fmt_font::FONT_COLORS[7] as u8,
+];
 
 /// 排队换场的方向（区分「压栈前进」与「弹栈返回上级」）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PendingJump {
+    /// 压栈前进（`history.push(当前场景)`）。
     Push(String),
+    /// 弹栈返回上级（`history.pop()`）。
     Pop(String),
+    /// 替换当前场景、**不动栈**。
+    ///
+    /// 用于两类换场：
+    /// * 鉴赏内部翻页（`180..185` → `pxscr03..08.rat`）：它是同一个界面的
+    ///   另一个子页 —— 若压栈，按 `Esc` 会先回到上一分类而不是选人页；
+    /// * 写盘后回存档界面：`SAVELOAD` 的上下级不变，只是重载。
+    Replace(String),
+}
+
+/// [`PendingJump`] 的三个方向（搬出字符串之后剩下的那半个）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum JumpKind {
+    Push,
+    Pop,
+    Replace,
+}
+
+/// [`AlbumAction`] 对**主场景**的影响（`Esc` 路径用它决定要不要换 `.rat`）。
+///
+/// # 为什么不在调用点直接 `match action`
+///
+/// `apply_album_action` 已经把 `action` **消耗**掉了（里面要拆出 `name` / `wav`）。
+/// 在那之前先记一个「它会换场景吗」的小标签，比把 action `clone` 一份
+/// 或让 `apply_album_action` 返回 `Option<String>` 都干净：
+/// 前者多一个 `String` 的拷贝，后者把「返回上级」与「换子页」混进同一个 `Some`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AlbumActionKind {
+    /// 不换主场景（放大/退出放大/翻页/改 BGM/被忽略/播影片）。
+    InPlace,
+    /// 换到某个 `pxscrNN.rat`（分类页 / 回选人页）。
+    LoadRat,
+    /// 返回标题。
+    ExitToTitle,
+}
+
+/// 看一眼 `action` 会不会换主场景（不消耗它）。
+fn album_action_kind(action: &AlbumAction) -> AlbumActionKind {
+    match action {
+        AlbumAction::LoadRat { .. } => AlbumActionKind::LoadRat,
+        AlbumAction::ExitToTitle => AlbumActionKind::ExitToTitle,
+        AlbumAction::Ignored
+        | AlbumAction::ShowCg { .. }
+        | AlbumAction::HideCg
+        | AlbumAction::PlayMovie { .. }
+        | AlbumAction::Bgm(_) => AlbumActionKind::InPlace,
+    }
 }
 
 /// 按了「确认」之后**该做什么**。
@@ -142,9 +320,14 @@ enum PendingJump {
 /// 这也顺带把四种语义显式化了：以前它们藏在 `if/return` 的顺序里，
 /// 「先判退出、再判新游戏、最后换场」这个**顺序本身**是正确性的一部分
 /// （新游戏必须先于换场被拦下），而顺序在类型上是看不见的。
+/// 2026 Layer 2 更新：标题菜单的「退出」**不再**产出 `Exit`。
+/// 原版事实是「先弹确认框」（`docs/97` §5.1：按钮 `5` → `dialog(1)` → `pdscr00.rat`），
+/// 所以 [`SceneState::confirm`] 现在把 `Exit` 翻译成「弹窗 + 挂 `PendingDialog`」。
+/// 这个变体保留是因为它是那条语义的名字（且仍有测试钉着 `confirm_action` 的判据），
+/// 删掉会让「按钮 5 → 该弹窗」的判断重新散落回 `confirm()` 里。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ConfirmAction {
-    /// 弹「退出确认框」→ 请求退出进程。
+    /// 弹「退出确认框」（**不是**直接退出进程）。
     Exit,
     /// 新游戏：**结束标题模式**，交给宿主去跑 ADV（不是换一张 `.rat`）。
     NewGame,
@@ -153,6 +336,14 @@ pub(super) enum ConfirmAction {
     /// 下一帧压栈换成这张 `.rat`，仍在标题模式里。
     Jump(String),
     /// 下一帧弹栈返回上级 `.rat`（例如 `pfscr00.rat` 的 `222` 返回 `ptscr00.rat`）。
+    ///
+    /// Layer 2 之后 `SAVELOAD` 的「返回」改走 [`SceneState::on_saveload_button`]
+    /// （它要同时做「无上级就退出」与「弹窗取消回原场景」两件事）；这个变体
+    /// 留给 [`saveload_confirm_action`] 这个纯函数与它的单测。
+    #[allow(
+        dead_code,
+        reason = "纯函数 saveload_confirm_action 的返回值；行为路径走 on_saveload_button"
+    )]
     Return(String),
     /// 什么都不做（路由未确定 / 没有目标）—— 但要**明确说出来**，不能静默。
     Keep,
@@ -200,16 +391,19 @@ pub(super) fn confirm_action(
 /// `SAVELOAD` 界面（`pfscr00.rat` / `pfscr10.rat`）按确认后的纯动作决策。
 ///
 /// * `222` (`0xDE`) / `242` (`0xF2`)：有上级场景则 `Return(parent)`，独立预览无上级时 `Exit`；
-/// * `210..=220` / `230..=240`：有效存取档槽位，当前未接存档弹窗/读写，返回 `Keep`。
+/// * `210..=220` / `230..=240`：有效存取档槽位（**弹窗与读写由
+///   [`SceneState::on_saveload_button`] 负责**，它们在这里是 `Keep`）。
+#[cfg(test)]
 pub(super) fn saveload_confirm_action(button_id: i32, parent: Option<&str>) -> ConfirmAction {
     match router::saveload_button_target(button_id) {
-        Some(SaveLoadAction::Return) => match parent {
+        Some(router::SaveLoadAction::Return) => match parent {
             Some(p) => ConfirmAction::Return(p.to_owned()),
             None => ConfirmAction::Exit,
         },
-        Some(SaveLoadAction::LoadSlot { .. } | SaveLoadAction::SaveSlot { .. }) | None => {
-            ConfirmAction::Keep
-        }
+        Some(
+            router::SaveLoadAction::LoadSlot { .. } | router::SaveLoadAction::SaveSlot { .. },
+        )
+        | None => ConfirmAction::Keep,
     }
 }
 
@@ -276,6 +470,21 @@ impl SceneState {
             history: Vec::new(),
             exit_requested: false,
             new_game_requested: false,
+            pending_dialog: None,
+            config: None,
+            settings_path: None,
+            config_preview: None,
+            album: None,
+            album_bar: None,
+            album_bgm: None,
+            album_zoom: None,
+            slots: None,
+            save_dir: None,
+            slot_text: None,
+            slot_glyphs: 0,
+            gpu_prepared: false,
+            loaded_save: None,
+            audio_silent: false,
         }
     }
 
@@ -286,6 +495,527 @@ impl SceneState {
     /// 跨场景不重建。把两者拆开，「谁拥有音频」就不会随换场发生变化。
     pub(super) fn attach_sfx(&mut self, sfx: SysSfx) {
         self.sfx = Some(sfx);
+    }
+
+    // -----------------------------------------------------------------
+    // Layer 2：四个子界面的接线（`dialog` / `config` / `album` / `saveload`）
+    // -----------------------------------------------------------------
+
+    /// 注入 `GAS1` 设置档路径（测试用；生产路径走 [`gas1_io::default_settings_path`]）。
+    #[cfg(test)]
+    pub(super) fn with_settings_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.settings_path = Some(path.into());
+        self
+    }
+
+    /// 注入存档目录（测试用；生产路径走 [`saveload::default_save_dir`]）。
+    #[cfg(test)]
+    pub(super) fn with_save_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.save_dir = Some(dir.into());
+        self
+    }
+
+    /// 测试开关：不真的开音频容器（不建播放线程，CI 上不出声）。
+    #[cfg(test)]
+    pub(super) fn with_silent_audio(mut self) -> Self {
+        self.audio_silent = true;
+        self
+    }
+
+    /// 设置档路径。
+    pub(super) fn settings_file(&self) -> PathBuf {
+        match &self.settings_path {
+            Some(p) => p.clone(),
+            None => gas1_io::default_settings_path(),
+        }
+    }
+
+    /// 存档目录。
+    pub(super) fn save_directory(&self) -> PathBuf {
+        match &self.save_dir {
+            Some(p) => p.clone(),
+            None => saveload::default_save_dir(),
+        }
+    }
+
+    /// **纯状态**的进场景初始化：不碰 GPU，也不建音频。
+    ///
+    /// 调用点有两个：`windowed_title::on_ready`（首张场景）与
+    /// [`Self::apply_pending`]（每一次换场）。放在这两处而不是 `new` 里，
+    /// 是因为单测直接 `SceneState::new(...)` 造状态（不加载资源），
+    /// 它不该被强行拉进「读 `GAS1` / 扫存档目录」的副作用。
+    ///
+    /// GPU 相关的那一半在 [`Self::prepare_gpu`]。
+    pub(super) fn enter_submode(&mut self) {
+        // ---- DIALOG：`pdscrNN.rat` 的兜底 pending ----
+        if let Some(kind) = DialogKind::from_rat_name(&self.scene.name) {
+            if self.pending_dialog.is_none() {
+                // `--scene pdscr00.rat` 直接启动：没有发起方，就按类型造一个。
+                // `Exit` 的真语义是「结束进程」，其余五种没有发起方就没有业务动作 ——
+                // 确认就回标题（而不是静默做成别的事）。
+                let action = match kind {
+                    DialogKind::Exit => DialogAction::ExitGame,
+                    _ => DialogAction::ReturnToTitle,
+                };
+                println!(
+                    "  [DIALOG] 无 pending（直接以 {} 启动），按 {} 兜底：{:?}",
+                    self.scene.name, kind.table_key(), action
+                );
+                self.pending_dialog = Some(PendingDialog::new(kind, action, DEFAULT_TITLE_SCENE));
+            }
+        }
+
+        // ---- CONFIG：加载 `GAS1` 建编辑会话 ----
+        if super::config::is_config_scene(&self.scene.name) && self.config.is_none() {
+            use super::config::mapping;
+            let path = self.settings_file();
+            let gas1 = match gas1_io::load_or_default(&path) {
+                Ok(g) => g,
+                Err(e) => {
+                    eprintln!("  [CONFIG] 读设置失败（用出厂默认）：{e}");
+                    fmt_save::Gas1::with_defaults()
+                }
+            };
+            let session = ConfigSession::new(gas1.clone()).with_path(path.clone());
+            // 立刻把当前选中档位的按钮刷成 `%sl`（`docs/97` §3.3）。
+            //
+            // 不做这一步的后果：玩家一进设置界面看到所有档位都是常态贴图，
+            // 不知道当前值是哪一档 —— 而那正是 `LockRatButton` 存在的唯一理由。
+            let session = {
+                // `sync_button_locks` 要 `&mut RatButtonManager`，会话本身只读。
+                let s = session;
+                s.sync_button_locks(&mut self.button_mgr);
+                s
+            };
+            let known = super::config::variant_rat_names()
+                .iter()
+                .any(|r| r.eq_ignore_ascii_case(&self.scene.name));
+            println!(
+                "  [CONFIG] 设置档 {}（{} 个按钮锁定在 %sl；场景{}是 config.tbl 登记的四张变体之一）",
+                path.display(),
+                session.locked_button_ids().len(),
+                if known { "" } else { "不" }
+            );
+            // 互斥组（`docs/97` §3.3 的 8 组）：每组恰好一个档位被选中。
+            //
+            // 打出来有两个用处：一眼能核「进界面时高亮的到底是哪一档」，
+            // 以及数据换了之后能立刻看出「某组一个都没选 / 选了两个」。
+            println!(
+                "  [CONFIG] 存档目录 {}；{} 个按钮映射 / {} 个互斥组",
+                super::config::gas1_io::save_dir().display(),
+                mapping::all().len(),
+                mapping::GROUP_KEYS.len()
+            );
+            for (key, id) in session.selected_per_group() {
+                let group = mapping::buttons_in_group(key);
+                println!(
+                    "  [CONFIG]   组 {key:?} → 选中 {id}（该组共 {} 个档位）",
+                    group.len()
+                );
+            }
+            if let Some(audio) = self.config_preview.as_ref() {
+                println!(
+                    "  [CONFIG] 试听容器可用 = {}（不可用时所有试听都是空操作）",
+                    audio.is_available()
+                );
+            }
+            self.config = Some(session);
+            self.config_preview = Some(self.open_preview_audio());
+        }
+
+        // ---- ALBUM：`Album.tbl` + 状态机（跨场景保留）----
+        if super::album::is_album_scene(&self.scene.name) {
+            if self.album.is_none() {
+                // 读 `Album.tbl` 要走 `Assets`（只读、流式），与 `saveload` /
+                // `config` 的「不碰容器」不同 —— 这张表只在容器里。
+                let loaded = match crate::assets_source::Assets::open_default() {
+                    Ok(assets) => super::album::AlbumTable::load(&assets),
+                    Err(e) => {
+                        Err(super::album::AlbumTableError::Iidx(format!(
+                            "资源入口不可用：{e}"
+                        )))
+                    }
+                };
+                match loaded {
+                    Ok(table) => {
+                        println!(
+                            "  [ALBUM] Album.tbl：{} 个分类 / {} 个条目 / {} 首 BGM",
+                            table.category_count(),
+                            table.entry_count(),
+                            table.track_count()
+                        );
+                        self.album = Some(AlbumState::new(table));
+                    }
+                    Err(e) => {
+                        eprintln!("  [ALBUM] Album.tbl 读不到，鉴赏按钮降级为无响应：{e}");
+                    }
+                }
+            }
+            if self.album_bgm.is_none() {
+                self.album_bgm = Some(self.open_album_bgm());
+            }
+        }
+
+        // ---- SAVELOAD：扫描 11 槽 + 同步空槽禁用 / 最新槽锁定 ----
+        if let Some(mode) = SaveLoadMode::from_scene_name(&self.scene.name) {
+            let dir = self.save_directory();
+            let table = SlotTable::scan_dir(&dir);
+            println!(
+                "  [SAVELOAD] {:?} 模式扫描 {}：{} 个非空槽",
+                mode,
+                dir.display(),
+                table.occupied_count()
+            );
+            for problem in table.problems() {
+                eprintln!("  [SAVELOAD] {problem}");
+            }
+            let (disabled, locked) = table.sync_button_states(mode, &mut self.button_mgr);
+            println!(
+                "  [SAVELOAD] 禁用空槽 {} 个 {:?}；最新槽锁定 {:?}",
+                disabled.len(),
+                disabled,
+                locked
+            );
+            self.slots = Some(table);
+            self.slot_text = None;
+        }
+
+        self.drop_foreign_submode_state();
+        // 新场景的三层叠加要重新准备（`prepare_gpu` 的准入门）。
+        self.gpu_prepared = false;
+    }
+
+    /// 丢掉**不属于当前界面类型**的子界面状态。
+    ///
+    /// # 为什么必须有这一步
+    ///
+    /// [`Self::adopt_scene`] 会把四个子界面的状态整体搬到新场景上（为了
+    /// `ALBUM` 翻页保留 `AlbumState` / BGM、`SAVELOAD` 写盘后保留扫好的表）。
+    /// 但换到**别的界面类型**时，那些状态就不再适用了：
+    ///
+    /// * `album_bar` / `album_zoom` 是**叠加层**，`sprites()` 会把它们画在
+    ///   主场景之上 —— 留到标题画面上就是「标题菜单底下多出一条 BGM 栏」；
+    /// * `config` 会话留着的话，标题菜单上某个恰好同号的按钮会改到 `GAS1`；
+    /// * `slots` / `slot_text` 同理（一行存档文字飘在设置界面上）。
+    ///
+    /// 每一条都是「状态跨界面泄漏」，症状离原因很远（画面上多一层），
+    /// 所以判据收在这**一处**，按场景名分派（与 `enter_submode` 的入口判据同源）。
+    fn drop_foreign_submode_state(&mut self) {
+        if !super::album::is_album_scene(&self.scene.name) {
+            if let Some(mut bgm) = self.album_bgm.take() {
+                bgm.stop();
+                println!("  [ALBUM] 离开鉴赏，BGM 已停");
+            }
+            self.album = None;
+            self.album_bar = None;
+            self.album_zoom = None;
+        }
+        if !super::config::is_config_scene(&self.scene.name) {
+            if let Some(audio) = self.config_preview.take() {
+                let counts = audio.counts();
+                audio.request_stop_all();
+                println!(
+                    "  [CONFIG] 离开设置界面，停试听（请求 {} 次 / 起播 {} 次）",
+                    counts.0, counts.1
+                );
+            }
+            self.config = None;
+        }
+        if SaveLoadMode::from_scene_name(&self.scene.name).is_none() {
+            self.slots = None;
+            self.slot_text = None;
+        }
+        if DialogKind::from_rat_name(&self.scene.name).is_none() {
+            self.pending_dialog = None;
+        }
+    }
+
+    /// 开一路设置试听（无容器 / 测试时静默降级）。
+    fn open_preview_audio(&self) -> ConfigPreviewAudio {
+        if self.audio_silent {
+            return ConfigPreviewAudio::open_with(Err("设置试听：调用方要求静默".to_owned()));
+        }
+        ConfigPreviewAudio::open()
+    }
+
+    /// 开鉴赏 BGM 播放器（测试时静默降级）。
+    fn open_album_bgm(&self) -> AlbumBgmPlayer {
+        if self.audio_silent {
+            return AlbumBgmPlayer::open_with(Err("鉴赏 BGM：调用方要求静默".to_owned()));
+        }
+        AlbumBgmPlayer::open()
+    }
+
+    /// **GPU 部分**的进场景准备：底部栏 `pxscr00.rat`、槽位文字层、放大图。
+    ///
+    /// 幂等：已经建好的不会重建（`rt-gfx` 的 `upload` 只增不减）。
+    /// 由 `frame_sprites` 每帧调一次（场景名未变时是一次几句判断）。
+    pub(super) fn prepare_gpu(&mut self, renderer: &mut Renderer) {
+        if self.gpu_prepared {
+            return;
+        }
+        self.gpu_prepared = true;
+        if super::album::is_album_scene(&self.scene.name) {
+            self.prepare_album_bar(renderer);
+            self.prepare_album_zoom(renderer);
+        }
+        if SaveLoadMode::from_scene_name(&self.scene.name).is_some() && self.slot_text.is_none() {
+            self.refresh_slot_text(renderer);
+        }
+    }
+
+    /// 加载鉴赏底部栏 `pxscr00.rat`（+ 遮罩 `pxscr01.rat`）。
+    ///
+    /// 只在「选人页 / 角色页」需要：`pxscr00.rat` 就是那 6 个按钮（`195..=200`）
+    /// 所在的图，`Album.tbl` 的 `BASE` 段把它与 `pxscr01.rat` 一起登记。
+    fn prepare_album_bar(&mut self, renderer: &mut Renderer) {
+        if self.album_bar.is_some() || !self.album_bar_needed() {
+            return;
+        }
+        let base = match self.album.as_ref() {
+            Some(a) => a.table().base_rat.clone(),
+            None => return,
+        };
+        if base.is_empty() {
+            return;
+        }
+        let scene = match load_scene(&base, renderer) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("  [ALBUM] 底部栏 {base} 加载失败（鉴赏仍可翻页，只是没有 BGM 栏）：{e}");
+                return;
+            }
+        };
+        let mut buttons = RatButtonManager::from_rat_filtered(&scene.rat, |o| o.button_id >= 1);
+        apply_visual_availability(&scene, &mut buttons);
+        // 遮罩 `pxscr01.rat`（`Album.tbl:BASE #1`）可选：没有它照样画底部栏。
+        let mask_name = self
+            .album
+            .as_ref()
+            .map(|a| a.table().mask_rat.clone())
+            .unwrap_or_default();
+        let mask = if mask_name.is_empty() {
+            None
+        } else {
+            match load_scene(&mask_name, renderer) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    println!("  [ALBUM] 遮罩 {mask_name} 跳过：{e}");
+                    None
+                }
+            }
+        };
+        println!(
+            "  [ALBUM] 底部栏 {base}（{} 个按钮{}）",
+            buttons.num_buttons(),
+            if mask.is_some() { "，遮罩已叠" } else { "" }
+        );
+        self.album_bar = Some(AlbumBar {
+            scene,
+            buttons,
+            mask,
+        });
+    }
+
+    /// 当前视图是否需要底部栏（放大看图时隐藏，`0x7400(4)`）。
+    fn album_bar_needed(&self) -> bool {
+        match self.album.as_ref() {
+            Some(album) => album.bottom_bar_visible(),
+            None => false,
+        }
+    }
+
+    /// 放大看图的贴图：只在乎当前 `zoom_asset()` 对应的那一张，换图才重新 `upload`。
+    fn prepare_album_zoom(&mut self, renderer: &mut Renderer) {
+        let Some(album) = self.album.as_ref() else {
+            return;
+        };
+        if !matches!(album.view(), AlbumView::CgZoom { .. }) {
+            return;
+        }
+        let Some(entry) = album.zoom_entry() else {
+            return;
+        };
+        let asset = entry.zoom_asset().to_owned();
+        if asset.is_empty() {
+            return;
+        }
+        if self.album_zoom.as_ref().is_some_and(|z| z.asset == asset) {
+            return;
+        }
+        let texture = load_texture(&asset, renderer);
+        match texture {
+            Some((texture, size)) => {
+                println!("  [ALBUM] 放大看图 {asset}（{}x{}）", size.0, size.1);
+                self.album_zoom = Some(AlbumZoom {
+                    asset,
+                    texture,
+                    size,
+                });
+            }
+            None => {
+                // 读不到不 panic：画面只是没有放大图，返回/点击仍能退出。
+                eprintln!("  [ALBUM] 放大图 {asset} 读不到，保持缩略图页背景");
+                self.album_zoom = Some(AlbumZoom {
+                    asset,
+                    texture: TextureId(u32::MAX),
+                    size: (0, 0),
+                });
+            }
+        }
+    }
+
+    /// 重画并上传槽位文字叠加层（`FillSlotText` 的移植）。
+    ///
+    /// 字库打不开时静默降级：`SlotTextLayer` **照样建**（`glyphs == 0`），
+    /// 这样 `sprites()` 不需要为「有没有字体」分支 —— 与 `fmt-font` 的约定一致。
+    /// **不碰 GPU** 的那一半：画 11 行字 + 把「空槽禁用 / 最新槽锁定」同步给按钮管理器。
+    ///
+    /// 抽出来的理由与 [`Self::adopt_scene`] 一样：`render_slots` 是纯软件光栅，
+    /// 它整条路（字体 → 画布 → 字形数 → 按钮状态）都能在无 GPU 的环境里断言，
+    /// 只有最后那次 `renderer.upload` 不能。
+    pub(super) fn build_slot_overlay(&mut self) -> fmt_font::Canvas {
+        let mut canvas = fmt_font::Canvas::new(SCREEN_WIDTH, SCREEN_HEIGHT);
+        let Some(mode) = SaveLoadMode::from_scene_name(&self.scene.name) else {
+            return canvas;
+        };
+        // 表还没扫过就现扫一遍（独立预览 `--scene pfscr00.rat` 的直接进场景路径
+        // 会在 `enter_submode` 里扫好；这里兜的是测试手工造状态的路径）。
+        if self.slots.is_none() {
+            self.slots = Some(SlotTable::scan_dir(&self.save_directory()));
+        }
+        let table = self.slots.clone().unwrap_or_else(SlotTable::empty);
+        match open_system_font() {
+            Some(font) => {
+                let (drawn, disabled, locked) = saveload::render_slots(
+                    &mut canvas,
+                    &font,
+                    &table,
+                    mode,
+                    &mut self.button_mgr,
+                    SLOT_TEXT_DIM_COLOR,
+                    SLOT_TEXT_COLOR,
+                );
+                println!(
+                    "  [SAVELOAD] 槽位文字：{drawn} 个字形；禁用空槽 {} / 锁定 {:?}",
+                    disabled.len(),
+                    locked
+                );
+                self.slot_glyphs = drawn;
+            }
+            None => {
+                // 没有系统字体：画布留空，但**按钮状态照样要同步** ——
+                // 否则读档模式的空槽还是能点（那是功能错误，不只是显示问题）。
+                let (disabled, locked) = table.sync_button_states(mode, &mut self.button_mgr);
+                println!(
+                    "  [SAVELOAD] 系统字库不可用，槽位文字降级为空（禁用 {} / 锁定 {:?}）",
+                    disabled.len(),
+                    locked
+                );
+                self.slot_glyphs = 0;
+            }
+        }
+        canvas
+    }
+
+    /// 画 + 上传槽位文字层（GPU 路径；`prepare_gpu` 每帧调一次，幂等）。
+    fn refresh_slot_text(&mut self, renderer: &mut Renderer) {
+        let canvas = self.build_slot_overlay();
+        let surface = fmt_image::Surface {
+            width: canvas.width,
+            height: canvas.height,
+            pixels: unpremultiply_alpha(canvas.pixels),
+        };
+        let texture = match self.slot_text.as_ref() {
+            Some(layer) if renderer.update_texture(layer.texture, &surface) => layer.texture,
+            _ => renderer.upload(&surface),
+        };
+        println!(
+            "  [SAVELOAD] 槽位文字层已上传（{} 个字形）",
+            self.slot_glyphs
+        );
+        self.slot_text = Some(SlotTextLayer { texture });
+        self.slot_glyphs = 0;
+    }
+
+    /// 重扫 11 个存档槽（写盘之后调），并把空槽禁用 / 最新槽锁定重新同步。
+    pub(super) fn rescan_slots(&mut self) {
+        let Some(mode) = SaveLoadMode::from_scene_name(&self.scene.name) else {
+            return;
+        };
+        let dir = self.save_directory();
+        let table = SlotTable::scan_dir(&dir);
+        let (disabled, locked) = table.sync_button_states(mode, &mut self.button_mgr);
+        println!(
+            "  [SAVELOAD] 重扫 {}：{} 个非空槽；禁用 {:?}；锁定 {:?}",
+            dir.display(),
+            table.occupied_count(),
+            disabled,
+            locked
+        );
+        self.slots = Some(table);
+        // 文字层下一帧重建（这里拿不到 `Renderer`）。
+        self.slot_text = None;
+        self.gpu_prepared = false;
+    }
+
+    /// 读档成功的数据包（宿主读一次就清位，与 [`Self::take_exit_request`] 同形）。
+    pub(super) fn take_loaded_save(&mut self) -> Option<saveload::LoadedSaveGame> {
+        self.loaded_save.take()
+    }
+
+    /// 当前挂着的确认弹窗（诊断 / 测试用：它们是**语义**，不是实现细节）。
+    #[cfg(test)]
+    pub(super) fn pending_dialog(&self) -> Option<&PendingDialog> {
+        self.pending_dialog.as_ref()
+    }
+
+    /// 当前 `CONFIG` 会话（测试用）。
+    #[cfg(test)]
+    pub(super) fn config_session(&self) -> Option<&ConfigSession> {
+        self.config.as_ref()
+    }
+
+    /// 当前鉴赏状态机（测试用）。
+    #[cfg(test)]
+    pub(super) fn album_state(&self) -> Option<&AlbumState> {
+        self.album.as_ref()
+    }
+
+    /// 11 个存档槽（测试用）。
+    #[cfg(test)]
+    pub(super) fn slot_table(&self) -> Option<&SlotTable> {
+        self.slots.as_ref()
+    }
+
+    /// 鉴赏 BGM 播放器的（起播数, 停止数），诊断用。
+    #[cfg(test)]
+    pub(super) fn album_bgm_counts(&self) -> Option<(u64, u64)> {
+        self.album_bgm.as_ref().map(|p| p.counts())
+    }
+
+    /// 设置试听的（请求数, 起播数），诊断用。
+    #[cfg(test)]
+    pub(super) fn config_preview_counts(&self) -> Option<(u64, u64)> {
+        self.config_preview.as_ref().map(|a| a.counts())
+    }
+
+    /// 某个按钮当前是否处于 `%sl`（锁定）态（测试 / 诊断用）。
+    #[cfg(test)]
+    pub(super) fn button_locked(&self, button_id: i32) -> bool {
+        self.button_mgr.button(button_id).is_some_and(|e| e.locked)
+    }
+
+    /// 某个按钮当前是否可用（`false` = `%sb` 禁用）（测试 / 诊断用）。
+    #[cfg(test)]
+    pub(super) fn button_enabled(&self, button_id: i32) -> bool {
+        self.button_mgr.button(button_id).is_some_and(|e| e.enabled)
+    }
+
+    /// 上一次 `build_slot_overlay` 画上去的字形数（0 = 没有字体，静默降级）。
+    #[cfg(test)]
+    pub(super) fn slot_glyphs(&self) -> usize {
+        self.slot_glyphs
     }
 
     /// 播悬停音效（`se_id = 0` → `ses_0001.wav`）。
@@ -421,6 +1151,10 @@ impl SceneState {
             return self.sprites_after_jump();
         }
         self.advance_by(dt);
+        // GPU 侧的懒加载（底部栏 / 槽位文字层 / 放大图）。
+        // 幂等，而且场景没变时只是几次判断 —— 它必须在这里而不是在
+        // `handle` 里，因为后者是“有输入才跑”。
+        self.prepare_gpu(renderer);
         self.sprites()
     }
 
@@ -458,7 +1192,81 @@ impl SceneState {
                 ..SpriteDraw::new(id, quad.dest.x as f32, quad.dest.y as f32).with_alpha(quad.alpha)
             });
         }
+        self.push_overlays(&mut out);
         out
+    }
+
+    // -----------------------------------------------------------------
+    // Layer 2 的叠加层（都在主场景之上）
+    // -----------------------------------------------------------------
+
+    /// 把带子界面的叠加层压在主场景之上。
+    ///
+    /// 画序（下 → 上）：
+    ///
+    /// ```text
+    /// 主场景（选人页 / 角色页 / 存取档 11 行按钮）
+    ///   → 鉴赏底部栏 pxscr00.rat（195..200 的按钮画在这里）
+    ///   → 底部栏遮罩 pxscr01.rat
+    ///   → 放大看图（CgZoom，全屏居中）
+    ///   → 槽位文字层（SAVELOAD，11 行字压在按钮上）
+    ///   → 光标（由 `title/mod.rs` 的 `push_cursor` 最后叠，不在这里）
+    /// ```
+    ///
+    /// 顺序是**语义**：文字必须看得见（所以压在最上），
+    /// 而放大图必须盖住底部栏（原版 `0x7400(4)` 隐藏它）。
+    fn push_overlays(&self, out: &mut Vec<SpriteDraw>) {
+        // ---- 鉴赏底部栏 ----
+        if let Some(bar) = self.album_bar.as_ref() {
+            if self.album_bar_visible() {
+                // 时间轴跟主场景的 `tick`（见 `pointer_move_album_bar` 里的注释）。
+                let mut bar_sprites = Vec::new();
+                push_scene_sprites(&mut bar_sprites, &bar.scene, &bar.buttons, self.tick);
+                out.append(&mut bar_sprites);
+                if let Some(mask) = bar.mask.as_ref() {
+                    let idle = RatButtonManager::from_rat_filtered(&mask.rat, |_| false);
+                    let mut mask_sprites = Vec::new();
+                    push_scene_sprites(&mut mask_sprites, mask, &idle, self.tick);
+                    out.append(&mut mask_sprites);
+                }
+            }
+        }
+
+        // ---- 放大看图（全屏居中、等比缩放）----
+        if let Some(zoom) = self.album_zoom.as_ref() {
+            if zoom.size.0 > 0 && zoom.size.1 > 0 {
+                let (dx, dy, dw, dh) = fit_centered(zoom.size);
+                out.push(SpriteDraw {
+                    size: Some((dw, dh)),
+                    ..SpriteDraw::new(zoom.texture, dx, dy)
+                });
+            }
+        }
+
+        // ---- 槽位文字层 ----
+        if let Some(layer) = self.slot_text.as_ref() {
+            out.push(SpriteDraw::new(layer.texture, 0.0, 0.0));
+        }
+    }
+
+    /// 当前是否停在放大看图（`AlbumView::CgZoom`）。
+    ///
+    /// 判据取**视图**而不是 `album_zoom.is_some()`：后者要等 `prepare_gpu`
+    /// 真的把贴图传上去才有值，而那发生在下一帧 —— 用它会漏掉「刚进放大态
+    /// 就点了一下」这一帧。
+    fn album_zoom_visible(&self) -> bool {
+        matches!(
+            self.album.as_ref().map(|a| a.view()),
+            Some(AlbumView::CgZoom { .. })
+        )
+    }
+
+    /// 底部栏此刻是否应当显示（放大看图时隐藏，`0x7400(4)`）。
+    fn album_bar_visible(&self) -> bool {
+        match self.album.as_ref() {
+            Some(album) => album.bottom_bar_visible(),
+            None => false,
+        }
     }
 
     /// 这个四边形该用哪张贴图、画多大。返回 `None` = 用常态贴图与 `dest` 原尺寸。
@@ -520,6 +1328,15 @@ impl SceneState {
     /// （`docs/01` 事故 7 的形状）。[`RatButtonManager::focus_button`] 返回
     /// [`FocusChange`]，`should_play_hover()` 就是「该不该播 `ses_0001.wav`」。
     pub(super) fn select(&mut self, delta: isize) {
+        // 鉴赏界面：键盘游标在**两张 `.rat` 的按钮**之间走 ——
+        // 底部栏 `pxscr00.rat`（`195..200`）与主场景（`180..194`）两个管理器。
+        // 两者各自管自己的焦点（`docs/97` §4.2 的 `0x7400` 才把它们连起来），
+        // 所以这里也得分别对齐。
+        if super::album::is_album_scene(&self.scene.name) {
+            if self.select_album(delta) {
+                return;
+            }
+        }
         let n = self.buttons.len();
         if n == 0 {
             println!("  这个场景没有按钮（buttonID >= 1 的对象一个都没有）");
@@ -534,6 +1351,64 @@ impl SceneState {
             self.selected_label()
         );
         self.sync_focus_to_selected();
+    }
+
+    /// 鉴赏界面的键盘导航：先走主场景按钮，然后接底部栏。返回 `true` = 已处理。
+    fn select_album(&mut self, delta: isize) -> bool {
+        if self.album.is_none() {
+            return false;
+        }
+        let show_bar = self.album_bar_visible() && self.album_bar.is_some();
+        let button_ids = self.album_nav_ids(show_bar);
+        if button_ids.is_empty() {
+            return false;
+        }
+        let cur = button_ids
+            .iter()
+            .position(|id| Some(*id) == self.album_cursor_id())
+            .unwrap_or(0) as isize;
+        let n = button_ids.len() as isize;
+        let next = (((cur + delta) % n + n) % n) as usize;
+        let target = button_ids[next];
+        // 焦点只能落到那一个管理器：先清两边，再给命中的那个。
+        self.button_mgr.clear_focus();
+        if let Some(bar) = self.album_bar.as_mut() {
+            bar.buttons.clear_focus();
+        }
+        if let Some(idx) = self.buttons.iter().position(|(id, _, _)| *id == target) {
+            self.selected = idx;
+            let change = self.button_mgr.focus_button(target);
+            self.handle_focus_change(change);
+            println!("选中 [{}/{}] → {}", idx + 1, self.buttons.len(), self.selected_label());
+        } else {
+            let change = match self.album_bar.as_mut() {
+                Some(bar) => bar.buttons.focus_button(target),
+                None => FocusChange::None,
+            };
+            self.handle_focus_change(change);
+            println!("[ALBUM] 选中底部栏 buttonID {target}");
+        }
+        true
+    }
+
+    /// 鉴赏导航的完整按钮序列：主场景（升序）+ 底部栏（升序）。
+    fn album_nav_ids(&self, show_bar: bool) -> Vec<i32> {
+        let mut ids: Vec<i32> = self.buttons.iter().map(|(id, _, _)| *id).collect();
+        if show_bar {
+            if let Some(bar) = self.album_bar.as_ref() {
+                let mut bar_ids: Vec<i32> = bar.buttons.enum_button_ids();
+                bar_ids.sort_unstable();
+                ids.extend(bar_ids);
+            }
+        }
+        ids
+    }
+
+    /// 鉴赏当前焦点在哪一个按钮上（两边都没有则 `None`）。
+    fn album_cursor_id(&self) -> Option<i32> {
+        self.button_mgr
+            .focused_id()
+            .or_else(|| self.album_bar.as_ref().and_then(|b| b.buttons.focused_id()))
     }
 
     /// 把 `button_mgr` 的焦点对齐到 `selected`，并在真的换了按钮时播悬停音效。
@@ -596,6 +1471,42 @@ impl SceneState {
         if changed_button {
             println!("  选中项跟随鼠标 → {}", self.selected_label());
         }
+        // 底部栏（`pxscr00.rat`）有它自己的按钮与管理器：
+        // 悬停到那里也要变 `%sf`、也要响悬停音。
+        self.pointer_move_album_bar(x, y);
+    }
+
+    /// 把指针位置也交给鉴赏底部栏的按钮管理器（`195..=200`）。
+    ///
+    /// # 为什么主场景与底部栏**不合并**成一个管理器
+    ///
+    /// 它们是两张 `.rat`，各有自己的 `ScenePlan`（时间轴、关键帧）。
+    /// 合并成一个管理器会让「悬停 `195`」去查 `pxscr03.rat` 的对象表，
+    /// 查不到就清掉焦点 —— 结果是底部栏永远悬停不上。
+    /// 原版用 `route_click_exclusive` / `0x7400` 把两张图串起来，这里做同一件事：
+    /// **先主后副**，双方各自维护焦点，点击/悬停时看命中在哪张上。
+    fn pointer_move_album_bar(&mut self, x: f32, y: f32) {
+        if !self.album_bar_visible() {
+            // 放大看图：底部栏被隐藏（`0x7400(4)`），画面上没有它，
+            // 所以也不该响应（否则会出现「看不见的按钮突然高亮」）。
+            if let Some(bar) = self.album_bar.as_mut() {
+                bar.buttons.clear_focus();
+            }
+            return;
+        }
+        let tick = self.tick;
+        let Some(bar) = self.album_bar.as_mut() else {
+            return;
+        };
+        // 底部栏的时间轴**跟着主场景的 `tick` 走**：两张 `.rat` 是同一个界面的
+        // 两层，原版由同一个 `Update` 推进（`ALBUM::Init` 之后统一）。
+        // 若用 `rest_tick_for(&bar.scene.…）`，悬停会与绘制用不同的帧，
+        // 命中矩形与画出来的位置就会错开。
+        let plan = plan_frame(&bar.scene.rat, tick, &bar.scene.table);
+        let change = bar
+            .buttons
+            .on_mouse_move_reported(&plan, &bar.scene.rat, x, y, false);
+        self.handle_focus_change(change);
     }
 
     /// `Esc` / 返回：**先播取消音效**（`se_id = 2` → `ses_0002.wav`），
@@ -613,6 +1524,64 @@ impl SceneState {
     /// 所以「Esc 返回」与「Esc 退出」都响同一个音 —— 判据只有「按了 Esc」这一条。
     pub(super) fn request_cancel(&mut self) -> Option<String> {
         self.play_cancel_sfx();
+
+        // ---- 子界面自己的取消语义（顺序 = 层级从高到低）----
+        //
+        // DIALOG：`Esc` = 点「否」（`0x0040DDD0` 的 result = 2）。
+        if self.in_dialog() {
+            if let Some(dialog) = self.pending_dialog.clone() {
+                println!("Esc → 取消确认弹窗，返回 {}", dialog.return_scene);
+                let back = dialog.return_scene.clone();
+                self.apply_dialog_resolution(DialogResolution::Cancelled {
+                    return_scene: back.clone(),
+                });
+                return Some(back);
+            }
+            println!("Esc → 弹窗没有 pending，按根场景处理");
+        }
+
+        // ALBUM：`Esc` 逐级退回 `CgZoom → Category → Select → 返回标题`
+        // （`0x409120` 先退回缩略图页，再由 `ALBUM::OnMsg` 切回 TITLE）。
+        if super::album::is_album_scene(&self.scene.name) {
+            let Some(mut album) = self.album.take() else {
+                return None;
+            };
+            let action = album.on_cancel();
+            println!(
+                "Esc → [ALBUM] {action:?}（视图 → {:?}）",
+                album.view()
+            );
+            let kind = album_action_kind(&action);
+            self.apply_album_action(&mut album, action);
+            self.album = Some(album);
+            return match kind {
+                // 放大 → 缩略图页 / 翻页刷新：不换场景
+                AlbumActionKind::InPlace => None,
+                // 子页 → 选人页：主场景换 `pxscr02.rat`（栈不动）
+                AlbumActionKind::LoadRat => self.pending.clone().and_then(|j| match j {
+                    PendingJump::Replace(name) | PendingJump::Push(name) => Some(name),
+                    PendingJump::Pop(_) => None,
+                }),
+                // 选人页 → 返回标题
+                AlbumActionKind::ExitToTitle => self.history.last().cloned(),
+            };
+        }
+
+        // CONFIG：`Esc` = 取消（不写盘，还原进界面时的设置）。
+        // 原版没把 `Esc` 列在 `CONFIG` 的虚表里（`docs/97` §3.2 只有 42/43），
+        // 但「Esc = 取消」是本移植的一致约定（标题 / 存取档 / 鉴赏都一样），
+        // 而且它走的就是与按钮 `43` **同一段** `close_config`。
+        if super::config::is_config_scene(&self.scene.name) {
+            println!("Esc → [CONFIG] 取消（不写盘）");
+            if let Some(mut session) = self.config.take() {
+                let _ = session.on_button(43); // 还原镜像（与按钮 43 同一条路）
+                session.sync_button_locks(&mut self.button_mgr);
+            }
+            let parent = self.history.last().cloned();
+            self.close_config();
+            return parent;
+        }
+
         // 在子界面（如从标题进来的 pfscr00.rat / poscr01.rat）按 Esc 返回上级场景；
         // 在根场景（history 为空）时请求关闭窗口（与原版标题根层一致）。
         match self.history.last().cloned() {
@@ -648,6 +1617,22 @@ impl SceneState {
     /// 只打印「资源未确定」。绝不为了「看起来有反应」而随便挑一张 `.rat`：
     /// 那会把「还没查清」伪装成「已经做完」。
     pub(super) fn confirm(&mut self) {
+        // 鉴赏界面：底部栏的按钮不在 `self.buttons` 里（它属于另一张 `.rat`），
+        // 所以先看键盘焦点落在哪一边，别把「选了底部栏第 3 个键」误当成主场景。
+        if super::album::is_album_scene(&self.scene.name) {
+            if let Some(bar_id) = self.album_bar.as_ref().and_then(|b| b.buttons.focused_id()) {
+                let notify_flags = self
+                    .album_bar
+                    .as_ref()
+                    .and_then(|b| b.buttons.button(bar_id))
+                    .map(|e| e.notify_flags)
+                    .unwrap_or(0);
+                self.play_commit_sfx(notify_flags);
+                println!("回车 → [ALBUM] 底部栏 buttonID {bar_id}");
+                self.on_album_button(bar_id);
+                return;
+            }
+        }
         if self.buttons.is_empty() {
             println!("回车：这个场景没有按钮可确认");
             return;
@@ -671,42 +1656,27 @@ impl SceneState {
             .unwrap_or(0);
         self.play_commit_sfx(notify_flags);
 
+        // ---- 子界面分发（顺序即 Layer 2 的优先级）----
+        //
+        // DIALOG 必须排第一：它是**模态**（`pdscrNN.rat` 叠在发起方之上），
+        // 而此时 `self.scene.name` 就是 `pdscrNN.rat`，下面三个都不会命中它。
+        if DialogKind::from_rat_name(&self.scene.name).is_some() {
+            self.on_dialog_button(button_id);
+            return;
+        }
+        if super::config::is_config_scene(&self.scene.name) {
+            self.on_config_button(button_id);
+            return;
+        }
+        if super::album::is_album_scene(&self.scene.name) {
+            self.on_album_button(button_id);
+            return;
+        }
+
         // 存取档界面（pfscr00.rat / pfscr10.rat）走独立分发表 `sub_415F70`（docs/95 §2.2），
         // 绝不能送进 `title_button_target` 而误报「标题菜单没有 buttonID 222」。
         if router::is_saveload_scene(&self.scene.name) {
-            match router::saveload_button_target(button_id) {
-                Some(SaveLoadAction::LoadSlot { slot }) => {
-                    println!(
-                        "按钮 {button_id} → LOAD 槽位 {slot}（{}，原版弹 dialog(2)/load 确认；存档读写尚未接入）",
-                        SaveLoadAction::save_filename(slot)
-                    );
-                }
-                Some(SaveLoadAction::SaveSlot { slot }) => {
-                    println!(
-                        "按钮 {button_id} → SAVE 槽位 {slot}（{}，原版弹 dialog(3/6) 确认；存档读写尚未接入）",
-                        SaveLoadAction::save_filename(slot)
-                    );
-                }
-                Some(SaveLoadAction::Return) => {
-                    println!("按钮 {button_id} → SAVELOAD 返回上级（docs/95 §2.2 sub_415EC0）");
-                }
-                None => {
-                    println!("按钮 {button_id} → SAVELOAD 未映射槽位（空返回）");
-                }
-            }
-            match saveload_confirm_action(button_id, self.history.last().map(String::as_str)) {
-                ConfirmAction::Return(parent) => {
-                    println!("             → 下一帧返回上级 {parent}");
-                    self.pending = Some(PendingJump::Pop(parent));
-                }
-                ConfirmAction::Exit => {
-                    println!("             → 无上级场景，关闭当前存取档窗口");
-                    self.exit_requested = true;
-                }
-                _ => {
-                    println!("             （画面不变）");
-                }
-            }
+            self.on_saveload_button(button_id);
             return;
         }
 
@@ -716,9 +1686,15 @@ impl SceneState {
         // 决策本身在纯函数里（可单测），这里只负责「照做」。
         match confirm_action(button_id, &report, &self.scene.name) {
             ConfirmAction::Exit => {
-                println!("             → 这是**退出确认框**；本移植直接当作「是」处理");
-                println!("               （对话框交互未实现，原版会先问「是/否」）");
-                self.exit_requested = true;
+                // 原版事实：标题菜单的「退出」**先弹 `pdscr00.rat` 确认框**
+                // （`sub_41AD20` 写 `type = 1` → `dialog.tbl:'exit'`），
+                // 而不是直接退进程。所以这里真的切过去并挂上 pending。
+                println!("             → 弹退出确认框 {}（原版先问「是/否」）", DialogKind::Exit.rat_name());
+                self.open_dialog(
+                    DialogKind::Exit,
+                    DialogAction::ExitGame,
+                    self.scene.name.clone(),
+                );
             }
             ConfirmAction::NewGame => {
                 println!("             → 新游戏（关闭标题画面，进入 ADV 第一句 0000.scn）");
@@ -738,6 +1714,513 @@ impl SceneState {
             ConfirmAction::Keep => {
                 // 明确地说「没换」，而不是静默
                 println!("             （画面不变）");
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // DIALOG 模态确认闭环（`pdscr00..05.rat`，按钮 110/111/112）
+    // -----------------------------------------------------------------
+
+    /// 当前是否处于确认弹窗（宿主 / `on_input` 用得着）。
+    pub(super) fn in_dialog(&self) -> bool {
+        DialogKind::from_rat_name(&self.scene.name).is_some()
+    }
+
+    /// 弹出确认框：挂上 [`PendingDialog`] 并排队换到对应的 `pdscrNN.rat`。
+    ///
+    /// `return_scene` 是玩家点「否」后回的地方（原版是发起方的场景）。
+    pub(super) fn open_dialog(
+        &mut self,
+        kind: DialogKind,
+        action: DialogAction,
+        return_scene: impl Into<String>,
+    ) {
+        let dialog = PendingDialog::new(kind, action, return_scene);
+        println!(
+            "  [DIALOG] {}（dialog.tbl type = {}，键 {}）· {:?} · 取消回 {}",
+            dialog.kind.rat_name(),
+            dialog.kind.type_id(),
+            dialog.kind.table_key(),
+            dialog.action,
+            dialog.return_scene
+        );
+        self.pending_dialog = Some(dialog);
+        self.pending = Some(PendingJump::Push(kind.rat_name().to_owned()));
+    }
+
+    /// 弹窗上的一个按钮（`110`/`112` = 是，`111` = 否）。
+    ///
+    /// 走 [`PendingDialog::resolve`]（= `0x0040DDD0` 的移植），
+    /// 确认之后才执行 [`DialogAction`] —— 弹窗本身不知道业务。
+    fn on_dialog_button(&mut self, button_id: i32) {
+        let dialog = match self.pending_dialog.clone() {
+            Some(d) => d,
+            None => {
+                // 兜底已经在 `enter_submode` 里过：到这里仍然没有 pending，
+                // 说明有人在测试里手工造了状态。不猜业务，只报错。
+                eprintln!("  [DIALOG] pending 为 None，按钮 {button_id} 没有业务动作可执行");
+                return;
+            }
+        };
+        let Some(resolution) = dialog.resolve(button_id) else {
+            println!("  [DIALOG] 按钮 {button_id} 不是确认弹窗的按钮（110/111/112），忽略");
+            return;
+        };
+        println!("  [DIALOG] 按钮 {button_id} → {:?}", resolution.decision());
+        self.apply_dialog_resolution(resolution);
+    }
+
+    /// 执行一个弹窗结论（确认 / 取消）。
+    ///
+    /// 抽成独立方法是为了它能被单测直接调：`Esc` 路径也会造一个
+    /// [`DialogResolution::Cancelled`] 扔进来，两条路必须是**同一段**代码。
+    pub(super) fn apply_dialog_resolution(&mut self, resolution: DialogResolution) {
+        match resolution {
+            DialogResolution::Cancelled { return_scene } => {
+                println!("             → 取消，返回 {return_scene}");
+                self.pending_dialog = None;
+                self.leave_via_history_or(return_scene);
+            }
+            DialogResolution::Confirmed(action) => {
+                self.pending_dialog = None;
+                self.perform_dialog_action(action);
+            }
+        }
+    }
+
+    /// 执行「玩家点了是」之后的业务动作。
+    fn perform_dialog_action(&mut self, action: DialogAction) {
+        match action {
+            DialogAction::ExitGame => {
+                println!("             → 结束进程（exit_requested）");
+                self.exit_requested = true;
+            }
+            DialogAction::ReturnToTitle => {
+                println!("             → 回标题画面 {DEFAULT_TITLE_SCENE}");
+                self.leave_via_history_or(DEFAULT_TITLE_SCENE.to_owned());
+            }
+            DialogAction::LoadSlot { slot } => {
+                let dir = self.save_directory();
+                match saveload::load_slot(&dir, slot) {
+                    Ok(loaded) => {
+                        println!(
+                            "             → 已读档槽 {}（{}）：{} 个 flag，时间 {}/{}/{} {}:{}；交给宿主切 ADV",
+                            slot + 1,
+                            loaded.path.display(),
+                            loaded.flg_popcount,
+                            loaded.time.year,
+                            loaded.time.month,
+                            loaded.time.day,
+                            loaded.time.hour,
+                            loaded.time.minute
+                        );
+                        self.loaded_save = Some(loaded);
+                        // 标题窗口还要关（真 ADV 窗口在本进程里开不出来，
+                        // 见 `main.rs` 的 `relaunch_as_adv`）。
+                        self.exit_requested = true;
+                    }
+                    Err(e) => {
+                        eprintln!("             → 读档槽 {} 失败：{e}", slot + 1);
+                        eprintln!("               画面退回发起读档的界面");
+                        let back = match self.history.last().cloned() {
+                            Some(p) => p,
+                            None => DEFAULT_TITLE_SCENE.to_owned(),
+                        };
+                        self.leave_via_history_or(back);
+                    }
+                }
+            }
+            DialogAction::SaveSlot { slot, overwrite } => {
+                let dir = self.save_directory();
+                // 写盘内容 = 「此刻的一份进度快照」。
+                //
+                // 标题模式里没有 `GameData`，所以快照只有「时间 + 场景号(ADV=2)」
+                // 这几项能确定；`flg` / `var1` / `var2` 是未确认字段，
+                // 按 `make_minimal_progress_snapshot` 的文档取「真实样本的常见值」。
+                // 在这里编造章节号 / 变量会把「未查清」伪装成「已实现」。
+                let snapshot = saveload::make_minimal_progress_snapshot(
+                    saveload::now_as_save_time(),
+                    SAVE_SCENE_ID_ADV,
+                    &[],
+                );
+                match saveload::write_slot(&dir, slot, &snapshot) {
+                    Ok(path) => {
+                        println!(
+                            "             → 已写盘槽 {}（{}，{} 字节，overwrite = {overwrite}）",
+                            slot + 1,
+                            path.display(),
+                            std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0)
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!("             → 写盘槽 {} 失败：{e}", slot + 1);
+                    }
+                }
+                // 原版写完会留在存档界面并刷新 11 行文字（`WriteSaveSlot` 之后
+                // 重新 `FillSlotText`），所以这里回到 `pfscr10.rat` 并重扫。
+                self.back_to_saveload_scene(SaveLoadMode::Save);
+            }
+            DialogAction::GoNext => {
+                println!("             → 下一章（标题模式里没有章节推进，回标题）");
+                self.leave_via_history_or(DEFAULT_TITLE_SCENE.to_owned());
+            }
+        }
+    }
+
+    /// 回到存档界面并重扫 11 槽（写盘之后）。
+    ///
+    /// # 为什么先看历史栈顶
+    ///
+    /// 写盘之前玩家是**从存档界面点进弹窗**的，所以 `history` 栈顶就是那张
+    /// `pfscr10.rat`。此时正确动作是 `Pop`（退出弹窗这一层），而不是
+    /// `Replace` —— 后者会把弹窗那一层永远留在栈里，于是下一次按 `Esc`
+    /// 会「回到」那张已经不在的 `pfscr10.rat` 副本，再按一次又回到同一张，
+    /// 表现为「返回键卡住」。
+    fn back_to_saveload_scene(&mut self, mode: SaveLoadMode) {
+        let target = mode.scene_name().to_owned();
+        if self.scene.name.eq_ignore_ascii_case(&target) {
+            // 已经在存档界面：原地重扫（换场会重建状态，反而丢掉刚扫的表）。
+            self.rescan_slots();
+            return;
+        }
+        if self
+            .history
+            .last()
+            .is_some_and(|p| p.eq_ignore_ascii_case(&target))
+        {
+            self.pending = Some(PendingJump::Pop(target));
+        } else {
+            self.pending = Some(PendingJump::Replace(target));
+        }
+    }
+
+    /// 返回 `target`：历史栈里有它就弹栈，否则压栈换成它。
+    ///
+    /// # 为什么不是无条件 `Pop`
+    ///
+    /// 弹窗的 `return_scene` 可能**不是**上一级（例如直接 `--scene pfscr10.rat`
+    /// 启动、`history` 为空，而取消要回标题）。无条件 `Pop` 在空栈上会
+    /// 把标题从历史里删掉（`Vec::pop` 在空表上只是返回 `None`），
+    /// 结果就是「点了否，还停在弹窗上」。
+    fn leave_via_history_or(&mut self, target: String) {
+        if target.eq_ignore_ascii_case(&self.scene.name) {
+            println!("             （已经在这张场景，不重复加载）");
+            return;
+        }
+        if self.history.last().is_some_and(|p| p.eq_ignore_ascii_case(&target)) {
+            self.pending = Some(PendingJump::Pop(target));
+        } else if self.history.iter().any(|p| p.eq_ignore_ascii_case(&target)) {
+            self.pending = Some(PendingJump::Replace(target));
+        } else {
+            self.pending = Some(PendingJump::Push(target));
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // CONFIG（`poscr01..04.rat`，33 按钮 + `%sl` 锁定态 + `GAS1` 读写）
+    // -----------------------------------------------------------------
+
+    /// 设置界面上的一个按钮（`10..=43`）。
+    fn on_config_button(&mut self, button_id: i32) {
+        let Some(mut session) = self.config.take() else {
+            eprintln!("  [CONFIG] 会话不存在（不是从 `enter_submode` 进来的？），按钮 {button_id} 忽略");
+            return;
+        };
+        let outcome = session.on_button(button_id);
+        match outcome {
+            ConfigOutcome::Updated {
+                preview,
+                locked_buttons,
+            } => {
+                // 先刷画面上那批 `%sl`，再试听 —— 顺序反了的话
+                // 玩家会先听到声音、后看到高亮（体感上像卡了一帧）。
+                session.sync_button_locks(&mut self.button_mgr);
+                let editing = session.editing();
+                println!(
+                    "  [CONFIG] 按钮 {button_id} → 已改；{} 个按钮处于 %sl；音量 A/B/C = {}/{}/{}（{}）",
+                    locked_buttons.len(),
+                    editing.settings.volume_a,
+                    editing.settings.volume_b,
+                    editing.settings.volume_c,
+                    if session.is_dirty() { "有改动" } else { "与进入时相同" }
+                );
+                if let Some(kind) = preview {
+                    match self.config_preview.as_mut() {
+                        Some(audio) => {
+                            let started = audio.play(kind);
+                            println!(
+                                "  [CONFIG] 试听 {}{}",
+                                kind.file_name(),
+                                if started { "" } else { "（无容器，静默）" }
+                            );
+                        }
+                        None => println!("  [CONFIG] 试听不可用（没有播放器）"),
+                    }
+                }
+                self.config = Some(session);
+            }
+            ConfigOutcome::ConfirmAndSave(gas1) => {
+                println!(
+                    "  [CONFIG] 确定：进入前 A/B/C = {}/{}/{} → 现在 A/B/C = {}/{}/{}",
+                    session.original().settings.volume_a,
+                    session.original().settings.volume_b,
+                    session.original().settings.volume_c,
+                    gas1.settings.volume_a,
+                    gas1.settings.volume_b,
+                    gas1.settings.volume_c
+                );
+                let path = session.path().cloned().unwrap_or_else(|| self.settings_file());
+                match gas1_io::save_gas1(&path, &gas1) {
+                    Ok(()) => println!(
+                        "  [CONFIG] 确定：已写入 {}（{} 字节）",
+                        path.display(),
+                        std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0)
+                    ),
+                    Err(e) => eprintln!("  [CONFIG] 确定：写盘失败（设置未保存）：{e}"),
+                }
+                self.close_config();
+            }
+            ConfigOutcome::CancelAndRevert(gas1) => {
+                println!(
+                    "  [CONFIG] 取消：不写盘，恢复进入前的设置（音量 A/B/C = {}/{}/{}）",
+                    gas1.settings.volume_a, gas1.settings.volume_b, gas1.settings.volume_c
+                );
+                // 把还原后的设置镜像重新映到 `%sl` 上：会话已经从 `self.config` 取走，
+                // 但镜像仍是可读的（`CancelAndRevert` 已把它还原成 `original`）。
+                session.sync_button_locks(&mut self.button_mgr);
+                self.close_config();
+            }
+            ConfigOutcome::Ignored => {
+                println!("  [CONFIG] 按钮 {button_id} 不归设置界面管（原版是空返回），忽略");
+                self.config = Some(session);
+            }
+        }
+    }
+
+    /// 离开设置界面：停试听，回上级（无上级则退出窗口）。
+    fn close_config(&mut self) {
+        if let Some(audio) = self.config_preview.take() {
+            let counts = audio.counts();
+            audio.request_stop_all();
+            println!(
+                "  [CONFIG] 停试听（请求 {} 次 / 实际起播 {} 次）",
+                counts.0, counts.1
+            );
+            for why in audio.diagnostics() {
+                eprintln!("  [CONFIG] {why}");
+            }
+        }
+        self.config = None;
+        match self.history.last().cloned() {
+            Some(parent) => {
+                println!("  [CONFIG] → 返回上级 {parent}");
+                self.pending = Some(PendingJump::Pop(parent));
+            }
+            None => {
+                println!("  [CONFIG] → 无上级场景，退出窗口");
+                self.exit_requested = true;
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // ALBUM（`pxscr00..09.rat` + `Album.tbl` + 底部栏 + 放大看图 + BGM）
+    // -----------------------------------------------------------------
+
+    /// 鉴赏界面的一个按钮（主场景 `180..194` + 底部栏 `195..200`）。
+    fn on_album_button(&mut self, button_id: i32) {
+        let Some(mut album) = self.album.take() else {
+            eprintln!("  [ALBUM] 状态机不存在（`Album.tbl` 读不到），按钮 {button_id} 忽略");
+            return;
+        };
+        let action = album.on_button(button_id);
+        let keep = self.apply_album_action(&mut album, action);
+        if keep {
+            self.album = Some(album);
+        }
+        // 视图可能变了（进/出放大、翻页、换分类）→ 叠加层要重新准备。
+        self.gpu_prepared = false;
+    }
+
+    /// 执行一个 [`AlbumAction`]。返回 `true` = 保留状态机（几乎总是）。
+    fn apply_album_action(&mut self, album: &mut AlbumState, action: AlbumAction) -> bool {
+        match action {
+            AlbumAction::Ignored => {
+                println!("  [ALBUM] （当前视图对这个按钮无动作）");
+            }
+            AlbumAction::LoadRat { name } => {
+                let (page, pages) = (album.page(), album.page_count());
+                println!(
+                    "  [ALBUM] → 换主场景 {name}（视图 {:?} / 第 {} 页，共 {} 页；                     状态机上的当前页是 {}；保留 AlbumState / BGM / history）",
+                    album.view(),
+                    page + 1,
+                    pages.max(1),
+                    album.current_rat()
+                );
+                self.pending = Some(PendingJump::Replace(name));
+            }
+            AlbumAction::ShowCg { asset_name } => {
+                println!("  [ALBUM] → 放大看图 {asset_name}（隐藏底部栏）");
+                self.album_zoom = None;
+            }
+            AlbumAction::HideCg => {
+                println!("  [ALBUM] → 退出放大看图（恢复底部栏）");
+                self.album_zoom = None;
+            }
+            AlbumAction::PlayMovie { movie_id, label } => {
+                // 本模块不解影片（`crate::modes::adv` 才有影片通路），但也不假装播了。
+                println!(
+                    "  [ALBUM] → Movie 条目 {label}（movie_id = {movie_id}）：影片斧未接到标题模式，本次跳过"
+                );
+            }
+            AlbumAction::Bgm(event) => self.apply_album_bgm(event),
+            AlbumAction::ExitToTitle => {
+                println!("  [ALBUM] → 返回标题（停 BGM）");
+                if let Some(mut bgm) = self.album_bgm.take() {
+                    bgm.stop();
+                    let (started, stops) = bgm.counts();
+                    println!(
+                        "  [ALBUM] BGM 已停（起播 {started} 次 / 停止 {stops} 次；                         容器可用 = {}，循环 = {}）",
+                        bgm.has_container(),
+                        bgm.looping()
+                    );
+                    for why in bgm.diagnostics() {
+                        eprintln!("  [ALBUM] {why}");
+                    }
+                }
+                self.album_zoom = None;
+                self.leave_via_history_or(DEFAULT_TITLE_SCENE.to_owned());
+            }
+        }
+        true
+    }
+
+    /// 底部 BGM 栏动作 → 真实播放（`0x0040A250` 的五条分支）。
+    fn apply_album_bgm(&mut self, event: AlbumBgmEvent) {
+        let Some(player) = self.album_bgm.as_mut() else {
+            println!("  [ALBUM] BGM 播放器不可用，忽略 {:?}", event);
+            return;
+        };
+        match event {
+            AlbumBgmEvent::Play { index, wav }
+            | AlbumBgmEvent::Prev { index, wav }
+            | AlbumBgmEvent::Next { index, wav } => {
+                // `Prev` / `Next` 与 `Play` 对播放器是同一件事：
+                // 先收旧的、再起新的（`play_track` 内部已处理换曲）。
+                let started = player.play_track(index, &wav);
+                println!(
+                    "  [ALBUM] BGM 曲目 {index}（{}）→ {wav}（{}；当前曲目 {:?}，在播 = {}）",
+                    player
+                        .current_track()
+                        .map(|i| format!("第 {} 首", i + 1))
+                        .unwrap_or_else(|| "未选".to_owned()),
+                    if started { "起播" } else { "无容器，静默降级" },
+                    player.current_track(),
+                    player.is_playing()
+                );
+                for why in player.diagnostics() {
+                    eprintln!("  [ALBUM] {why}");
+                }
+            }
+            AlbumBgmEvent::Pause => {
+                // 播放器只有「停」与「起播」两个动作（`play_with_stop` 不支持暂停），
+                // 所以暂停 = 停这一路（走 100 ms 淡出），状态机那边已经记下
+                // 「不在播」，下一次 `196` 会重新 `Play` 当前曲目。
+                player.stop();
+                println!("  [ALBUM] BGM 暂停（停这一路，淡出 100 ms）");
+            }
+            AlbumBgmEvent::Stop => {
+                player.stop();
+                println!("  [ALBUM] BGM 停止");
+            }
+            AlbumBgmEvent::Loop { looping } => {
+                player.set_looping(looping);
+                println!(
+                    "  [ALBUM] BGM 循环 → {looping}（只影响下一次起播，与原版 PlayWave flags 一致）"
+                );
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // SAVELOAD（`pfscr00.rat` / `pfscr10.rat` + 11 槽 + 弹窗闭环）
+    // -----------------------------------------------------------------
+
+    /// 存取档界面的一个按钮（`210..220` / `230..240` / `222` / `242`）。
+    fn on_saveload_button(&mut self, button_id: i32) {
+        let Some(mode) = SaveLoadMode::from_scene_name(&self.scene.name) else {
+            return;
+        };
+        let table = self.slots.clone().unwrap_or_else(SlotTable::empty);
+        let Some(decision) = saveload::decide(mode, &table, button_id) else {
+            println!(
+                "按钮 {button_id} → SAVELOAD 未映射槽位（空返回，原版跳表里也是空）"
+            );
+            return;
+        };
+        let return_scene = self
+            .history
+            .last()
+            .cloned()
+            .unwrap_or_else(|| DEFAULT_TITLE_SCENE.to_owned());
+        match decision {
+            SaveLoadDecision::AskLoad { slot } => {
+                println!(
+                    "按钮 {button_id} → 读档槽 {}（{}）：弹 {}",
+                    slot + 1,
+                    saveload::slot_file_name(slot),
+                    DialogKind::Load.rat_name()
+                );
+                self.open_dialog(DialogKind::Load, DialogAction::LoadSlot { slot }, return_scene);
+            }
+            SaveLoadDecision::AskOverwrite { slot } => {
+                println!(
+                    "按钮 {button_id} → 覆盖槽 {}（{}）：弹 {}",
+                    slot + 1,
+                    saveload::slot_file_name(slot),
+                    DialogKind::Overwrite.rat_name()
+                );
+                self.open_dialog(
+                    DialogKind::Overwrite,
+                    DialogAction::SaveSlot {
+                        slot,
+                        overwrite: true,
+                    },
+                    return_scene,
+                );
+            }
+            SaveLoadDecision::AskSaveNew { slot } => {
+                println!(
+                    "按钮 {button_id} → 存档到空槽 {}（{}）：弹 {}",
+                    slot + 1,
+                    saveload::slot_file_name(slot),
+                    DialogKind::Save.rat_name()
+                );
+                self.open_dialog(
+                    DialogKind::Save,
+                    DialogAction::SaveSlot {
+                        slot,
+                        overwrite: false,
+                    },
+                    return_scene,
+                );
+            }
+            SaveLoadDecision::ReturnToParent => {
+                println!("按钮 {button_id} → SAVELOAD 返回上级（docs/95 §2.2 sub_415EC0）");
+                match self.history.last().cloned() {
+                    Some(parent) => self.pending = Some(PendingJump::Pop(parent)),
+                    None => {
+                        println!("             → 无上级场景，关闭当前存取档窗口");
+                        self.exit_requested = true;
+                    }
+                }
+            }
+            SaveLoadDecision::DisabledEmptySlot { slot } => {
+                println!(
+                    "按钮 {button_id} → 读档模式空槽 {} 是禁用的（%sb），忽略",
+                    slot + 1
+                );
             }
         }
     }
@@ -813,29 +2296,17 @@ impl SceneState {
         let Some(jump) = self.pending.take() else {
             return false;
         };
-        let (entry, is_push) = match jump {
-            PendingJump::Push(e) => (e, true),
-            PendingJump::Pop(e) => (e, false),
+        let (entry, kind) = match jump {
+            PendingJump::Push(e) => (e, JumpKind::Push),
+            PendingJump::Pop(e) => (e, JumpKind::Pop),
+            PendingJump::Replace(e) => (e, JumpKind::Replace),
         };
         match load_scene(&entry, renderer) {
             Ok(loaded) => {
-                println!("=== 场景切换 → {} ===", loaded.name);
-                let mut next_history = std::mem::take(&mut self.history);
-                if is_push {
-                    next_history.push(self.scene.name.clone());
-                } else {
-                    next_history.pop();
-                }
-                let mut next = SceneState::new(loaded, None, false);
-                next.history = next_history;
-                next.started = Some(Instant::now());
-                // 音频属于**窗口**而不是场景：换场不该重开设备（`SysSfx::open`
-                // 要开 12 个容器的索引，而换场已经要上传一整套新贴图了）。
-                // 所以把同一份实例搬过去，而不是 `SceneState::new` 里重建一个。
-                next.sfx = self.sfx.take();
-                // 选中项**回到第 0 项**：新场景的按钮列表与旧场景无关，
-                // 沿用旧下标会指到一张完全不同的按钮上（甚至越界）。
-                *self = next;
+                self.adopt_scene(loaded, kind);
+                // 新场景可能要加载底部栏 / 槽位文字层（GPU 部分在这里做，
+                // 因为 `enter_submode` 拿不到 `Renderer`）。
+                self.prepare_gpu(renderer);
                 true
             }
             Err(e) => {
@@ -844,6 +2315,55 @@ impl SceneState {
                 false
             }
         }
+    }
+
+    /// 把一张**已经加载好**的场景接替当前场景（换场里不碰 GPU 的那一半）。
+    ///
+    /// # 为什么从 `apply_pending` 里抽出来
+    ///
+    /// `load_scene` 要 `&mut Renderer`，而 `Renderer` 只能在 winit/wgpu 环境里建。
+    /// 抽出来之后，「换场会保留哪些东西」这条**语义**就能在没有 GPU 的测试里
+    /// 被钉住（磁盘上已经加载好的 `LoadedScene` 是可以在测试里造的）：
+    /// 历史栈、`SysSfx`、`AlbumState`、BGM 播放器、存档表、测试注入的路径。
+    /// 留在 `apply_pending` 里的话，这一整块只能靠「开窗点一遍」验证。
+    pub(super) fn adopt_scene(&mut self, loaded: LoadedScene, kind: JumpKind) {
+        println!("=== 场景切换 → {} ===", loaded.name);
+        let mut next_history = std::mem::take(&mut self.history);
+        match kind {
+            JumpKind::Push => next_history.push(self.scene.name.clone()),
+            JumpKind::Pop => {
+                next_history.pop();
+            }
+            JumpKind::Replace => {}
+        }
+        let mut next = SceneState::new(loaded, None, false);
+        next.history = next_history;
+        next.started = Some(Instant::now());
+        // 音频属于**窗口**而不是场景：换场不该重开设备（`SysSfx::open`
+        // 要开 12 个容器的索引，而换场已经要上传一整套新贴图了）。
+        // 所以把同一份实例搬过去，而不是 `SceneState::new` 里重建一个。
+        next.sfx = self.sfx.take();
+        // Layer 2 的四个子界面状态也属于**窗口**：`ALBUM` 翻页不能把
+        // 正在播的 BGM 与页码丢掉，`SAVELOAD` 写盘后要回到扫好的表，
+        // 而测试注入的路径 / 静默开关必须跨换场保留。
+        next.pending_dialog = self.pending_dialog.take();
+        next.config = self.config.take();
+        next.config_preview = self.config_preview.take();
+        next.settings_path = self.settings_path.take();
+        next.album = self.album.take();
+        next.album_bar = self.album_bar.take();
+        next.album_bgm = self.album_bgm.take();
+        next.album_zoom = self.album_zoom.take();
+        next.slots = self.slots.take();
+        next.save_dir = self.save_dir.take();
+        next.slot_text = self.slot_text.take();
+        next.loaded_save = self.loaded_save.take();
+        next.audio_silent = self.audio_silent;
+        // 选中项**回到第 0 项**：新场景的按钮列表与旧场景无关，
+        // 沿用旧下标会指到一张完全不同的按钮上（甚至越界）。
+        *self = next;
+        // 新场景可能要读 `GAS1` / 扫存档（这两步都不碰 GPU）。
+        self.enter_submode();
     }
 
     /// 换场之后重算这一帧要画的东西。
@@ -865,6 +2385,23 @@ impl SceneState {
     /// 原版菜单是单条消息 `0x4845` 直接带 `buttonID`（`sub_412D60`），
     /// **点到即选**，没有「先选中再确认」这一步。鼠标点按钮的直觉也是这个。
     fn click_button(&mut self, x: f32, y: f32) {
+        // 放大看图：画面上只剩 CG 与（隐藏的）底部栏，点哪儿都是「退出这一层」。
+        //
+        // 原版在放大态由 CG 子页面对象自己收消息（`ALBUM::OnMsg` 先转给
+        // `0x4096F0`），它对外层按钮不响应；本模块的做法等价：
+        // 任何点击都退到缩略图页（`0x409120` 的那一步），不误触发别的按钮。
+        if self.album_zoom_visible() {
+            println!("点击 ({x:.0}, {y:.0}) → [ALBUM] 退出放大看图");
+            self.on_album_button(super::album::state::BUTTON_BACK);
+            return;
+        }
+        // 鉴赏底部栏（`pxscr00.rat`）是**另一张 `.rat`**：先问它有没有命中。
+        //
+        // 顺序（先副后主）与绘制顺序一致：底部栏画在主场景之上，
+        // 所以它盖住的地方就该归它。命中不了再交给主场景。
+        if self.click_album_bar(x, y) {
+            return;
+        }
         // 先只按下 + 移动（不松开）：原版 `OnLButtonDown` 只置捕获位，
         // 焦点仍由 `OnMouseMove` 决定，而「焦点是否变化」正好是悬停音效的判据。
         let plan = plan_frame(&self.scene.rat, self.tick, &self.scene.table);
@@ -914,6 +2451,39 @@ impl SceneState {
                 .unwrap_or(0)
         );
         self.confirm();
+    }
+
+    /// 点击先交给鉴赏底部栏。返回 `true` = 已在底部栏处理（主场景不再受理）。
+    ///
+    /// 两侧的命中都靠 `RatButtonManager` 自己的 `build_click_targets`
+    /// （= `CGMan::PtCanClick` 的逆绘制序），所以「点得到」与「画在哪」
+    /// 用的是同一份 `ScenePlan`。
+    fn click_album_bar(&mut self, x: f32, y: f32) -> bool {
+        if !self.album_bar_visible() {
+            return false;
+        }
+        let tick = self.tick;
+        let Some(bar) = self.album_bar.as_mut() else {
+            return false;
+        };
+        // 时间轴与绘制、悬停三处必须用**同一个** `tick`（理由见 `pointer_move_album_bar`）。
+        let plan = plan_frame(&bar.scene.rat, tick, &bar.scene.table);
+        let hit = bar
+            .buttons
+            .hit_test(&plan, &bar.scene.rat, x, y)
+            .filter(|id| bar.buttons.button(*id).is_some_and(|e| e.can_focus()));
+        let Some(button_id) = hit else {
+            return false;
+        };
+        let change = bar
+            .buttons
+            .on_mouse_move_reported(&plan, &bar.scene.rat, x, y, false);
+        self.handle_focus_change(change);
+        println!("点击 ({x:.0}, {y:.0}) → [ALBUM] 底部栏 buttonID {button_id}");
+        // 主场景那边把焦点清掉，免得画面同时高亮两个按钮
+        self.button_mgr.clear_focus();
+        self.on_album_button(button_id);
+        true
     }
 
     pub(super) fn handle(&mut self, event: InputEvent, renderer: &mut Renderer) -> Vec<SpriteDraw> {
@@ -1115,6 +2685,63 @@ impl SceneState {
         self.buttons.get(self.selected).map(|(id, _, _)| *id)
     }
 
+    /// 把键盘游标移到指定 `button_id` 上（测试用：模拟「方向键选到第 N 项」）。
+    ///
+    /// 返回 `false` = 这个场景没有这个按钮。直接写 `selected` 而不是调 `select()`
+    /// 是因为 `select()` 会绕一圈并播悬停音，掩盖「选中项 → 确认」这条路径本身。
+    pub(super) fn select_button_for_test(&mut self, button_id: i32) -> bool {
+        match self.buttons.iter().position(|(id, _, _)| *id == button_id) {
+            Some(idx) => {
+                self.selected = idx;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// 排队中的换场目标场景名（测试用：`apply_pending` 要 GPU，这一步不要）。
+    pub(super) fn pending_jump_for_test(&self) -> Option<&str> {
+        match self.pending.as_ref()? {
+            PendingJump::Push(e) | PendingJump::Pop(e) | PendingJump::Replace(e) => Some(e),
+        }
+    }
+
+    /// 场景返回栈（测试用）。
+    pub(super) fn history_for_test(&self) -> &[String] {
+        &self.history
+    }
+
+    /// 直接把一个按钮送进鉴赏分发（测试用：底部栏的按钮不在
+    /// `self.buttons` 里，没法用 `select_button_for_test` + `confirm` 走到）。
+    pub(super) fn on_album_button_for_test(&mut self, button_id: i32) {
+        self.on_album_button(button_id);
+    }
+
+    /// 直接把一个坐标送进 `click_button`（测试用：真实入口要 `&mut Renderer`）。
+    pub(super) fn click_button_for_test(&mut self, x: f32, y: f32) {
+        self.click_button(x, y);
+    }
+
+    /// 清掉待换场与弹窗（测试用：把状态摆回「一次干净的操作之前」）。
+    pub(super) fn clear_pending_for_test(&mut self) {
+        self.pending = None;
+        self.pending_dialog = None;
+    }
+
+    /// 往场景返回栈里压一项（测试用：真实压栈发生在 `apply_pending` 里）。
+    pub(super) fn push_history_for_test(&mut self, scene: &str) {
+        self.history.push(scene.to_owned());
+    }
+
+    /// 手工挂上鉴赏状态机（测试用：`Album.tbl` 在容器里，单测不读它）。
+    pub(super) fn attach_album_for_test(&mut self, album: AlbumState) {
+        self.album = Some(album);
+        self.audio_silent = true;
+        self.album_bgm = Some(AlbumBgmPlayer::open_with(Err(
+            "测试用：没有容器".to_owned(),
+        )));
+    }
+
 }
 
 impl SceneState {
@@ -1125,4 +2752,168 @@ impl SceneState {
     pub(super) fn take_sfx(&mut self) -> Option<SysSfx> {
         self.sfx.take()
     }
+}
+
+// ---------------------------------------------------------------------------
+// Layer 2 的模块级助手（不属于 `SceneState` 的状态，只做「数据 → 绘制/资源」）
+// ---------------------------------------------------------------------------
+
+/// 把一张 `LoadedScene` 的一帧算成 `SpriteDraw`（叠加层用）。
+///
+/// # 与 `SceneState::sprites` 的差别
+///
+/// 那个是「当前场景」的方法，带一堆子界面的叠加逻辑；这里是**任意一张**
+/// `.rat` 的纯转换（底部栏 `pxscr00.rat` 与遮罩 `pxscr01.rat` 用它）。
+/// 两处都必须走同一条「按 `visual_for` 换 `%sf/%sl/%sb`」的判据 ——
+/// 所以按钮映射那几步抄的是同一个顺序，但状态来源不同（各自的 `button_mgr`）。
+///
+/// `tick` 由调用方给（底部栏用**主场景**的 `tick`：两张 `.rat` 是同一个
+/// 界面的两层，原版由同一个 `Update` 推进；用各自的 `rest_tick` 会让
+/// 悬停命中矩形与画出来的位置错开）。
+fn push_scene_sprites(
+    out: &mut Vec<SpriteDraw>,
+    scene: &LoadedScene,
+    buttons: &RatButtonManager,
+    tick: u32,
+) {
+    let plan = plan_frame(&scene.rat, tick, &scene.table);
+    for quad in plan.visible_quads() {
+        let Some(Some(base_id)) = scene.ids.get(quad.texture) else {
+            continue;
+        };
+        let (id, w, h) = overlay_button_draw(scene, buttons, quad)
+            .unwrap_or((*base_id, quad.dest.w, quad.dest.h));
+        out.push(SpriteDraw {
+            size: Some((w as f32, h as f32)),
+            ..SpriteDraw::new(id, quad.dest.x as f32, quad.dest.y as f32).with_alpha(quad.alpha)
+        });
+    }
+}
+
+/// 叠加层的按钮四态换图（与 `SceneState::button_draw` 同一判据链）。
+fn overlay_button_draw(
+    scene: &LoadedScene,
+    buttons: &RatButtonManager,
+    quad: &SceneQuad,
+) -> Option<(TextureId, u32, u32)> {
+    let obj = scene.rat.objects().get(quad.source_object)?;
+    if obj.button_id < 0 {
+        return None;
+    }
+    let suffix = buttons.visual_for(obj.button_id).suffix()?;
+    let base_name = scene.object_texture_name(quad.source_object)?;
+    let (id, vw, vh) = scene.variant(base_name, suffix)?;
+    let base_size = scene.table.size_of(base_name)?;
+    let (w, h) = scaled_variant_size(base_size, (vw, vh), (quad.dest.w, quad.dest.h));
+    Some((id, w, h))
+}
+
+/// 给按钮管理器设置「容器里到底有哪几张变体」（`%sf/%sl/%sb`）。
+///
+/// 与 `SceneState::new` 里那段是**同一条规则**（那一步决定 `visual_for`
+/// 会不会退化成常态），但底部栏是单独加载的场景，它自己的管理器也要设一次。
+fn apply_visual_availability(scene: &LoadedScene, mgr: &mut RatButtonManager) {
+    for (idx, obj) in scene.rat.objects().iter().enumerate() {
+        if obj.button_id < 1 {
+            continue;
+        }
+        let Some(base) = scene.object_texture_name(idx) else {
+            continue;
+        };
+        mgr.set_available_visuals(
+            obj.button_id,
+            VisualAvailability {
+                focus: scene.variant(base, 'f').is_some(),
+                lock: scene.variant(base, 'l').is_some(),
+                block: scene.variant(base, 'b').is_some(),
+            },
+        );
+    }
+}
+
+/// 读一张贴图并上传，返回 `(句柄, 原始尺寸)`；读不到 / 解不开返回 `None`。
+///
+/// 「读不到」是**正常路径**（mod 少表 / 容器不全），调用方必须降级而不是 panic。
+fn load_texture(name: &str, renderer: &mut Renderer) -> Option<(TextureId, (u32, u32))> {
+    let assets = match crate::assets_source::Assets::open_default() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("  资源入口不可用，读不到 {name}：{e}");
+            return None;
+        }
+    };
+    let bytes = match assets.read_path(name) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("  容器里读不到 {name}：{e}");
+            return None;
+        }
+    };
+    let header = match fmt_image::Header::parse(&bytes) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("  {name} 头解析失败：{e}");
+            return None;
+        }
+    };
+    let surface = match fmt_image::Surface::decode(&bytes) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("  {name} 像素解码失败：{e}");
+            return None;
+        }
+    };
+    Some((renderer.upload(&surface), (header.width, header.height)))
+}
+
+/// 系统字库（`Font.tbl` 记录的「黑体」）。没有就返回 `None`（静默降级）。
+///
+/// 单独成一个函数是为了让「打不开」这件事在一处打印 —— 而不是每个调用点
+/// 各写一遍 `find_heiti().and_then(...)`。
+fn open_system_font() -> Option<fmt_font::SystemFont> {
+    let path = fmt_font::font::find_heiti()?;
+    match fmt_font::SystemFont::load(&path, fmt_font::BODY_CELL_HEIGHT) {
+        Ok(f) => Some(f),
+        Err(e) => {
+            eprintln!("  系统字库 {} 打不开（槽位文字降级为空）：{e}", path.display());
+            None
+        }
+    }
+}
+
+/// `fmt-font` 的 `Canvas` 是**预乘 alpha**，`rt-gfx` 的合成是直通 alpha。
+///
+/// 与 `adv/mod.rs` 的 `unpremultiply` 是同一条换算。抄一份而不是跨模式引用：
+/// 那是 `adv` 的私有函数，而本文件属于 `title`（`docs/14` §2 的职责边界）。
+fn unpremultiply_alpha(mut pixels: Vec<u8>) -> Vec<u8> {
+    for px in pixels.chunks_exact_mut(4) {
+        let a = px[3];
+        if a == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+        } else if a != 255 {
+            for c in &mut px[..3] {
+                *c = ((u32::from(*c) * 255) / u32::from(a)).min(255) as u8;
+            }
+        }
+    }
+    pixels
+}
+
+/// 把一张图**等比居中**放进 640×480，返回 `(x, y, w, h)`。
+///
+/// 放大看图的原版矩形在 `docs/97` §4.1 的 `[3]`/`[17]` 里没有实测值，
+/// 所以这里采用最保守的规则：等比缩放 + 居中。**不拉伸**：
+/// 拉伸会让 CG 变形，而那看起来像「资源解错了」。
+fn fit_centered(size: (u32, u32)) -> (f32, f32, f32, f32) {
+    let (sw, sh) = (size.0 as f32, size.1 as f32);
+    let (dw, dh) = (SCREEN_WIDTH as f32, SCREEN_HEIGHT as f32);
+    if sw <= 0.0 || sh <= 0.0 {
+        return (0.0, 0.0, dw, dh);
+    }
+    let scale = (dw / sw).min(dh / sh);
+    let w = (sw * scale).round().max(1.0);
+    let h = (sh * scale).round().max(1.0);
+    ((dw - w) / 2.0, (dh - h) / 2.0, w, h)
 }
