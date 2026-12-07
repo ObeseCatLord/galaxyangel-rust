@@ -434,7 +434,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         // 冲突本身由 `doc_cross_validation` 报出来，不藏。
         evidence: Evidence::MachineCode {
             doc: "39-Iks基础层核对.md",
-            line: 1103,
+            line: 1104,
             addr: "0x004048A0",
         },
     },
@@ -443,7 +443,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         what: "滚动增量非零 → InputEvent::Wheel{delta}",
         evidence: Evidence::MachineCode {
             doc: "39-Iks基础层核对.md",
-            line: 1103,
+            line: 1104,
             addr: "0x004048A0",
         },
     },
@@ -1566,7 +1566,7 @@ pub struct DocConflict {
 /// 已知的文档间冲突。
 pub const DOC_CONFLICTS: &[DocConflict] = &[DocConflict {
     topic: "原版是否消费鼠标滚轮",
-    supports: ("39-Iks基础层核对.md", 1103, "0x004048A0"),
+    supports: ("39-Iks基础层核对.md", 1104, "0x004048A0"),
     contradicts: ("31-输入映射.md", 181, "不认"),
     resolution: "代码站在 docs/39 一边（window.rs:1104 → Wheel）。docs/39 §8.1 明确说 docs/31 关于滚轮的说法是「双重错误」，并给出真函数 0x004048A0 与 vtable +0x4C。docs/31:181 没有更正，属于**残留错误**，应报告给文档作者；本次不改 docs/。",
 }];
