@@ -345,6 +345,8 @@ pub struct ChannelSet {
     lib_dir: std::path::PathBuf,
     /// 当前 BGM（`None` = 没在放）。
     bgm: Option<VoiceChannel>,
+    /// 当前正在播放的 BGM 编号（用于同号 `\Bgm` 去重）。
+    current_bgm_id: Option<u32>,
     /// 当前语音。
     voice: Option<VoiceChannel>,
     /// **固定的 7 个音效槽**（下标 0..7 对应原版槽号 1..7）。
@@ -449,6 +451,7 @@ impl ChannelSet {
             table,
             lib_dir: fmt_hub::data_dir(),
             bgm: None,
+            current_bgm_id: None,
             voice: None,
             // `[None; 7]` 要求 `Option<VoiceChannel>: Copy`，`VoiceChannel` 不是。
             // 用 `std::array::from_fn` 逐个生成，语义一样且不要求 `Copy`。
@@ -564,6 +567,23 @@ impl ChannelSet {
     ///
     /// 最多阻塞 `46 (缓冲) + 100 (淡出) + 200 (设备排空) ≈ 350 ms`，
     /// 脚本驱动是一屏一屏推进的，这个量级不会被感知。
+    /// 构造 BGM 播放请求（`fade_out_x10 == Some(0)` 时不循环）。
+    fn build_bgm_request(
+        &self,
+        file: &str,
+        fade_in_ms: u32,
+        fade_out_x10: Option<i64>,
+    ) -> PlayRequest {
+        PlayRequest {
+            key: AssetKey::path(file),
+            gain: self.gains.bgm,
+            fade_in_ms,
+            looping: fade_out_x10 != Some(0),
+            max_secs: None,
+            fade_out_ms: super::STOP_FADE_OUT_MS,
+        }
+    }
+
     /// 播 BGM，并显式指定淡入/淡出时长（**这是 `\Bgm` 的正确入口**）。
     ///
     /// # 两个参数的来源
@@ -571,31 +591,28 @@ impl ChannelSet {
     /// `\Bgm(a,b,c,d,e)` 的第 4/5 参，单位是**浮点秒**，`rt-vm` 已按 0.1 秒
     /// 转成整数（[`rt_vm::Action::PlayBgm::fade_in_x10`]）。
     ///
-    /// # 为什么第 5 参（淡出）暂时不用
+    /// # 同号去重与 `fade_out == 0`
     ///
-    /// 淡出需要「到时间点再开始降音量」的调度，而 [`PlayRequest`] 目前只支持
-    /// 一个 `fade_out_ms`（用于**停止时**的收尾，`STOP_FADE_OUT_MS`）。
-    /// 把 `\Bgm` 的淡出塞进那个字段会导致「BGM 播完就自动淡出」——
-    /// 那是**另一个语义**，会把长 BGM 提前切掉。
-    ///
-    /// 所以这里只用淡入，淡出**记下来但不用**，等 `PlayRequest` 支持
-    /// 「定时淡出」再接。见本函数参数的 `_fade_out_x10`。
-    ///
-    /// # 依据
-    ///
-    /// `docs/60-伪C复查.md` §三 H5（机器码证实引擎真的读这两个参数）：
-    /// `0x41F7F9` / `0x41F84C` 两次 `call 0x41F350`，而 `0x41F350` 内部
-    /// `0x41F35F call 0x495948` = **atof**（浮点解析）。
-    pub fn play_bgm_with_fade(&mut self, id: u32, fade_in_x10: Option<i64>, _fade_out_x10: Option<i64>) {
+    /// * 同号 `\Bgm` 且当前曲目仍在播放时直接返回，不打断重起（`sub_41F8C8` `*(this+940) == arg1`）。
+    /// * `fade_out_x10 == Some(0)` 时 `looping = false`（`v13 == 0.0`）。
+    pub fn play_bgm_with_fade(
+        &mut self,
+        id: u32,
+        fade_in_x10: Option<i64>,
+        fade_out_x10: Option<i64>,
+    ) {
+        if self.current_bgm_id == Some(id)
+            && self.bgm.as_ref().is_some_and(|ch| !ch.is_finished())
+        {
+            return;
+        }
         // 0.1 秒单位 → 毫秒。负数或离谱值一律当 0（不淡入），
         // 不钳到某个「看起来合理」的上限 —— 那会掩盖解析错误。
-        self.pending_bgm_fade_in_ms = match fade_in_x10 {
+        let fade_in_ms = match fade_in_x10 {
             Some(x) if x > 0 && x <= 600 => (x * 100) as u32, // ≤ 60 秒
             _ => 0,
         };
-        self.play_bgm(id);
-        // `play_bgm` 会读这个字段；读完清零，避免泄漏到下一次播 BGM。
-        self.pending_bgm_fade_in_ms = 0;
+        self.play_bgm_inner(id, fade_in_ms, fade_out_x10);
     }
 
     /// 播 BGM（不带淡入参数；淡入取 [`Self::pending_bgm_fade_in_ms`]）。
@@ -603,30 +620,26 @@ impl ChannelSet {
     /// 外部代码应优先用 [`Self::play_bgm_with_fade`] —— 它带 `\Bgm` 的真实参数。
     /// 本函数保留给测试和「没有 fade 信息」的调用点。
     pub fn play_bgm(&mut self, id: u32) {
+        let fade_in_ms = std::mem::take(&mut self.pending_bgm_fade_in_ms);
+        self.play_bgm_inner(id, fade_in_ms, None);
+    }
+
+    fn play_bgm_inner(&mut self, id: u32, fade_in_ms: u32, fade_out_x10: Option<i64>) {
+        if self.current_bgm_id == Some(id)
+            && self.bgm.as_ref().is_some_and(|ch| !ch.is_finished())
+        {
+            return;
+        }
         match self.table.resolve_bgm(id) {
             AdvSound::StopBgm => self.stop_bgm(),
             AdvSound::Bgm { file } => {
-                let req = PlayRequest {
-                    key: AssetKey::path(&file),
-                    gain: self.gains.bgm,
-                    // **未确认**：ADV BGM 的淡入时长。
-                    //
-                    // `sub_41D860` 调 `sub_403420(*(this+1), 1u, 0, v4)`，
-                    // 第 4 参 `v4` 被透传成 `PlayWave` 的淡入时长
-                    // （`docs/38` §4.6）—— 但 `v4` 的**取值文档里没有**，
-                    // 只知它来自脚本参数，可能就是我们丢弃的 `\Bgm` 第 4/5 参
-                    // （那两个浮点时间，实测 `2.0` / `3.0` / `1.5`）。
-                    //
-                    fade_in_ms: self.pending_bgm_fade_in_ms,
-                    looping: true, // `sub_403420(..., 1u, ...)` 第 2 参 = 循环
-                    max_secs: None,
-                    fade_out_ms: super::STOP_FADE_OUT_MS,
-                };
+                let req = self.build_bgm_request(&file, fade_in_ms, fade_out_x10);
                 let label = format!("BGM {file}");
                 // 先收旧的（若有），保证单槽语义。
                 self.reap_stopped_bgm();
                 if let Some(ch) = self.spawn(req, label, AudioChannel::Bgm) {
                     self.bgm = Some(ch);
+                    self.current_bgm_id = Some(id);
                 }
             }
             AdvSound::Missing { section, id } => {
@@ -640,6 +653,7 @@ impl ChannelSet {
     /// 停 BGM（`\Bgm(0,...)`）。
     pub fn stop_bgm(&mut self) {
         self.bgm_stops += 1;
+        self.current_bgm_id = None;
         if let Some(ch) = self.bgm.take() {
             match ch.stop() {
                 Ok(r) => {
@@ -727,6 +741,17 @@ impl ChannelSet {
             }
             AdvSound::Bgm { .. } | AdvSound::StopBgm => {}
         }
+    }
+
+    /// 清空指定 1-based 音效槽（`gate == 0` 时只停旧声不播新声，`sub_41FD10`）。
+    pub fn clear_se_slot(&mut self, slot: u8) {
+        if !(1..=MAX_SE_CHANNELS_U8).contains(&slot) {
+            self.se_slot_out_of_range += 1;
+            return;
+        }
+        let idx = usize::from(slot - 1);
+        self.reap_finished_se();
+        self.stop_se_slot(idx);
     }
 
     /// 停掉第 `idx`（0-based）个音效槽。空槽什么也不做。
@@ -858,28 +883,31 @@ impl ChannelSet {
         }
     }
 
-    /// 若 BGM 线程已经自己结束，把它收掉。
-    ///
-    /// # 为什么通常什么都不做
-    ///
-    /// ADV 的 BGM 是**循环**的（`sub_403420(..., 1u, ...)`），正常情况下
-    /// 永远不会自己结束。这个函数只在「设备打不开 / 解码失败导致线程
-    /// 提前退出」时才有活干 —— 那种情况下槽位是死的，必须收掉，
-    /// 否则下一次换曲会留下一个永远不响的 `Some(ch)`。
+    /// 若 BGM 线程仍在运行，先停掉；若已自己结束，也必须取走句柄并记录收尾报告。
     fn reap_stopped_bgm(&mut self) {
-        let Some(ch) = self.bgm.as_mut() else {
+        self.current_bgm_id = None;
+        let Some(old) = self.bgm.take() else {
             return;
         };
-        if !ch.is_finished() {
-            // 关键：先把旧的停掉（含 100ms 淡出），否则会有两首同时响。
-            let old = self.bgm.take().expect("刚判过 Some");
-            match old.stop() {
-                Ok(r) => {
-                    self.finished += 1;
-                    self.frames_total.fetch_add(r.frames, Ordering::Relaxed);
-                    self.reports.push(("BGM(换曲)".to_owned(), r));
-                }
-                Err(e) => self.failures.push(format!("换曲停旧 BGM: {e}")),
+        let was_finished = old.is_finished();
+        match old.stop() {
+            Ok(r) => {
+                self.finished += 1;
+                self.frames_total.fetch_add(r.frames, Ordering::Relaxed);
+                let label = if was_finished {
+                    "BGM(自然结束)"
+                } else {
+                    "BGM(换曲)"
+                };
+                self.reports.push((label.to_owned(), r));
+            }
+            Err(e) => {
+                let prefix = if was_finished {
+                    "收尾已结束 BGM"
+                } else {
+                    "换曲停旧 BGM"
+                };
+                self.failures.push(format!("{prefix}: {e}"));
             }
         }
     }
@@ -901,9 +929,12 @@ impl ChannelSet {
         if let Some(ch) = &self.bgm {
             ch.request_stop();
         }
-        self.reap_finished_se();
+        for idx in 0..MAX_SE_CHANNELS {
+            self.stop_se_slot(idx);
+        }
         self.stop_voice();
         self.stop_bgm();
+        self.current_bgm_id = None;
     }
 
     /// 有没有还在响的声音。
@@ -1855,5 +1886,148 @@ mod tests {
             total_passes >= 2,
             "循环应进入第二遍，实际 passes = {total_passes}"
         );
+    }
+
+    impl VoiceChannel {
+        fn dummy_for_test(label: &str, finish_immediately: bool) -> Self {
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_for_thread = Arc::clone(&stop);
+            let handle = std::thread::spawn(move || -> Result<PlayReport, String> {
+                if !finish_immediately {
+                    while !stop_for_thread.load(Ordering::Relaxed) {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                }
+                Ok(PlayReport {
+                    sample_rate: 44100,
+                    fact_frames: None,
+                    block_count: 1,
+                    buffers: 0,
+                    bytes: 0,
+                    frames: 0,
+                    passes: 1,
+                    wall_secs: 0.0,
+                    pool_bytes: 0,
+                    mem: super::super::meter::MemSample::default(),
+                    call_report: None,
+                })
+            });
+            Self {
+                stop,
+                handle: Some(handle),
+                label: label.to_owned(),
+            }
+        }
+    }
+
+    impl ChannelSet {
+        fn dummy_empty_for_test() -> Self {
+            Self {
+                table: SoundTable {
+                    bgm: std::collections::HashMap::new(),
+                    se: std::collections::HashMap::new(),
+                },
+                lib_dir: std::path::PathBuf::new(),
+                bgm: None,
+                current_bgm_id: None,
+                voice: None,
+                se: std::array::from_fn(|_| None),
+                pending_bgm_fade_in_ms: 0,
+                gains: Gains::DEFAULT,
+                started: 0,
+                finished: 0,
+                reports: Vec::new(),
+                failures: Vec::new(),
+                bgm_stops: 0,
+                se_slot_out_of_range: 0,
+                se_state_chg_count: 0,
+                missing: std::collections::BTreeMap::new(),
+                frames_total: Arc::new(AtomicU64::new(0)),
+            }
+        }
+    }
+
+    #[test]
+    fn reap_stopped_bgm_clears_finished_channel_and_records_report() {
+        let mut set = ChannelSet::dummy_empty_for_test();
+        let ch = VoiceChannel::dummy_for_test("BGM dead.wav", true);
+        while !ch.is_finished() {
+            std::thread::yield_now();
+        }
+        set.bgm = Some(ch);
+        set.current_bgm_id = Some(35);
+
+        set.reap_stopped_bgm();
+
+        assert!(set.bgm.is_none(), "已结束的 BGM 句柄必须被清掉");
+        assert_eq!(set.current_bgm_id, None, "current_bgm_id 必须被清掉");
+        assert_eq!(set.reports.len(), 1, "已结束的 BGM 必须记一条收尾报告");
+        assert_eq!(set.reports[0].0, "BGM(自然结束)");
+        assert_eq!(set.counts().1, 1);
+    }
+
+    #[test]
+    fn shutdown_clears_bgm_and_stops_playing() {
+        let mut set = ChannelSet::dummy_empty_for_test();
+        set.bgm = Some(VoiceChannel::dummy_for_test("BGM alive.wav", false));
+        set.current_bgm_id = Some(35);
+        set.voice = Some(VoiceChannel::dummy_for_test("VOICE test.wav", false));
+        set.se[0] = Some(VoiceChannel::dummy_for_test("SE[1] test.wav", false));
+        assert!(set.is_playing());
+
+        set.shutdown();
+
+        assert!(set.bgm.is_none(), "shutdown 后 bgm 必须为 None");
+        assert!(set.voice.is_none(), "shutdown 后 voice 必须为 None");
+        assert_eq!(set.current_bgm_id, None);
+        assert!(!set.is_playing(), "shutdown 后不应再有任何正在播放的通道");
+        assert_eq!(set.reports.len(), 3);
+    }
+
+    #[test]
+    fn repeated_identical_bgm_request_is_a_noop() {
+        let mut set = ChannelSet::dummy_empty_for_test();
+        set.table.bgm.insert(35, "BGM_A16.wav".to_owned());
+        set.bgm = Some(VoiceChannel::dummy_for_test("BGM BGM_A16.wav", false));
+        set.current_bgm_id = Some(35);
+
+        set.play_bgm_with_fade(35, Some(15), Some(20));
+
+        assert_eq!(set.reports.len(), 0, "同号重发不该触发换曲收尾报告");
+        assert_eq!(set.bgm_label(), Some("BGM BGM_A16.wav"));
+        assert_eq!(set.current_bgm_id, Some(35));
+        assert_eq!(set.counts().0, 0, "同号重发不该重新 spawn 线程");
+        set.shutdown();
+    }
+
+    #[test]
+    fn bgm_arg4_zero_means_non_looping() {
+        let set = ChannelSet::dummy_empty_for_test();
+        let non_loop = set.build_bgm_request("BGM_A16.wav", 0, Some(0));
+        assert!(!non_loop.looping, "fade_out_x10 == Some(0) 时必须不循环");
+
+        let with_fade = set.build_bgm_request("BGM_A16.wav", 1500, Some(20));
+        assert!(with_fade.looping, "fade_out_x10 > 0 时应循环");
+        assert_eq!(with_fade.fade_in_ms, 1500);
+
+        let default_loop = set.build_bgm_request("BGM_A16.wav", 0, None);
+        assert!(default_loop.looping, "fade_out_x10 == None 时应循环");
+    }
+
+    #[test]
+    fn clear_se_slot_stops_slot_and_skips_out_of_range() {
+        let mut set = ChannelSet::dummy_empty_for_test();
+        set.se[0] = Some(VoiceChannel::dummy_for_test("SE[1] ses_0003.wav", false));
+        assert_eq!(set.se_slot_label(1), Some("SE[1] ses_0003.wav"));
+
+        set.clear_se_slot(1);
+        assert_eq!(set.se_slot_label(1), None);
+        assert_eq!(set.se_slots_busy(), 0);
+        assert_eq!(set.reports.len(), 1);
+        assert_eq!(set.counts().0, 0);
+
+        set.clear_se_slot(0);
+        set.clear_se_slot(8);
+        assert_eq!(set.se_slot_out_of_range, 2);
     }
 }

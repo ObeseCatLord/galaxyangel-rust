@@ -654,6 +654,10 @@ pub struct AdvDriver {
     deferred: Option<Advance>,
     /// 待注入到下一句对白行首的 `\c(n)`（由 `\FontColor(n)` 设置，匹配 `sub_41F650`）。
     pending_font_color: Option<u8>,
+    /// 状态 14 门控：当前正停在选择支等待 `choose()` 提交，期间 `advance()` 幂等返回 `Choices`。
+    awaiting_choice: bool,
+    /// `\Exit(5)` 延迟章节跳转标志：不打断当前块内后续指令，待 `Action::Finished` 时再跳往 `w101`。
+    pending_chapter_jump: bool,
     /// 剧本表 `id.tbl`（`IDSxxxx` → `.scn` 文件名）。
     ///
     /// `None` = 表没读到（容器缺 `id.tbl`、或名字表不在）。这时跨文件跳转
@@ -758,6 +762,8 @@ impl AdvDriver {
             pending_movie: None,
             deferred: None,
             pending_font_color: None,
+            awaiting_choice: false,
+            pending_chapter_jump: false,
             scenario,
             assets,
             script_name: String::new(),
@@ -836,6 +842,8 @@ impl AdvDriver {
     #[allow(dead_code, reason = "命令行目前只从第一个场景开始")]
     pub fn start(&mut self, scene_id: &str) -> rt_vm::Result<()> {
         self.vm.start(scene_id)?;
+        self.awaiting_choice = false;
+        self.pending_chapter_jump = false;
         self.state.block_open = self.vm.current_scene().and_then(parse_block_no);
         Ok(())
     }
@@ -843,6 +851,8 @@ impl AdvDriver {
     /// 从头开始（第一个场景）。
     pub fn start_first(&mut self) -> rt_vm::Result<()> {
         self.vm.start_first()?;
+        self.awaiting_choice = false;
+        self.pending_chapter_jump = false;
         self.state.block_open = self.vm.current_scene().and_then(parse_block_no);
         Ok(())
     }
@@ -953,6 +963,7 @@ impl AdvDriver {
         }
         self.vm.choose(index, n);
         self.state.choices.clear();
+        self.awaiting_choice = false;
         Ok(())
     }
 
@@ -1028,6 +1039,9 @@ impl AdvDriver {
         if self.state.finished {
             return Ok(Advance::End);
         }
+        if self.awaiting_choice {
+            return Ok(Advance::Choices(self.state.choices.clone()));
+        }
         loop {
             let conds_false_before = self.vm.stats().conds_false;
             let action = match self.vm.step() {
@@ -1088,6 +1102,7 @@ impl AdvDriver {
                 Action::Choice { options } => {
                     self.state.choices = options.iter().map(|s| self.decode(s)).collect();
                     self.state.waiting = true;
+                    self.awaiting_choice = true;
                     return Ok(Advance::Choices(self.state.choices.clone()));
                 }
                 Action::ShowFace { id, slots } => {
@@ -1199,11 +1214,19 @@ impl AdvDriver {
                     // `exit_does_not_swallow_the_dialogue_after_it` /
                     // `exit_5_does_not_swallow_the_ending_scene` 钉住）。
                     if n == 5 {
-                        self.jump_to_next_chapter();
+                        self.pending_chapter_jump = true;
                     }
                     // 不 return：继续取指，脚本照常往下走。
                 }
                 Action::Finished => {
+                    if self.pending_chapter_jump {
+                        self.pending_chapter_jump = false;
+                        self.jump_to_next_chapter();
+                        if !self.state.finished {
+                            continue;
+                        }
+                        return Ok(Advance::End);
+                    }
                     self.state.finished = true;
                     self.state.waiting = false;
                     return Ok(Advance::End);
@@ -1239,9 +1262,13 @@ impl AdvDriver {
                     // 而「静音时它也涨」是既有行为，不能因为接了音频就变。
                     self.side_effects += 1;
                 }
-                Action::PlaySe { slot, id } => {
+                Action::PlaySe { slot, id, gate } => {
                     if let Some(ch) = self.audio_mut() {
-                        ch.play_se(slot, id);
+                        if gate != 0 {
+                            ch.play_se(slot, id);
+                        } else {
+                            ch.clear_se_slot(slot);
+                        }
                     }
                     self.side_effects += 1;
                 }
@@ -1824,6 +1851,7 @@ impl AdvDriver {
     /// 46 字节阈值（`layout::LINE_BYTES`），与块类型无关 —— `docs/72` §3
     /// 明确 `@1(` 和 `@0(` 的 `[adv+0xB14]` **都是 0x2E(46)**。
     fn layout_lines_with_cap(&self, raw: &[String], cap: usize) -> Vec<String> {
+        use std::fmt::Write;
         let mut out = Vec::new();
         for line in raw {
             let bytes = match scn_parser::text_to_bytes(line) {
@@ -1834,12 +1862,32 @@ impl AdvDriver {
                 }
             };
             let (text, _offsets) = gbk::decode_script_text(&bytes);
-            // 按原版 46 字节规则换行；结果可能超过 cap 行，只取前 cap 行（一屏）
-            for wrapped in layout::wrap_to_strings(&text, layout::LINE_BYTES) {
+            // 按原版 46 字节规则换行；保留 `\c(n)` 字色转义（含跨行延续），
+            // 让 `adv_text::body_lines` 能解析出真实的 `TextRun.color`。
+            let mut carry_color: u8 = 0;
+            for wrapped in layout::wrap(&text, layout::LINE_BYTES) {
                 if out.len() >= cap {
                     return out;
                 }
-                out.push(wrapped);
+                let mut s = String::new();
+                let mut cur_color: u8 = 0;
+                for (run_idx, run) in wrapped.runs.iter().enumerate() {
+                    if run.text.is_empty() {
+                        continue;
+                    }
+                    let effective_color = if run_idx == 0 && run.color == 0 && carry_color != 0 {
+                        carry_color
+                    } else {
+                        run.color
+                    };
+                    if effective_color != cur_color {
+                        let _ = write!(s, "\\c({effective_color})");
+                        cur_color = effective_color;
+                    }
+                    s.push_str(&run.text);
+                    carry_color = effective_color;
+                }
+                out.push(s);
             }
         }
         out
@@ -3911,5 +3959,103 @@ mod playability_e2e_tests {
         d.start_first().expect("应能启动");
         d.advance().expect("推进");
         assert_eq!(d.state().time_minutes, Some(12 * 60 + 30 + 45));
+    }
+
+    #[test]
+    fn advance_with_a_pending_choice_is_idempotent() {
+        let src = concat!(
+            "IDS0001:{\r\n",
+            "@(ss\r\n",
+            "\\SelStart(0)\r\n",
+            "选项甲\r\n",
+            "选项乙\r\n",
+            "@)ss\r\n",
+            "[\r\n",
+            "flg0000 == 1\r\n",
+            "]{\r\n",
+            "w010 = 1\r\n",
+            "}\r\n",
+            "@1(\r\n后续对白\r\n@@)\r\n",
+            "}/\r\n",
+        );
+        let script = scn_parser::parse(src).expect("应能解析");
+        let mut d = AdvDriver::new(script);
+        d.start_first().expect("应能启动");
+
+        let a1 = d.advance().expect("应停在选择支");
+        assert!(matches!(a1, Advance::Choices(ref v) if v.len() == 2));
+
+        let side_effects_before = d.side_effects;
+        for _ in 0..3 {
+            let repeated = d.advance().expect("等待选择期间 advance 应幂等");
+            assert!(matches!(repeated, Advance::Choices(ref v) if v.len() == 2));
+        }
+        assert_eq!(d.side_effects, side_effects_before, "不能越过选择支继续执行");
+        assert_eq!(d.var("flg0000"), 0);
+        assert_eq!(d.var("w010"), 0);
+
+        d.choose(0).expect("选择第一项");
+        let a2 = d.advance().expect("选完后应继续推进到对白");
+        assert!(matches!(a2, Advance::NextLine));
+        assert_eq!(d.var("flg0000"), 1);
+        assert_eq!(d.var("w010"), 1);
+    }
+
+    #[test]
+    fn exit_5_does_not_swallow_trailing_block_content() {
+        let src = concat!(
+            "IDS0001:{\r\n",
+            "w101 = 0102\r\n",
+            "\\Exit(5)\r\n",
+            "@1(\r\nENDING_LINE\r\n@@)\r\n",
+            "}/\r\n",
+        );
+        let script = scn_parser::parse(src).expect("应能解析");
+        let mut d = AdvDriver::new(script);
+        d.start_first().expect("应能启动");
+
+        let mut seen = Vec::new();
+        for _ in 0..8 {
+            match d.advance().expect("推进不应出错") {
+                Advance::NextLine => {
+                    seen.push(d.state().lines.clone());
+                    if seen.len() > 3 {
+                        break;
+                    }
+                }
+                Advance::Exit { .. } => {}
+                Advance::End => break,
+                _ => {}
+            }
+        }
+        assert!(
+            seen.iter().flatten().any(|l| l.contains("ENDING_LINE")),
+            "\\Exit(5) 之后同块内的片尾台词必须继续播放，不能被 mid-block 章节跳转吞掉: {seen:?}"
+        );
+    }
+
+    #[test]
+    fn inline_c_color_survives_layout_wrapping() {
+        let long_colored = format!("\\c(3){}普通", "红".repeat(25));
+        let src = format!("IDS0001:{{\r\n@1(\r\n{long_colored}\r\n@@)\r\n}}/\r\n");
+        let script = scn_parser::parse(&src).expect("应能解析");
+        let mut d = AdvDriver::new(script);
+        d.start_first().expect("应能启动");
+        assert!(matches!(d.advance().expect("应能推进"), Advance::NextLine));
+        assert!(
+            d.state().lines.len() >= 2,
+            "超过 46 字节应换行，got {:?}",
+            d.state().lines
+        );
+        assert!(
+            d.state().lines[0].starts_with("\\c(3)"),
+            "首行应保留 \\c(3)，got {:?}",
+            d.state().lines
+        );
+        assert!(
+            d.state().lines[1].starts_with("\\c(3)"),
+            "折行后的第二行也应继承 \\c(3)，got {:?}",
+            d.state().lines
+        );
     }
 }

@@ -788,7 +788,7 @@ fn face_bgm_se_voice_map_to_their_real_argument_indices() {
         "BGM 编号取第 2 个实参（020 → BGM_A20.wav）"
     );
     assert!(
-        matches!(vm.step().unwrap(), Action::PlaySe { slot: 0, id: 12 }),
+        matches!(vm.step().unwrap(), Action::PlaySe { slot: 0, id: 12, gate: 0 }),
         "SE 编号取第 4 个实参；槽号取第 1 个实参（这里是 0，即原版会整体跳过的无效槽）"
     );
     match vm.step().unwrap() {
@@ -1661,4 +1661,94 @@ fn dedicated_actions_for_real_commands() {
         ]
     );
     assert_eq!(vm.stats().others, 0);
+}
+
+#[test]
+fn randjump_flag_and_label_agree() {
+    let src = concat!(
+        "IDS0001:{\r\n",
+        "\\RandJump(R00001,flg0000,3)\r\n",
+        ":R00001\r\n",
+        "w020 = 1\r\n",
+        ">END\r\n",
+        ":R00002\r\n",
+        "w020 = 2\r\n",
+        ">END\r\n",
+        ":R00003\r\n",
+        "w020 = 3\r\n",
+        ">END\r\n",
+        ":END\r\n",
+        "}/\r\n",
+    );
+    for seed in 1u64..=64 {
+        let mut vm = vm_of(src);
+        vm.set_rng_seed(seed);
+        vm.start("IDS0001").unwrap();
+        let acts = vm.run();
+        assert!(matches!(acts.last(), Some(Action::Finished)));
+
+        let set_flags: Vec<usize> = (0..3)
+            .filter(|&k| vm.var(&format!("flg{k:04}")) == 1)
+            .collect();
+        assert_eq!(set_flags.len(), 1, "seed={seed}: exactly one flag must be set");
+        let k = set_flags[0];
+        assert_eq!(
+            vm.var("w020") as usize,
+            k + 1,
+            "seed={seed}: branch taken (w020) must agree with flagged index k+1"
+        );
+    }
+
+    // Exhausted branch: all flags already set -> must stay in 1..=3 (never count+1).
+    for seed in 1u64..=32 {
+        let mut vm = vm_of(src);
+        vm.set_rng_seed(seed);
+        vm.set_var("flg0000", 1);
+        vm.set_var("flg0001", 1);
+        vm.set_var("flg0002", 1);
+        vm.start("IDS0001").unwrap();
+        let acts = vm.run();
+        assert!(matches!(acts.last(), Some(Action::Finished)));
+        let w = vm.var("w020");
+        assert!(
+            (1..=3).contains(&w),
+            "seed={seed}: exhausted branch must jump to 1..=3, got {w}"
+        );
+    }
+}
+
+#[test]
+fn se_gate_arg2_defaults_to_1_and_parses_0() {
+    let mut vm = vm_of(
+        "IDS0001:{\r\n\
+         \\Se(1,0,0,900)\r\n\
+         \\Se(2,0,3,901)\r\n\
+         \\Se(3,0)\r\n\
+         }/\r\n",
+    );
+    vm.start("IDS0001").unwrap();
+    assert_eq!(
+        vm.step().unwrap(),
+        Action::PlaySe {
+            slot: 1,
+            id: 900,
+            gate: 0
+        }
+    );
+    assert_eq!(
+        vm.step().unwrap(),
+        Action::PlaySe {
+            slot: 2,
+            id: 901,
+            gate: 3
+        }
+    );
+    assert_eq!(
+        vm.step().unwrap(),
+        Action::PlaySe {
+            slot: 3,
+            id: 0,
+            gate: 1
+        }
+    );
 }

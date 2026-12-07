@@ -267,6 +267,18 @@ where
     run_for_channel(sink, source, opts, None)
 }
 
+/// 合成运行期通道音量/静音与请求自带的通道增益（`Gains` / `--gain`）。
+///
+/// 当 `channel` 为 `Some(ch)` 时，将 `GAS1` 运行期振幅（含静音 `0.0`）与
+/// `gain_to_amplitude(gain)` 相乘，使 `CONFIG` 音量/静音与每通道 `Gains` 同时生效。
+pub fn effective_amplitude(channel: Option<super::AudioChannel>, gain: i32) -> f32 {
+    let base = gain::gain_to_amplitude(gain);
+    match channel {
+        Some(ch) => super::runtime_amplitude(ch) * base,
+        None => base,
+    }
+}
+
 /// 同 [`run`]，当 `channel` 为 `Some` 时每个缓冲都会实时读取全局运行期音量与静音状态。
 pub fn run_for_channel<S, C>(
     sink: &mut S,
@@ -361,10 +373,7 @@ where
             }
         }
 
-        let gain_amp = match channel {
-            Some(ch) => super::runtime_amplitude(ch),
-            None => gain::gain_to_amplitude(opts.gain),
-        };
+        let gain_amp = effective_amplitude(channel, opts.gain);
 
         // 借一个固定大小的缓冲。它的大小由设备决定（= [`BUFFER_BYTES`]），
         // 引擎没有任何途径让它变大 —— 内存上界在这里被钉死。
@@ -979,5 +988,86 @@ mod tests {
         };
         assert_eq!(s.duration_secs(0), 0.0);
         assert!((s.duration_secs(50) - 2.0).abs() < 1e-9);
+    }
+
+    /// `apply_gas_settings` 的衰减与静音必须与 `opts.gain`（`Gains`）共同作用于 ADV 通道。
+    #[test]
+    fn config_volume_reaches_adv_channel() {
+        use super::super::{apply_gas_settings, AudioChannel, TEST_AUDIO_LOCK};
+
+        let _guard = TEST_AUDIO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        struct RestoreGuard;
+        impl Drop for RestoreGuard {
+            fn drop(&mut self) {
+                apply_gas_settings(&fmt_save::GasSettings::default());
+            }
+        }
+        let _restore = RestoreGuard;
+
+        // ① 满音量 GAS1 + opts.gain = 700（Gains::DEFAULT.bgm）：opts.gain 必须生效。
+        apply_gas_settings(&fmt_save::GasSettings {
+            volume_a: 0,
+            volume_b: 0,
+            volume_c: 0,
+            unknown_18: 0,
+            unknown_20: 0,
+            unknown_28: 0,
+            ..fmt_save::GasSettings::default()
+        });
+        let bgm_default_amp = effective_amplitude(Some(AudioChannel::Bgm), gain::DEFAULT_BGM_GAIN);
+        assert!(
+            (bgm_default_amp - gain::gain_to_amplitude(gain::DEFAULT_BGM_GAIN)).abs() < 1e-6,
+            "GAS1=0 时应保留 opts.gain={} 的衰减，实际 {bgm_default_amp}",
+            gain::DEFAULT_BGM_GAIN
+        );
+
+        // ② GAS1 衰减必须叠加到 Bgm / Voice / Se 三个通道上。
+        apply_gas_settings(&fmt_save::GasSettings {
+            volume_a: 2000,
+            volume_b: 1500,
+            volume_c: 1200,
+            unknown_18: 0,
+            unknown_20: 0,
+            unknown_28: 0,
+            ..fmt_save::GasSettings::default()
+        });
+        let amp_bgm = effective_amplitude(Some(AudioChannel::Bgm), gain::DEFAULT_BGM_GAIN);
+        let expected_bgm =
+            gain::gain_to_amplitude(2000) * gain::gain_to_amplitude(gain::DEFAULT_BGM_GAIN);
+        assert!((amp_bgm - expected_bgm).abs() < 1e-6);
+        assert!(amp_bgm < bgm_default_amp, "CONFIG 衰减后振幅必须更小");
+
+        let amp_voice = effective_amplitude(Some(AudioChannel::Voice), gain::DEFAULT_VOICE_GAIN);
+        let expected_voice =
+            gain::gain_to_amplitude(1500) * gain::gain_to_amplitude(gain::DEFAULT_VOICE_GAIN);
+        assert!((amp_voice - expected_voice).abs() < 1e-6);
+
+        let amp_se = effective_amplitude(Some(AudioChannel::Se), gain::DEFAULT_SE_GAIN);
+        let expected_se =
+            gain::gain_to_amplitude(1200) * gain::gain_to_amplitude(gain::DEFAULT_SE_GAIN);
+        assert!((amp_se - expected_se).abs() < 1e-6);
+
+        // ③ 静音标志必须将各通道有效振幅压成 0.0，并在真实播放循环里输出全零样本。
+        apply_gas_settings(&fmt_save::GasSettings {
+            volume_a: 0,
+            volume_b: 0,
+            volume_c: 0,
+            unknown_18: 1,
+            unknown_20: 1,
+            unknown_28: 1,
+            ..fmt_save::GasSettings::default()
+        });
+        assert_eq!(effective_amplitude(Some(AudioChannel::Bgm), 0), 0.0);
+        assert_eq!(effective_amplitude(Some(AudioChannel::Voice), 0), 0.0);
+        assert_eq!(effective_amplitude(Some(AudioChannel::Se), 0), 0.0);
+
+        let mut sink = CountingSink::new(DEFAULT_BUFFER_COUNT, BUFFER_BYTES);
+        let mut src = SynthSource::new(2048, 44100, false);
+        let opts = PlayOptions {
+            gain: gain::DEFAULT_BGM_GAIN,
+            ..PlayOptions::default()
+        };
+        run_for_channel(&mut sink, &mut src, &opts, Some(AudioChannel::Bgm)).unwrap();
+        assert_eq!(sink.peak_over_all(), 0, "静音时 BGM 通道输出必须全零");
     }
 }

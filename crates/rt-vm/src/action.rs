@@ -142,12 +142,12 @@ pub enum Action {
         arg2: Option<i64>,
     },
 
-    /// 播放音效：`\Se(slot, a, b, id)`。
+    /// 播放音效：`\Se(slot, a, gate, id)`。
     ///
     /// 语义已由伪 C 钉死（`sub_41FD10` @ `0x41FD10`，见 `docs/50`）：
     /// - `arg1` = **槽号 1..7**，越界**整体跳过**（不是钳位）
+    /// - `arg3` (`gate` / `this[11840]`) = `0` 时仅清槽不播；非 0（缺省 `1`）才播
     /// - `arg4` = 音效号，引擎里是 **16 位 WORD**
-    /// - `arg2` / `arg3` 未确认
     ///
     /// 同一个槽内是「先停旧的、再放新的」—— 7 个槽就是 7 路并发声道，
     /// 每个槽独占一路，这是原版的并发模型。
@@ -156,6 +156,8 @@ pub enum Action {
         slot: u8,
         /// 音效号（取第 4 个实参）。
         id: u32,
+        /// 门控/音量档位（第 3 个实参 `args[2]`，缺省 `1`；`0` 表示仅清槽不播）。
+        gate: i32,
     },
 
     /// 音效状态切换：`\SeStateChg(slot)`。
@@ -665,7 +667,7 @@ impl fmt::Display for Action {
                 if *enabled { "播" } else { "查询/停" }
             ),
             Self::PlayVoice { name, arg2 } => write!(f, "PlayVoice({name},{arg2:?})"),
-            Self::PlaySe { slot, id } => write!(f, "PlaySe(槽{slot},{id})"),
+            Self::PlaySe { slot, id, gate } => write!(f, "PlaySe(槽{slot},{id},gate={gate})"),
             Self::SeStateChg { slot } => write!(f, "SeStateChg(槽{slot})"),
             Self::Wait { ms } => write!(f, "Wait({ms}ms)"),
             Self::Choice { options } => write!(f, "Choice({} 项)", options.len()),
@@ -757,7 +759,7 @@ mod tests {
                 name: "GAE01002".into(),
                 arg2: Some(3),
             },
-            Action::PlaySe { slot: 1, id: 900 },
+            Action::PlaySe { slot: 1, id: 900, gate: 1 },
             Action::SeStateChg { slot: 1 },
             Action::Wait { ms: 1000 },
             Action::Choice { options: vec![] },
