@@ -19,8 +19,9 @@
      4. 存档结构体的逐字节拷贝与读档恢复（`GAP0`、`var1`、脚本 PC 恢复）；
      5. 脚本指令参数解析与状态机跳转（`sub_424970`、`sub_4239D0`、`\Exit`）；
      6. 跨 DLL 虚表回调与结构体指针传递。
-3. **小批次增量推进，严禁一口气全扫**
+3. **小批次增量推进，多落盘且严防过时信息污染**
    - 每个二进制每次只处理 **1 个子系统（约 20–40 个核心函数）**，处理完立即落盘更新该模块索引文件与总进度表 `docs/re_map/PROGRESS.md`，防止上下文压缩丢失。
+   - **唯一真相源原则**：一旦后续汇编核实推翻了早先的伪 C 猜测，必须**当场原地覆写或删除旧结论**，用完的临时草稿及时清理，绝不让过期/错误记录留存污染后续子代理。
 4. **已有工具优先复用（勿重复造轮子）**
    - 伪 C 与函数地址索引：`reverse/ida_pseudo/{GA_chs_window,Iks2DGrp,IksApp,IksBase,IksSnd}.{c,index.json}`（`index.json` 为 `{ "sub_401000": { "ea": int, "end": int, "line": int } }`）。
    - 汇编与符号查询：`tools/asm_query.py`、`tools/disasm.py`、`tools/ida_query.py`、`tools/rev_query.py`。

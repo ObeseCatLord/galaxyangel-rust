@@ -20,6 +20,10 @@ description: >-
 1. **禁止修改任何 `.rs` 源码、禁止直接修改 `reverse/ida_pseudo/*.c`**（`*.c` 是只读原始伪 C 证据，改乱会破坏行号索引）。
 2. **伪 C 存疑必核原始汇编**：使用 `python tools/asm_query.py` 或 `python tools/disasm.py <VA> -n <count>` 核实 `ecx`/`this` 传参、结构体偏移、坐标、鼠标/键盘/滚轮分支、`SetEffect`/`.tan`、DirectSound 音量与存档拷贝；核实过的打 `[ASM-VERIFIED]`，未核汇编只看伪 C 的打 `[PSEUDO-ONLY]`。
 3. **过滤 CRT 编译桩**：跳过 `memcpy` / `strcpy` / `malloc` / `__security_check_cookie` / `unknown_libname_*` / `nullsub_*` / 纯 `jmp` 跳板，只把真实业务函数纳入索引。
+4. **多落盘防上下文丢失 + 严防过时信息污染**：
+   - 每处理完 10–15 个函数或一个子步骤，**立即增量落盘**，不要攒在上下文里；
+   - **原地覆写权威索引，禁绝只增不删**：被汇编推翻的旧推断、临时试探草稿、已过时的行号/状态，必须**当场删除或覆写**，不得把过期猜测留在正式 `.json` / `.md` 里污染后续代理。
+   - 临时探路记忆文件（`memory_*.md`）在阶段合入权威索引后及时归档或清理，保持唯一真相源（Single Source of Truth）。
 
 ## 3. 产物与存储格式（JSON + Markdown 双轨）
 - **目录按原版 5 模块划分**：`IksBase`、`IksApp`、`IksSnd`、`Iks2DGrp`、`GA_chs_window`，其下按子系统建文件。
