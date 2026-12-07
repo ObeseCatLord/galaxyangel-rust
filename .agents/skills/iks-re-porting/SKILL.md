@@ -40,17 +40,16 @@ description: >-
 
 ---
 
-## 3. 1 主 4h + 并行 `pi`（DeepSeek）高效协作纪律
+## 3. 1 主控 + 并行协作与防偷懒审查纪律
 
-1. **4h 先定接口与证据，再派 `pi`**：
-   - 4h 先核实精确汇编地址、函数签名与行号，再写“零探索”任务单给 `pi`，避免 `pi` 花 50 步盲搜。
-   - 跨模块小胶水、编译修错与 `behavior_evidence.rs` 同步由 4h 直接完成。
+1. **按需分工（DSH 建档 vs 实现代理修复）**：
+   - **全盘汇编建档/盲审**：交由 DSH/DeepSeek 团队按 `re-cataloging` 技能执行（只写 `docs/re_map/`、`reverse/symbols.toml`，不改 `.rs` 源码）。
+   - **代码实现与跨模块重构**：由主控确认架构与接口后分派子代理完成；跨模块胶水与 `behavior_evidence.rs` 账本同步由主控/专用子代理收口。
 2. **防偷懒审查**：
-   - 每个 `pi` 分支合并前，4h 必须核对 `git diff`（严查 `todo!()`、空实现、错误调用顺序、多余 `#[allow]`、修改范围越界）。
+   - 每个分支合并前，必须核对 `git diff`（严查 `todo!()`、空实现、错误调用顺序、多余 `#[allow]`、修改范围越界）。
    - 每次改动后必须重跑离线测试（`cargo test --offline`）+ `behavior_evidence` 21/21 + `GA_SHOT_DIR` 实机截图检查。
 
-
-## 5. `LockRatButton` / `EnableRatButton` 与多帧 `.tan` 审计铁律（经验教训）
+## 4. `LockRatButton` / `EnableRatButton` 与多帧 `.tan` 审计铁律（经验教训）
 - **禁止只移植 `LockRatButton` 而忽略同函数的 `EnableRatButton`**：
   - `CONFIG` 静音分支（`GA_chs_window.c` `sub_40D820` @ `0x0040D820`）在锁定静音按钮的同时，对同组 5 档音量按钮调用 `EnableRatButton(id, *a4)` 使其切到 `%sb` 变暗态（如 `pobtn16b.t32`），并在解除静音时恢复。
   - `ALBUM_BGM` 播放/暂停/停止（`sub_409F30` / `sub_40A0A0` / `sub_40A6C0`）不仅调用 `LockRatButton(196, ...)`，还调用 `EnableRatButton(196, 0)`（暂停态 `%sb`）与 `EnableRatButton(197, 0/1)`（停止态禁用 197）。
