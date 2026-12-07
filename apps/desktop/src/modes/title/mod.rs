@@ -659,6 +659,7 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
                     GamePhase::Title { state, bgm } => {
                         track_cursor_coords(&input_cursor, event);
                         let mut sprites = state.handle(event, renderer);
+                        sync_title_bgm(state, bgm);
                         if state.take_exit_request() {
                             input_exiter.request_exit();
                         }
@@ -738,6 +739,7 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
                         }
                         sync_cursor_scene(&frame_cursor, state.scene_name());
                         let mut sprites = state.frame_sprites(dt.min(0.05), renderer);
+                        sync_title_bgm(state, bgm);
                         if state.is_fading_out_to_exit() {
                             if let Some(b) = bgm.take() {
                                 report_bgm(b.stop());
@@ -943,6 +945,18 @@ fn start_sys_sfx() -> crate::audio::sys_sfx::SysSfx {
 /// 返回 `None` = 起不来（没有音频设备、容器里没 `title.wav`）。
 /// **失败不阻断开窗**：标题画面本身与声音无关，一个没有声卡的机器
 /// 仍然要能看画面（CI 与远程桌面就是这样）。
+fn sync_title_bgm(state: &SceneState, bgm: &mut Option<crate::audio::BackgroundBgm>) {
+    let on_title = state.scene_name().eq_ignore_ascii_case(DEFAULT_SCENE);
+    let leaving = !on_title || state.is_fading_out() || state.is_fading_out_to_exit();
+    if leaving {
+        if let Some(b) = bgm.take() {
+            report_bgm(b.stop());
+        }
+    } else if bgm.is_none() && !state.in_modal() {
+        *bgm = start_title_bgm();
+    }
+}
+
 fn start_title_bgm() -> Option<crate::audio::BackgroundBgm> {
     // 容器打不开时直接返回 —— 画面那条路会自己再报一次更详细的错，
     // 这里重复报会把真正的失败原因淹掉。

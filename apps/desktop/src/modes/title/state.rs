@@ -1278,6 +1278,14 @@ impl SceneState {
         }
     }
 
+    pub(super) fn is_fading_out(&self) -> bool {
+        self.fading_out
+    }
+
+    pub(super) fn in_modal(&self) -> bool {
+        self.modal.is_some()
+    }
+
     /// 读档成功的数据包（宿主读一次就清位，与 [`Self::take_exit_request`] 同形）。
     pub(super) fn take_loaded_save(&mut self) -> Option<saveload::LoadedSaveGame> {
         self.loaded_save.take()
