@@ -117,6 +117,7 @@ mod face;
 // 原版是**换场景**（`sub_4290F0` 写四元组 `{16, 3, 1, 6|7}` → 场景 16 `menu`），
 // 本移植只有一个 `AdvScene`，所以菜单是盖在冻结的 ADV 画面上的一层。
 // 逆向结论与取舍全在 `menu.rs` 的模块文档里。
+mod backlog;
 mod menu;
 mod place;
 mod portrait;
@@ -1107,6 +1108,10 @@ struct AdvScene {
     /// 暂停菜单。`menu_open` 是它的镜像，两者由 [`Self::handle_cancel`] /
     /// [`menu::Menu::handle`] 一起维护。
     menu: menu::Menu,
+    /// 100 行环形历史缓冲（`GameData+0x748` / `this+9900..9916`）。
+    backlog: backlog::Backlog,
+    /// 当前是否处于 Backlog 回顾态（原版 `[adv+0x130] == 0x10`）。
+    in_backlog: bool,
     font: Option<fmt_font::SystemFont>,
     driver: adv_driver::AdvDriver,
     /// 说话人编号 → 人名。`None` = 名表没读到，文字层退回 `#n` 占位。
@@ -1151,6 +1156,7 @@ struct AdvScene {
     /// 注意这里存的是**快照**（`Clone`），不是引用：`AdvState` 每帧都可能被
     /// `advance()` 改写，借用存不住。一屏几十字节，比 1.2 MB 便宜四个数量级。
     text_cache_key: Option<(AdvState, TypeProgress)>,
+    backlog_cache_key: Option<(bool, usize, usize, bool)>,
     /// 选项框上一次画进去时的样子（同上，选项文字也画在这张画布上）。
     ///
     /// 单独一个是因为选项框的「光标在哪一项」不属于 [`AdvState`]，
@@ -1576,17 +1582,22 @@ fn narration_window_visibility(narration: bool) -> [(&'static str, bool); 3] {
 fn adv_button_visibility(
     mode: GameMode,
     ui_visible: bool,
+    in_backlog: bool,
     finished: bool,
     has_lines: bool,
     has_choice: bool,
     dialogue_kind: &str,
 ) -> ui_buttons::Visible {
-    // `0x0042B210` 在选项态（`[adv+0x130] == 6`）跳过 `[adv+0x25CD]`；
-    // 在常规对白/旁白态则仅当存在活动文本块且脚本未结束时显示按钮。
-    let has_active_text = (!finished && has_lines) || has_choice;
+    let has_active_text = !finished && has_lines;
     let narration = dialogue_kind == "0";
-    // Backlog（`[adv+0x130] == 0x10`）尚未实现（P2），`in_backlog` 恒为 `false`。
-    ui_buttons::Visible::for_adv(mode, ui_visible, false, has_active_text, narration)
+    ui_buttons::Visible::for_adv(
+        mode,
+        ui_visible,
+        in_backlog,
+        has_choice,
+        has_active_text,
+        narration,
+    )
 }
 
 impl AdvScene {
@@ -1620,13 +1631,15 @@ impl AdvScene {
         exit_handle: rt_gfx::window::ExitHandle,
         initial_adv: adv_driver::Advance,
     ) -> Self {
+        let runtime_config = RuntimeConfig::default();
+        let typing = Typewriter::new(runtime_config.text_speed);
         let mut scene = Self {
             layout,
             game_mode,
             ui_visible: true,
             auto_mode: false,
-            auto_speed: AutoSpeed::Normal,
-            runtime_config: RuntimeConfig::default(),
+            auto_speed: runtime_config.auto_speed,
+            runtime_config,
             save_data: progress::SaveData::default(),
             menu_request: None,
             auto_left_ms: None,
@@ -1634,6 +1647,8 @@ impl AdvScene {
             wheel_last_dir: None,
             menu_open: false,
             menu: menu::Menu::new(),
+            backlog: backlog::Backlog::new(),
+            in_backlog: false,
             cursor_table,
             cursor_state: cursor::CursorState::new(),
             mouse_pos: None,
@@ -1641,9 +1656,10 @@ impl AdvScene {
             font,
             driver,
             speakers,
-            typing: Typewriter::new(TypeSpeed::Normal),
+            typing,
             text_tex: None,
             text_cache_key: None,
+            backlog_cache_key: None,
             choice_cache_key: None,
             ui_end: 0,
             pending_page: false,
@@ -1712,6 +1728,7 @@ impl AdvScene {
     fn apply_runtime_config(&mut self, settings: &fmt_save::GasSettings) {
         let cfg = RuntimeConfig::from_gas(settings);
         self.auto_speed = cfg.auto_speed;
+        self.typing.set_speed(cfg.text_speed);
         self.runtime_config = cfg;
     }
 
@@ -1735,6 +1752,7 @@ impl AdvScene {
         adv_button_visibility(
             self.game_mode,
             self.ui_visible,
+            self.in_backlog,
             st.finished,
             !st.lines.is_empty(),
             self.choice.is_some(),
@@ -1742,19 +1760,40 @@ impl AdvScene {
         )
     }
 
-    /// 当前帧各按钮槽的视觉状态（`ShowSlot` `0x00402130` 悬停切 `f` 态 + `Auto` 开态 `sub_426540`）。
+    fn rat_busy(&self) -> bool {
+        !self.rat_layer.active_slots().is_empty()
+    }
+
+    fn show_page_cursor(&self) -> bool {
+        let st = self.driver.state();
+        !self.in_backlog
+            && self.ui_visible
+            && !self.menu.is_open()
+            && self.choice.is_none()
+            && self.game_mode == GameMode::Story
+            && !st.finished
+            && !st.lines.is_empty()
+            && self.typing.is_page_done()
+    }
+
+    /// 当前帧各按钮槽的视觉状态（`ShowSlot` `0x00402130` 悬停切 `f` 态 + `Auto` 开态 `sub_426540` + `Close` 禁用态）。
     fn button_states(&self, visible: ui_buttons::Visible) -> ui_buttons::ButtonStates {
         if self.menu.is_open() {
             return ui_buttons::ButtonStates::all_normal();
         }
-        let mut states = match self.buttons.as_ref() {
-            Some(set) => ui_buttons::ButtonStates::with_hover(set, visible, self.mouse_pos),
-            None => self.button_states,
-        };
-        if self.auto_mode {
-            states.apply_auto(true);
+        let mut base = self.button_states;
+        base.apply_auto(self.auto_mode);
+        base.apply_rat_busy(self.rat_busy());
+        match self.buttons.as_ref() {
+            Some(set) => ui_buttons::ButtonStates::with_hover_adv(
+                set,
+                visible,
+                self.show_page_cursor(),
+                self.mouse_pos,
+                base,
+            ),
+            None => base,
         }
-        states
     }
     /// 台词换了：重新量一遍每行字数，并把打字机复位到这一页的第 0 行。
     ///
@@ -1767,7 +1806,11 @@ impl AdvScene {
     /// 这里改用显式触发：驱动层每给出新的一屏就调本函数一次，
     /// 判据来自 `Advance::NextLine` 这个确定的事件，不是启发式。
     fn begin_page(&mut self) {
-        let counts = adv_text::page_line_counts(self.driver.state());
+        let st = self.driver.state();
+        let counts = adv_text::page_line_counts(st);
+        if !st.lines.is_empty() && !st.finished {
+            self.backlog.push(&st.lines);
+        }
         self.typing.start_page(&counts);
         self.pending_page = false;
         // 页计数：截图的「每 N 页一张」与「这一页是否已经截过」都以它为准。
@@ -1986,6 +2029,7 @@ impl AdvScene {
         !self.state_ended
             && self.auto_mode
             && self.ui_visible
+            && !self.in_backlog
             && !self.menu.is_open()
             && self.choice.is_none()
             && !self.transition_pending
@@ -2021,6 +2065,7 @@ impl AdvScene {
         self.auto_left_ms.is_some()
             || (self.auto_mode
                 && self.ui_visible
+                && !self.in_backlog
                 && !self.menu.is_open()
                 && self.choice.is_none())
     }
@@ -2155,7 +2200,7 @@ impl AdvScene {
                         self.transition_pending = false;
                         self.transition_left = 0.0;
                     }
-                    if self.choice.is_none() && !self.menu.is_open() {
+                    if !self.in_backlog && self.choice.is_none() && !self.menu.is_open() {
                         self.advance_from_input();
                     }
                 }
@@ -2164,10 +2209,9 @@ impl AdvScene {
             InputEvent::ToggleAuto => {
                 self.toggle_auto();
             }
-            // Space = 切换 UI 显隐（`docs/31` §3.1，`0x4D4650 → sub_423E30`）。
+            // Space = 切换 UI 显隐（`docs/31` §3.1，`0x4D4650 → sub_42B010`）。
             InputEvent::ToggleUi => {
-                self.ui_visible = !self.ui_visible;
-                self.auto_left_ms = None;
+                self.set_ui_visible(!self.ui_visible);
             }
             // 鼠标移动 = 更新自绘指针的位置，并按「是否悬停在可交互目标上」
             // 在 base 图与 `f` 图之间切换。
@@ -2272,18 +2316,62 @@ impl AdvScene {
                 if self.wheel_last_dir != Some(dir) {
                     self.wheel_last_dir = Some(dir);
                     println!(
-                        "  [滚轮] 方向 {dir:+}（ADV 无 backlog/回顾，滚轮**未实现**，不会推进台词）"
+                        "  [滚轮] 方向 {dir:+}（原版 ADV 无 WM_MOUSEWHEEL，滚轮不会滚动/推进）"
                     );
                 }
             }
-            InputEvent::BacklogPrev | InputEvent::BacklogNext => {
-                println!(
-                    "  [回顾] {}：backlog（81/回顾）**未实现** —— \
-                     原版是独立场景态 `adv+0x130 == 16`，本移植还没有那个场景",
-                    event.name()
-                );
+            InputEvent::BacklogPrev => {
+                if !self.in_backlog {
+                    self.open_backlog();
+                } else {
+                    self.backlog.prev();
+                }
+            }
+            InputEvent::BacklogNext => {
+                if self.in_backlog {
+                    self.backlog.next();
+                }
             }
             _ => {}
+        }
+    }
+
+    fn open_backlog(&mut self) {
+        if self.in_backlog || !self.ui_visible || self.menu.is_open() || self.choice.is_some() {
+            return;
+        }
+        if self.backlog.open() {
+            self.in_backlog = true;
+            self.auto_left_ms = None;
+        }
+    }
+
+    fn close_backlog(&mut self) {
+        if self.in_backlog {
+            self.in_backlog = false;
+            self.auto_left_ms = None;
+        }
+    }
+
+    /// 切换 UI 显隐（对应原版 `sub_42B010` @ `0x42B010`）。
+    ///
+    /// * 若有 `.rat`/`.tan` 动画在跑（`self.rat_busy()`，对应 `sub_42A360(0x10)`）或处于 Backlog，跳过；
+    /// * 更新 `self.ui_visible = want` 并清零 `self.auto_left_ms`（`sub_4266C0`）；
+    /// * 若正在隐藏 UI（`!want`），且处于 Story 常规对白等待翻页状态（`typing.is_page_done()`），推进一页。
+    fn set_ui_visible(&mut self, want: bool) {
+        if self.rat_busy() || self.in_backlog {
+            return;
+        }
+        self.ui_visible = want;
+        self.auto_left_ms = None;
+        let st = self.driver.state();
+        let is_dialogue = self.game_mode == GameMode::Story
+            && st.dialogue_kind != "0"
+            && !st.finished
+            && !st.lines.is_empty()
+            && self.choice.is_none();
+        if !want && is_dialogue && self.typing.is_page_done() {
+            self.advance();
         }
     }
 
@@ -2292,17 +2380,15 @@ impl AdvScene {
     /// 签名里没有 `InputEvent`：调用方已经确认是 `Cancel`，
     /// 这里只负责「按原版顺序做第一件能做的事」。
     fn handle_cancel(&mut self) {
-        // ① backlog（回想）开着 → 关掉它，到此为止。
-        //
-        // 原版判定是 `*(adv+0x130) == 16`，16 就是 backlog 态。
-        // 我们的 backlog **尚未实现**，所以这一级恒不命中 ——
-        // 但分支保留，标记见 `BACKLOG_UNIMPLEMENTED`。
-        // （不留 `if false` 假分支，直接把未实现说在注释里。）
+        // ① backlog（回想）开着 → 关掉它，到此为止（`sub_425DA0`）。
+        if self.in_backlog {
+            self.close_backlog();
+            return;
+        }
 
         // ② UI 关着 → 先打开它，到此为止。
         if !self.ui_visible {
-            self.ui_visible = true;
-            self.auto_left_ms = None;
+            self.set_ui_visible(true);
             return;
         }
 
@@ -2346,6 +2432,9 @@ impl AdvScene {
     /// `match` 分支里天然一致，现在 `Click` 要先过按钮命中测试、分成两条路，
     /// 就得把这段单独提取，否则必然复制粘贴出两份会走样的代码。
     fn advance_from_input(&mut self) {
+        if self.in_backlog {
+            return;
+        }
         // `\Wait(t)` 停等期间**不吃回车**。
         //
         // # 依据（均已确认）
@@ -2373,8 +2462,8 @@ impl AdvScene {
     /// * UI 隐藏（`!self.ui_visible`，`0x426560`）时不切换也不改写 `auto_mode`；
     /// * 切换时清理既有自动翻页倒计时（`0x426572 call sub_4266C0`）。
     fn toggle_auto(&mut self) {
-        if !self.ui_visible {
-            println!("  [自动播页] UI 隐藏中，忽略切换请求（原版 `0x426568` 不改写状态）");
+        if !self.ui_visible || self.in_backlog {
+            println!("  [自动播页] UI 隐藏或 Backlog 中，忽略切换请求（原版 `0x426568` 不改写状态）");
             return;
         }
         self.auto_mode = !self.auto_mode;
@@ -2413,8 +2502,9 @@ impl AdvScene {
             }
             return false;
         };
-        let states = ui_buttons::ButtonStates::all_normal();
-        let plan = ui_buttons::ButtonPlan::build(set, &states, visible);
+        let states = self.button_states(visible);
+        let plan =
+            ui_buttons::ButtonPlan::build_adv(set, &states, visible, self.show_page_cursor());
         // 诊断开关：`GA_BTN_DEBUG=1` 时打印点到了哪、以及所有可点矩形。
         // 平时关闭（玩家路径零开销）；排查「点了没反应」时这是唯一线索 ——
         // 否则「没命中」和「命中了但动作没实现」在日志里长得一模一样。
@@ -2453,12 +2543,29 @@ impl AdvScene {
             }
             // ✕（A/B 组 `slot 3`，`0x00424E8B`）→ 切换 UI 显隐（与空格/右键同功能）。
             (Group::A | Group::B, Icon::Close) => {
-                self.ui_visible = !self.ui_visible;
-                self.auto_left_ms = None;
+                self.set_ui_visible(!self.ui_visible);
                 println!(
-                    "  [按钮] ✕ → 切换 UI 显隐（用户实测：与空格/右键同功能）→ UI {}",
+                    "  [按钮] ✕ → 切换 UI 显隐（sub_42B010）→ UI {}",
                     if self.ui_visible { "显示" } else { "隐藏" }
                 );
+            }
+            // A/B 组 ↕（`0x00424EA8` → `sub_425BA0`）打开 Backlog。
+            (Group::A | Group::B, Icon::Toggle) => {
+                self.open_backlog();
+            }
+            // A/B 组 slot 0 翻页光标（`0x00424EDF` → `sub_424F40`）推进一页。
+            (Group::A | Group::B, Icon::PageCursor) => {
+                self.advance_from_input();
+            }
+            // C 组（Backlog 内返回 / 上翻 / 下翻，`docs/93` §4.4）。
+            (Group::C, Icon::Back) => {
+                self.close_backlog();
+            }
+            (Group::C, Icon::Up) => {
+                self.backlog.prev();
+            }
+            (Group::C, Icon::Down) => {
+                self.backlog.next();
             }
             // A/B 组 ↕（Backlog 入口 `0x00424EA8`）与 C 组：Backlog 尚未实现（P2），仅打日志。
             _ => {
@@ -3049,66 +3156,39 @@ impl AdvScene {
             //    00422D57  test eax,eax            ; ← 无条件，无显隐闸门
             //    00422D69  mov  esi,0x64           ; 紧接着摆 17 行文字
             //
-            // 2. `docs/72` 的 U1 本次查清。全文扫描 `.text` 里对
-            //    `[reg+0xF148]`/`[reg+0xF14C]` 的**所有**写入：
-            //    5 处 +0xF148 / 3 处 +0xF14C，**全部写 1，无一处写 0**；
-            //    +0xF148 全文只有 1 处读取（0x424CB5）。而 0x423462 那处夹在
-            //    一整段初始化清零里（+0xF158/+0xF12A/+0xF138… 全置 0，只有它置 1）。
-            //    ⇒ **它不是条件闸门，是「初始化默认值 = 开」**。U1 答案是「无条件」。
-            //
-            // 3. 资源矩形早录好了：`ui_layout::EXPECTED_RECTS` 有
-            //    `("TELOP_WIN", 61, 79, 519, 329)`，贴图也已解码上传。
-            //    它被隐藏的唯一原因是 `GameMode::ambient_windows()` 把它归进
-            //    「模态窗，用户触发才出」（`adv_text.rs` L427）。那条归类对
-            //    `BS_WIN`（backlog）成立，对 `TELOP_WIN` **不成立** ——
-            //    旁白是脚本驱动的，不是用户触发的。
-            //
-            // # 为什么按版式动态开关，而不是加进常驻窗口
-            //
-            // `TELOP_WIN` 是 519×329 大窗，普通对白时不该出现，否则会糊住画面
-            // （这正是 `docs/22` 里「把模态窗当常驻」那个错误的配方）。
-            //
-            // # ⚠ 与文字的坐标关系（`docs/72` §3.2.1 的重要限定）
-            //
-            // 「文字对象不挂在 `TELOP_WIN` 下，它们是同层兄弟」，而且 17 行末行
-            // `y=484` **超出** `TELOP_WIN` 底边 `79+329=408` 达 76 px。
-            // ⇒ **不要为了「让文字进框」去改文字坐标。** 用户说过文字位置对，
-            //    这里只补框，一个字都不动。
+            // 注：此前曾误以为 `+0xF148` 全文只有 1 处读取、`TELOP_WIN` 无显隐闸门；
+            // 后续 `docs/93` §4.2 已确认 `sub_42B0D0 / sub_42B210 / sub_427480` 三处均以
+            // `[adv+0xF148]` 为条件闸门（与 `self.ui_visible` 一致），`TELOP_WIN` 仍由版式 `@0(` 决定。
             let narration = self.driver.state().dialogue_kind == "0";
-            for (key, visible) in narration_window_visibility(narration) {
-                self.layout.set_visible(key, visible);
+            if self.in_backlog {
+                self.layout.set_visible("BS_WIN", true);
+                for (key, _) in narration_window_visibility(narration) {
+                    self.layout.set_visible(key, false);
+                }
+            } else {
+                self.layout.set_visible("BS_WIN", false);
+                for (key, visible) in narration_window_visibility(narration) {
+                    self.layout.set_visible(key, visible);
+                }
             }
 
             let ui = self.layout.sprites();
             self.ui_end = ui.len();
             sprites.extend(ui);
 
-            // 按钮栏（A 组 `Auto`/`↕`/`✕`，priority 4384 > TALK_WIN 4368）。
-            //
-            // # 为什么放在 UI 窗口之后、且跟着 `ui_visible` 走
-            //
-            // 按钮是**对话界面的一部分**（贴在 TALK_WIN 上沿），
-            // `priority` 4384 高于 `TALK_WIN` 的 4368，所以必须后 push。
-            // UI 隐藏时按钮也一起藏 —— 原版空格是「看画面」，按钮属于信息层。
-            //
-            // ⚠ **未逐项逆 `sub_42B010` 的对象清单**：这条分组是推断，
-            // 依据是「按钮贴图挂在 TALK_WIN 上沿、属于对话 UI」这个几何事实。
+            // 按钮栏（A/B 组或 Backlog C 组）。
             self.push_buttons(&mut sprites, renderer);
 
-            // 小头像压在 `FACE_WIN` 之上（priority 4368 > 4352，见模块文档）。
-            // 旁白没有说话人 ⇒ 不画（`FACE_WIN` 已按 `narration` 隐藏，
-            // 这里同步跳过，免得小头像孤零零浮在旁白大框外面）。
-            //
-            // ⚠ 按钮栏**不跟着**旁白隐藏：它是控制层（跟 `ui_visible`），
-            // 不是信息层（跟版式）。旁白页长达 17 行，若按钮跟着藏掉，
-            // 玩家就点不到 ✕（切换 UI 显隐）⇒ 死锁。
-            if !narration {
+            // 小头像与场景名条仅在非 Backlog、非旁白时绘制。
+            if !self.in_backlog && !narration {
                 self.push_miniface(&mut sprites, renderer);
             }
 
             // 场景名条压在 `PLACE_WIN` 底框之上（同样是 priority 4368 > 4368 的同值
             // 兜底顺序：后 push 的在上）。放在 UI 之后、文字层之前。
-            self.push_place(&mut sprites, renderer);
+            if !self.in_backlog {
+                self.push_place(&mut sprites, renderer);
+            }
         } else {
             // UI 关着时窗口精灵一个都不画，但 `ui_end` 必须归零 ——
             // 它被用作「文字层在 sprite 列表里的起始下标」，
@@ -3183,11 +3263,14 @@ impl AdvScene {
             .choice
             .as_ref()
             .map(|c| (c.options.len(), c.cursor.unwrap_or(usize::MAX)));
+        let (w, r, wr) = self.backlog.cursors();
+        let backlog_key = Some((self.in_backlog, w, r, wr));
         let text_dirty = self
             .text_cache_key
             .as_ref()
             .is_none_or(|(cached_st, cached_prog)| cached_st != st || *cached_prog != progress)
-            || self.choice_cache_key != choice_key;
+            || self.choice_cache_key != choice_key
+            || self.backlog_cache_key != backlog_key;
 
         if !text_dirty {
             // 没变化：复用上一帧那张贴图，**连 sprite 都不重建**
@@ -3205,12 +3288,30 @@ impl AdvScene {
         let state = st.clone();
         self.text_cache_key = Some((state.clone(), progress));
         self.choice_cache_key = choice_key;
+        self.backlog_cache_key = backlog_key;
 
-        let mut canvas =
-            adv_text::render_adv_layer_typed(font, &state, &self.typing, self.speakers.as_ref());
-        // 选项文字和台词画在**同一张**画布上（共用字形缓存、共用一次上传）。
-        // 先画台词再画选项：选项框出现时台词通常已经结束，真重叠时选项在上。
-        self.draw_choice_text(&mut canvas, font);
+        let canvas = if self.in_backlog {
+            let mut backlog_state = state.clone();
+            backlog_state.dialogue_kind = "0".to_string();
+            backlog_state.lines = self.backlog.visible_lines();
+            backlog_state.speaker = None;
+            backlog_state.finished = false;
+            let counts = adv_text::page_line_counts(&backlog_state);
+            let mut backlog_typing = Typewriter::new(TypeSpeed::Fast);
+            backlog_typing.start_page(&counts);
+            adv_text::render_adv_layer_typed(font, &backlog_state, &backlog_typing, None)
+        } else {
+            let mut c = adv_text::render_adv_layer_typed(
+                font,
+                &state,
+                &self.typing,
+                self.speakers.as_ref(),
+            );
+            // 选项文字和台词画在**同一张**画布上（共用字形缓存、共用一次上传）。
+            // 先画台词再画选项：选项框出现时台词通常已经结束，真重叠时选项在上。
+            self.draw_choice_text(&mut c, font);
+            c
+        };
         let surf = fmt_image::Surface {
             width: canvas.width,
             height: canvas.height,
@@ -3709,7 +3810,8 @@ impl AdvScene {
         let Some(set) = self.buttons.as_ref() else {
             return;
         };
-        let plan = ui_buttons::ButtonPlan::build(set, &states, visible);
+        let plan =
+            ui_buttons::ButtonPlan::build_adv(set, &states, visible, self.show_page_cursor());
 
         // 先把这一帧要用的 `(resource, x, y)` 收集出来 ——
         // `plan` 借着 `self.buttons`，而下面上传要可变借 `self.button_tex`
@@ -3778,7 +3880,8 @@ impl AdvScene {
         let visible = self.button_visibility();
         if let Some(set) = self.buttons.as_ref() {
             let states = ui_buttons::ButtonStates::all_normal();
-            let plan = ui_buttons::ButtonPlan::build(set, &states, visible);
+            let plan =
+            ui_buttons::ButtonPlan::build_adv(set, &states, visible, self.show_page_cursor());
             for s in &plan.sprites {
                 rects.push(cursor::HotRect::new(
                     s.x as f32,
@@ -5407,8 +5510,8 @@ mod button_click_tests {
         let arm = &rest[..end];
 
         assert!(
-            arm.contains("ui_visible = !self.ui_visible"),
-            "✕ 必须切换 `ui_visible`（用户实测：与空格同功能 = 隐藏对话框）。\n\
+            arm.contains("set_ui_visible(!self.ui_visible)"),
+            "✕ 必须通过 `set_ui_visible(!self.ui_visible)` 切换 UI 显隐（`sub_42B010`）。\n\
              当前分支里没有这一句。"
         );
         assert!(
@@ -5491,9 +5594,8 @@ mod narration_window_tests {
     //! * `ui_layout` 把 `TELOP_WIN` 贴图解码上传了 —— **但 `set_visible(false)` 藏了**；
     //! * `@0(` 会 `OpenGObj("TELOP_WIN")` 的机器码证据 —— 早就有。
     //!
-    //! `docs/72` 当时的 U1 没查清，文档还写了「在 U1 关闭前加它属于猜测，
-    //! 请勿实装」—— 那条建议把正确实现挡了整整一轮。本次查清 U1：
-    //! 5 + 3 处写入**全部写 1**，`+0xF148` 全文只有 1 处读取 ⇒ 不是条件闸门。
+    //! `docs/93` §4.2 后续已确认 `sub_42B0D0/sub_42B210/sub_427480` 三处读取 `[adv+0xF148]`
+    //! 作为 UI 显隐闸门，而 `@0(` 的 `TELOP_WIN` 仍由版式无条件开关。
     //!
     //! # 为什么测纯函数而不是测源码文本
     //!
@@ -5570,7 +5672,7 @@ mod button_visibility_tests {
     #[test]
     fn story_dialogue_shows_a_and_narration_shows_b() {
         assert_eq!(
-            adv_button_visibility(GameMode::Story, true, false, true, false, "1"),
+            adv_button_visibility(GameMode::Story, true, false, false, true, false, "1"),
             Visible {
                 a: true,
                 b: false,
@@ -5578,7 +5680,7 @@ mod button_visibility_tests {
             }
         );
         assert_eq!(
-            adv_button_visibility(GameMode::Story, true, false, true, false, "0"),
+            adv_button_visibility(GameMode::Story, true, false, false, true, false, "0"),
             Visible {
                 a: false,
                 b: true,
@@ -5590,7 +5692,7 @@ mod button_visibility_tests {
     #[test]
     fn choice_keeps_buttons_visible_even_if_lines_empty() {
         assert_eq!(
-            adv_button_visibility(GameMode::Story, true, false, false, true, "1"),
+            adv_button_visibility(GameMode::Story, true, false, false, false, true, "1"),
             Visible {
                 a: true,
                 b: false,
@@ -5598,7 +5700,7 @@ mod button_visibility_tests {
             }
         );
         assert_eq!(
-            adv_button_visibility(GameMode::Story, true, false, false, true, "0"),
+            adv_button_visibility(GameMode::Story, true, false, false, false, true, "0"),
             Visible {
                 a: false,
                 b: true,
@@ -5608,26 +5710,38 @@ mod button_visibility_tests {
     }
 
     #[test]
+    fn backlog_shows_group_c_only() {
+        assert_eq!(
+            adv_button_visibility(GameMode::Story, true, true, false, true, false, "1"),
+            Visible {
+                a: false,
+                b: false,
+                c: true,
+            }
+        );
+    }
+
+    #[test]
     fn initial_fade_or_finished_or_hidden_ui_or_shipwalk_hides_buttons() {
         // 初始淡变无文字
         assert_eq!(
-            adv_button_visibility(GameMode::Story, true, false, false, false, ""),
+            adv_button_visibility(GameMode::Story, true, false, false, false, false, ""),
             Visible::NONE
         );
         // 脚本结束且无选项
         assert_eq!(
-            adv_button_visibility(GameMode::Story, true, true, true, false, "1"),
+            adv_button_visibility(GameMode::Story, true, false, true, true, false, "1"),
             Visible::NONE
         );
         // 玩家隐藏 UI
         assert_eq!(
-            adv_button_visibility(GameMode::Story, false, false, true, false, "1"),
+            adv_button_visibility(GameMode::Story, false, false, false, true, false, "1"),
             Visible::NONE
         );
         // 舰内游走：无论 @0( 还是 @1( 均不显示 A/B/C 按钮
         for kind in ["0", "1"] {
             assert_eq!(
-                adv_button_visibility(GameMode::ShipWalk, true, false, true, false, kind),
+                adv_button_visibility(GameMode::ShipWalk, true, false, false, true, false, kind),
                 Visible::NONE
             );
         }
@@ -5928,19 +6042,22 @@ mod tests {
     #[test]
     fn manual_flip_ui_hide_choice_menu_and_esc_clear_auto_timer() {
         // 1. 隐藏 UI 与手动翻页清零计时器
-        let mut scene = make_scene("IDS0001:{\n@1(\nPage 1\n@@)\n@1(\nPage 2\n@@)\n}/");
+        let mut scene = make_scene("IDS0001:{\n@1(\nPage 1\n@@)\n@1(\nPage 2\n@@)\n@1(\nPage 3\n@@)\n}/");
         scene.handle(InputEvent::ToggleAuto);
         scene.typing.skip_page();
         scene.tick(0.5);
         assert_eq!(scene.auto_left_ms, Some(1000.0));
 
+        // sub_42B010：隐藏 UI 时若当前对白已打完（is_page_done），先推进一页并清零倒计时
         scene.handle(InputEvent::ToggleUi);
         assert!(!scene.ui_visible);
+        assert_eq!(scene.pages_shown, 2);
         assert!(scene.auto_left_ms.is_none(), "隐藏 UI 必须清零倒计时");
 
-        // 切回 UI 显示后重新开始完整计时
+        // 切回 UI 显示后，打完字重新开始完整计时
         scene.handle(InputEvent::ToggleUi);
         assert!(scene.ui_visible);
+        scene.typing.skip_page();
         scene.tick(0.4);
         assert_eq!(scene.auto_left_ms, Some(1100.0));
 
@@ -5954,7 +6071,7 @@ mod tests {
         scene.tick(0.6);
         assert_eq!(scene.auto_left_ms, Some(900.0));
         scene.handle(InputEvent::Confirm);
-        assert_eq!(scene.pages_shown, 2);
+        assert_eq!(scene.pages_shown, 3);
         assert!(scene.auto_left_ms.is_none());
 
         // 2. 选项框与菜单打开时不推进自动播页
@@ -6145,5 +6262,53 @@ mod tests {
         scene.emit_portrait_sprites(&mut sprites, (0, 0));
         scene.emit_place_sprite(&mut sprites);
         assert_eq!(sprites.len(), 2, "ui_visible=false 时背景与立绘仍可见、名条隐藏");
+    }
+
+    #[test]
+    fn apply_runtime_config_updates_typewriter_speed() {
+        let mut scene = make_scene("IDS0001:{\n@1(\nHello\n@@)\n}/");
+        assert_eq!(scene.typing.speed(), TypeSpeed::Normal);
+
+        let mut g = fmt_save::GasSettings::default();
+        g.unknown_00[0] = 2; // Slow
+        scene.apply_runtime_config(&g);
+        assert_eq!(scene.runtime_config.text_speed, TypeSpeed::Slow);
+        assert_eq!(scene.typing.speed(), TypeSpeed::Slow);
+
+        g.unknown_00[0] = 0; // Fast
+        scene.apply_runtime_config(&g);
+        assert_eq!(scene.runtime_config.text_speed, TypeSpeed::Fast);
+        assert_eq!(scene.typing.speed(), TypeSpeed::Fast);
+    }
+
+    #[test]
+    fn backlog_open_scroll_and_esc_close_gate_adv_advance() {
+        let mut scene = make_scene("IDS0001:{\n@1(\nLine 1\n@@)\n@1(\nLine 2\n@@)\n}/");
+        assert!(!scene.backlog.is_empty(), "首屏加载后必须推入 Backlog");
+        scene.handle(InputEvent::ToggleAuto);
+        assert!(scene.auto_mode);
+
+        // PageUp 打开 Backlog，不打断 auto_mode
+        scene.handle(InputEvent::BacklogPrev);
+        assert!(scene.in_backlog);
+        assert!(scene.auto_mode);
+        assert_eq!(
+            scene.button_visibility(),
+            ui_buttons::Visible {
+                a: false,
+                b: false,
+                c: true,
+            }
+        );
+
+        // Backlog 期间 Confirm 不推进台词
+        let pages_before = scene.pages_shown;
+        scene.handle(InputEvent::Confirm);
+        assert_eq!(scene.pages_shown, pages_before);
+
+        // Esc 第 ① 级仅关闭 Backlog，不关 auto_mode
+        scene.handle(InputEvent::Cancel);
+        assert!(!scene.in_backlog);
+        assert!(scene.auto_mode, "Esc 第 ① 级关闭 Backlog 后不得穿透关闭 Auto");
     }
 }

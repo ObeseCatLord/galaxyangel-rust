@@ -226,6 +226,8 @@ pub enum Icon {
     Down,
     /// `↑`：向上翻
     Up,
+    /// 翻页光标（A 组 `0/4`，B 组 `10/14`，等待翻页时显示）
+    PageCursor,
 }
 
 impl Icon {
@@ -235,6 +237,7 @@ impl Icon {
             Self::Close | Self::Back => 0,
             Self::Toggle | Self::Down => 1,
             Self::Auto | Self::Up => 2,
+            Self::PageCursor => 3,
         }
     }
 }
@@ -254,6 +257,8 @@ pub enum State {
     /// `b` 态：**alpha 与常态逐位相同，降低对比度**
     /// （内部亮度 sd 43.8 → 30.8，p90 145 → 105）。只有 4/9 槽存在
     Pressed,
+    /// 禁用态（`.rat`/`.tan` 动画期间 `Close` 切至 `b` 图 `9`/`19`，且不响应悬停/点击）
+    Disabled,
 }
 
 impl State {
@@ -265,7 +270,7 @@ impl State {
         match self {
             Self::Normal => 0,
             Self::Focus => 1,
-            Self::Pressed => 2,
+            Self::Pressed | Self::Disabled => 2,
         }
     }
 
@@ -274,7 +279,7 @@ impl State {
         match self {
             Self::Normal => "",
             Self::Focus => "f",
-            Self::Pressed => "b",
+            Self::Pressed | Self::Disabled => "b",
         }
     }
 }
@@ -382,12 +387,32 @@ pub const SLOTS: [SlotDef; SLOT_COUNT] = [
     },
 ];
 
+/// A/B 组 slot 0 翻页光标定义（`0/4` 与 `10/14`，仅在等待翻页时显示）。
+pub const PAGE_CURSOR_SLOTS: [SlotDef; 2] = [
+    SlotDef {
+        group: Group::A,
+        icon: Icon::PageCursor,
+        ids: [Some(0), Some(4), None],
+    },
+    SlotDef {
+        group: Group::B,
+        icon: Icon::PageCursor,
+        ids: [Some(10), Some(14), None],
+    },
+];
+
 /// 按 (组, 图标) 找槽位定义。
 ///
 /// 返回**值**而不是引用：`SLOTS` 是 `const`，每次使用都会物化一份临时值，
 /// 借出去的生命周期活不过调用点。`SlotDef` 本身 `Copy`（全是指标量），
 /// 按值返回没有额外代价也不会被误改（字段全部私有，只能通过方法读）。
 pub fn slot_def(group: Group, icon: Icon) -> Option<SlotDef> {
+    if icon == Icon::PageCursor {
+        return PAGE_CURSOR_SLOTS
+            .iter()
+            .find(|s| s.group == group)
+            .copied();
+    }
     SLOTS
         .iter()
         .find(|s| s.group == group && s.icon == icon)
@@ -686,13 +711,15 @@ impl Visible {
     /// - `GameMode::Story`（Class B `0x00422700`）：
     ///   - `!ui_visible`（`[adv+0xF148] == 0`）：`0x0042B210` 统一隐藏全部按钮，返回 [`Self::NONE`]；
     ///   - `in_backlog`（`[adv+0x130] == 0x10`）：`0x00425BA0` / `0x00426080` 切至 **C 组**（且 `0x0042B210` 跳过 `[adv+0x25CD]` 判空）；
-    ///   - `!has_active_text`（`[adv+0x25CD] == 0` 且非选项/Backlog）：`0x0042B210` 隐藏，返回 [`Self::NONE`]；
+    ///   - `in_choice`（`[adv+0x130] == 6`）：`0x0042B210` 跳过 `[adv+0x25CD]` 判空，显示 A/B 尾槽；
+    ///   - `!has_active_text && !in_choice`（`[adv+0x25CD] == 0` 且非选项/Backlog）：`0x0042B210` 隐藏，返回 [`Self::NONE`]；
     ///   - `narration`（`[adv+0x25CC] == 0`，`@0(` `TELOP_WIN`）：`0x00424738` 激活 **B 组**；
     ///   - 其余（`[adv+0x25CC] != 0`，`@1(` `TALK_WIN`）：`0x00424738` 激活 **A 组**。
     pub const fn for_adv(
         mode: GameMode,
         ui_visible: bool,
         in_backlog: bool,
+        in_choice: bool,
         has_active_text: bool,
         narration: bool,
     ) -> Self {
@@ -706,7 +733,7 @@ impl Visible {
                         b: false,
                         c: true,
                     }
-                } else if !has_active_text {
+                } else if !has_active_text && !in_choice {
                     Self::NONE
                 } else if narration {
                     Self {
@@ -777,6 +804,7 @@ impl Visible {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ButtonStates {
     states: [State; SLOT_COUNT],
+    page_cursor: [State; 2],
 }
 
 impl Default for ButtonStates {
@@ -790,6 +818,7 @@ impl ButtonStates {
     pub const fn all_normal() -> Self {
         Self {
             states: [State::Normal; SLOT_COUNT],
+            page_cursor: [State::Normal; 2],
         }
     }
 
@@ -800,6 +829,13 @@ impl ButtonStates {
 
     /// 某槽当前状态。
     pub const fn get(&self, group: Group, icon: Icon) -> State {
+        if matches!(icon, Icon::PageCursor) {
+            return match group {
+                Group::A => self.page_cursor[0],
+                Group::B => self.page_cursor[1],
+                Group::C => State::Normal,
+            };
+        }
         self.states[Self::index(group, icon)]
     }
 
@@ -810,7 +846,15 @@ impl ButtonStates {
     pub fn set(&mut self, group: Group, icon: Icon, state: State) -> bool {
         match slot_def(group, icon) {
             Some(def) if def.has(state) => {
-                self.states[Self::index(group, icon)] = state;
+                if icon == Icon::PageCursor {
+                    match group {
+                        Group::A => self.page_cursor[0] = state,
+                        Group::B => self.page_cursor[1] = state,
+                        Group::C => return false,
+                    }
+                } else {
+                    self.states[Self::index(group, icon)] = state;
+                }
                 true
             }
             _ => false,
@@ -842,6 +886,11 @@ impl ButtonStates {
         for icon in group_icons(group) {
             self.states[Self::index(group, icon)] = State::Normal;
         }
+        match group {
+            Group::A => self.page_cursor[0] = State::Normal,
+            Group::B => self.page_cursor[1] = State::Normal,
+            Group::C => {}
+        }
     }
 
     /// 全部回到常态。
@@ -858,6 +907,17 @@ impl ButtonStates {
         self.set(Group::B, Icon::Auto, state);
     }
 
+    /// 根据 `.rat`/`.tan` 动画忙碌态同步 A/B 组 `Close` 按钮禁用态（`0x004247BD`：`sub_42A360(0x10)` 为真时 `flags[3] = 4`，切 `b` 图且禁点）。
+    pub fn apply_rat_busy(&mut self, busy: bool) {
+        for group in [Group::A, Group::B] {
+            if busy {
+                self.set(group, Icon::Close, State::Disabled);
+            } else if self.get(group, Icon::Close) == State::Disabled {
+                self.set(group, Icon::Close, State::Normal);
+            }
+        }
+    }
+
     /// 根据鼠标位置计算各槽悬停态（`ShowSlot` `0x00402130`）。
     ///
     /// 依据 `docs/93-BC组按钮显示条件逆向.md` §3.2：`0x00402130` 在未禁用槽位命中悬停
@@ -867,9 +927,30 @@ impl ButtonStates {
         visible: Visible,
         mouse_pos: Option<(f32, f32)>,
     ) -> Self {
-        let mut states = Self::all_normal();
+        Self::with_hover_from(set, visible, mouse_pos, Self::all_normal())
+    }
+
+    /// 以 `base` 为底叠加鼠标悬停态（保留 `Auto` ON 与 `Disabled` 等持久态）。
+    pub fn with_hover_from(
+        set: &ButtonSet,
+        visible: Visible,
+        mouse_pos: Option<(f32, f32)>,
+        base: Self,
+    ) -> Self {
+        Self::with_hover_adv(set, visible, false, mouse_pos, base)
+    }
+
+    /// 以 `base` 为底叠加鼠标悬停态，并按 `show_page_cursor` 决定是否参与 `PageCursor` 命中。
+    pub fn with_hover_adv(
+        set: &ButtonSet,
+        visible: Visible,
+        show_page_cursor: bool,
+        mouse_pos: Option<(f32, f32)>,
+        base: Self,
+    ) -> Self {
+        let mut states = base;
         if let Some((x, y)) = mouse_pos {
-            let plan = ButtonPlan::build(set, &states, visible);
+            let plan = ButtonPlan::build_adv(set, &states, visible, show_page_cursor);
             if let Some(hit) = hit_test(&plan, x, y) {
                 states.hover(hit.group, hit.icon);
             }
@@ -949,6 +1030,7 @@ pub fn hit_test(plan: &ButtonPlan<'_>, x: f32, y: f32) -> Option<Hit> {
     let targets: Vec<rt_rat_scene::ClickTarget<Hit>> = plan
         .sprites
         .iter()
+        .filter(|s| s.state != State::Disabled)
         .map(|s| {
             rt_rat_scene::ClickTarget::clickable(
                 rt_rat_scene::Rect::new(s.x, s.y, s.width, s.height),
@@ -983,45 +1065,65 @@ impl<'a> ButtonPlan<'a> {
     /// 同 priority 内用 `(group, icon)` 兜底，保证结果稳定可复现
     /// （`Group`/`Icon` 都按声明顺序派生 `Ord`）。
     pub fn build(set: &'a ButtonSet, states: &ButtonStates, visible: Visible) -> Self {
-        let mut sprites = Vec::with_capacity(SLOT_COUNT);
+        Self::build_adv(set, states, visible, false)
+    }
+
+    /// 出一帧的画法，并按 `show_page_cursor` 决定是否绘制 A/B 组 slot 0 翻页光标。
+    pub fn build_adv(
+        set: &'a ButtonSet,
+        states: &ButtonStates,
+        visible: Visible,
+        show_page_cursor: bool,
+    ) -> Self {
+        let mut sprites = Vec::with_capacity(SLOT_COUNT + 2);
         for group in Group::ALL {
             if !visible.of(group) {
                 continue;
             }
             for icon in group_icons(group) {
-                let Some(def) = slot_def(group, icon) else {
-                    continue;
-                };
-                let wanted = states.get(group, icon);
-                let Some(id) = def.id_or_fallback(wanted) else {
-                    continue;
-                };
-                let Some(asset) = set.get(id) else {
-                    continue;
-                };
-                let (x, y) = asset.pos();
-                let (width, height) = asset.size();
-                sprites.push(ButtonSprite {
-                    group,
-                    icon,
-                    // 报「实际画的是哪个态」，不是「想要哪个态」
-                    state: if def.id(wanted) == Some(id) {
-                        wanted
-                    } else {
-                        State::Normal
-                    },
-                    id,
-                    resource: asset.resource.as_str(),
-                    x,
-                    y,
-                    width,
-                    height,
-                    priority: asset.priority(),
-                });
+                if let Some(sprite) = Self::build_slot(set, states, group, icon) {
+                    sprites.push(sprite);
+                }
+            }
+            if show_page_cursor && matches!(group, Group::A | Group::B) {
+                if let Some(sprite) = Self::build_slot(set, states, group, Icon::PageCursor) {
+                    sprites.push(sprite);
+                }
             }
         }
         sprites.sort_by_key(|s| (s.priority, s.group, s.icon));
         Self { sprites }
+    }
+
+    fn build_slot(
+        set: &'a ButtonSet,
+        states: &ButtonStates,
+        group: Group,
+        icon: Icon,
+    ) -> Option<ButtonSprite<'a>> {
+        let def = slot_def(group, icon)?;
+        let wanted = states.get(group, icon);
+        let id = def.id_or_fallback(wanted)?;
+        let asset = set.get(id)?;
+        let (x, y) = asset.pos();
+        let (width, height) = asset.size();
+        Some(ButtonSprite {
+            group,
+            icon,
+            // 报「实际画的是哪个态」，不是「想要哪个态」
+            state: if def.id(wanted) == Some(id) {
+                wanted
+            } else {
+                State::Normal
+            },
+            id,
+            resource: asset.resource.as_str(),
+            x,
+            y,
+            width,
+            height,
+            priority: asset.priority(),
+        })
     }
 
     /// 数量。
@@ -2720,7 +2822,7 @@ mod tests {
 
     #[test]
     fn visible_for_adv_story_dialogue_shows_group_a_only() {
-        let v = Visible::for_adv(GameMode::Story, true, false, true, false);
+        let v = Visible::for_adv(GameMode::Story, true, false, false, true, false);
         assert_eq!(
             v,
             Visible {
@@ -2733,7 +2835,7 @@ mod tests {
 
     #[test]
     fn visible_for_adv_story_narration_shows_group_b_only() {
-        let v = Visible::for_adv(GameMode::Story, true, false, true, true);
+        let v = Visible::for_adv(GameMode::Story, true, false, false, true, true);
         assert_eq!(
             v,
             Visible {
@@ -2747,32 +2849,55 @@ mod tests {
     #[test]
     fn visible_for_adv_story_backlog_shows_group_c_even_without_active_text() {
         for has_active_text in [false, true] {
-            for narration in [false, true] {
-                let v = Visible::for_adv(
-                    GameMode::Story,
-                    true,
-                    true,
-                    has_active_text,
-                    narration,
-                );
-                assert_eq!(
-                    v,
-                    Visible {
-                        a: false,
-                        b: false,
-                        c: true,
-                    },
-                    "Backlog (has_active_text={has_active_text}, narration={narration}) 必须只开 C 组"
-                );
+            for in_choice in [false, true] {
+                for narration in [false, true] {
+                    let v = Visible::for_adv(
+                        GameMode::Story,
+                        true,
+                        true,
+                        in_choice,
+                        has_active_text,
+                        narration,
+                    );
+                    assert_eq!(
+                        v,
+                        Visible {
+                            a: false,
+                            b: false,
+                            c: true,
+                        },
+                        "Backlog (in_choice={in_choice}, has_active_text={has_active_text}, narration={narration}) 必须只开 C 组"
+                    );
+                }
             }
         }
+    }
+
+    #[test]
+    fn visible_for_adv_story_in_choice_shows_trailing_controls_without_active_text() {
+        assert_eq!(
+            Visible::for_adv(GameMode::Story, true, false, true, false, false),
+            Visible {
+                a: true,
+                b: false,
+                c: false,
+            }
+        );
+        assert_eq!(
+            Visible::for_adv(GameMode::Story, true, false, true, false, true),
+            Visible {
+                a: false,
+                b: true,
+                c: false,
+            }
+        );
     }
 
     #[test]
     fn visible_for_adv_story_without_active_text_shows_none() {
         for narration in [false, true] {
             assert_eq!(
-                Visible::for_adv(GameMode::Story, true, false, false, narration),
+                Visible::for_adv(GameMode::Story, true, false, false, false, narration),
                 Visible::NONE
             );
         }
@@ -2783,19 +2908,22 @@ mod tests {
         for mode in [GameMode::ShipWalk, GameMode::Battle, GameMode::Cutscene] {
             for ui_visible in [false, true] {
                 for in_backlog in [false, true] {
-                    for has_active_text in [false, true] {
-                        for narration in [false, true] {
-                            assert_eq!(
-                                Visible::for_adv(
-                                    mode,
-                                    ui_visible,
-                                    in_backlog,
-                                    has_active_text,
-                                    narration,
-                                ),
-                                Visible::NONE,
-                                "{mode:?} 模式绝不显示 A/B/C 按钮"
-                            );
+                    for in_choice in [false, true] {
+                        for has_active_text in [false, true] {
+                            for narration in [false, true] {
+                                assert_eq!(
+                                    Visible::for_adv(
+                                        mode,
+                                        ui_visible,
+                                        in_backlog,
+                                        in_choice,
+                                        has_active_text,
+                                        narration,
+                                    ),
+                                    Visible::NONE,
+                                    "{mode:?} 模式绝不显示 A/B/C 按钮"
+                                );
+                            }
                         }
                     }
                 }
@@ -2806,18 +2934,21 @@ mod tests {
     #[test]
     fn visible_for_adv_hidden_ui_shows_none() {
         for in_backlog in [false, true] {
-            for has_active_text in [false, true] {
-                for narration in [false, true] {
-                    assert_eq!(
-                        Visible::for_adv(
-                            GameMode::Story,
-                            false,
-                            in_backlog,
-                            has_active_text,
-                            narration,
-                        ),
-                        Visible::NONE
-                    );
+            for in_choice in [false, true] {
+                for has_active_text in [false, true] {
+                    for narration in [false, true] {
+                        assert_eq!(
+                            Visible::for_adv(
+                                GameMode::Story,
+                                false,
+                                in_backlog,
+                                in_choice,
+                                has_active_text,
+                                narration,
+                            ),
+                            Visible::NONE
+                        );
+                    }
                 }
             }
         }
@@ -2838,7 +2969,7 @@ mod tests {
         }
 
         // 2) A 组悬停 Auto (534..574, 357..380) → 只有 Auto 为 Focus
-        let vis_a = Visible::for_adv(GameMode::Story, true, false, true, false);
+        let vis_a = Visible::for_adv(GameMode::Story, true, false, false, true, false);
         let a_hover = ButtonStates::with_hover(&set, vis_a, Some((550.0, 368.0)));
         assert_eq!(a_hover.get(Group::A, Icon::Auto), State::Focus);
         assert_eq!(a_hover.get(Group::A, Icon::Toggle), State::Normal);
@@ -2848,7 +2979,7 @@ mod tests {
         assert_eq!(plan_a.find(Group::A, Icon::Close).unwrap().id, 3);
 
         // 3) B 组悬停 Close (538..561, 395..418) → 只有 B 组 Close 为 Focus (id=17)
-        let vis_b = Visible::for_adv(GameMode::Story, true, false, true, true);
+        let vis_b = Visible::for_adv(GameMode::Story, true, false, false, true, true);
         let b_hover = ButtonStates::with_hover(&set, vis_b, Some((545.0, 405.0)));
         assert_eq!(b_hover.get(Group::B, Icon::Close), State::Focus);
         assert_eq!(b_hover.get(Group::B, Icon::Toggle), State::Normal);
@@ -2879,5 +3010,94 @@ mod tests {
         states.apply_auto(false);
         assert_eq!(states.get(Group::A, Icon::Auto), State::Normal);
         assert_eq!(states.get(Group::B, Icon::Auto), State::Normal);
+    }
+
+    #[test]
+    fn with_hover_from_preserves_auto_on_state() {
+        let set = synthetic_button_set();
+        let vis_a = Visible::for_adv(GameMode::Story, true, false, false, true, false);
+        let mut base = ButtonStates::all_normal();
+        base.apply_auto(true);
+
+        // 鼠标悬停在 Close (608, 368) 上时，Auto 必须继续保持 Focus，不能被抹回 Normal
+        let hovered = ButtonStates::with_hover_from(&set, vis_a, Some((608.0, 368.0)), base);
+        assert_eq!(hovered.get(Group::A, Icon::Auto), State::Focus);
+        assert_eq!(hovered.get(Group::A, Icon::Close), State::Focus);
+        assert_eq!(hovered.get(Group::A, Icon::Toggle), State::Normal);
+    }
+
+    #[test]
+    fn disabled_close_uses_b_texture_and_ignores_clicks() {
+        let set = synthetic_button_set();
+        let vis_a = Visible::for_adv(GameMode::Story, true, false, false, true, false);
+        let mut base = ButtonStates::all_normal();
+        base.apply_rat_busy(true);
+        assert_eq!(base.get(Group::A, Icon::Close), State::Disabled);
+        assert_eq!(base.get(Group::B, Icon::Close), State::Disabled);
+
+        let plan = ButtonPlan::build(&set, &base, vis_a);
+        let close_sprite = plan.find(Group::A, Icon::Close).unwrap();
+        assert_eq!(close_sprite.id, 9, "Close 禁用态必须映射到 b 贴图 id=9");
+        assert_eq!(close_sprite.state, State::Disabled);
+
+        // 命中测试跳过禁用槽位且不吞点击
+        assert!(hit_test(&plan, 608.0, 368.0).is_none());
+        // 悬停也不能把 Disabled 改成 Focus
+        let hovered = ButtonStates::with_hover_from(&set, vis_a, Some((608.0, 368.0)), base);
+        assert_eq!(hovered.get(Group::A, Icon::Close), State::Disabled);
+
+        // 解除 rat_busy 后恢复 Normal
+        base.apply_rat_busy(false);
+        assert_eq!(base.get(Group::A, Icon::Close), State::Normal);
+        assert_eq!(base.get(Group::B, Icon::Close), State::Normal);
+    }
+
+    #[test]
+    fn page_cursor_slot_shown_and_hit_when_enabled() {
+        let mut set = synthetic_button_set();
+        for (id, res, pos_x, pos_y) in [
+            (0, "pabtn00.t32", 500, 440),
+            (4, "pabtn00f.t32", 500, 440),
+            (10, "pabtn10.t32", 500, 440),
+            (14, "pabtn10f.t32", 500, 440),
+        ] {
+            set.assets.insert(
+                id,
+                ButtonAsset {
+                    id,
+                    resource: res.to_string(),
+                    header: fmt_image::Header {
+                        kind: fmt_image::ImageKind::T32,
+                        width: 24,
+                        height: 24,
+                        parts: 1,
+                        table_offset: 0x20,
+                        bytes_per_pixel: 4,
+                        color_bits: None,
+                        reserved: 0,
+                        status: 0,
+                        priority: 4384,
+                        pos_x,
+                        pos_y,
+                    },
+                },
+            );
+        }
+
+        let vis_a = Visible::for_adv(GameMode::Story, true, false, false, true, false);
+        let base = ButtonStates::all_normal();
+        let plan_off = ButtonPlan::build_adv(&set, &base, vis_a, false);
+        assert!(plan_off.find(Group::A, Icon::PageCursor).is_none());
+
+        let hovered = ButtonStates::with_hover_adv(&set, vis_a, true, Some((510.0, 450.0)), base);
+        assert_eq!(hovered.get(Group::A, Icon::PageCursor), State::Focus);
+        let plan_on = ButtonPlan::build_adv(&set, &hovered, vis_a, true);
+        let cursor_sprite = plan_on.find(Group::A, Icon::PageCursor).unwrap();
+        assert_eq!(cursor_sprite.id, 4);
+
+        let hit = hit_test(&plan_on, 510.0, 450.0).expect("PageCursor 应可命中");
+        assert_eq!(hit.group, Group::A);
+        assert_eq!(hit.icon, Icon::PageCursor);
+        assert_eq!(hit.id, 4);
     }
 }

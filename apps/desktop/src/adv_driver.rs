@@ -652,6 +652,8 @@ pub struct AdvDriver {
     /// 所以顺序是：报事件 → 结果存这里 → 下次 `advance()` 原样交还。
     /// **事件一个不漏，结果一个不丢。**
     deferred: Option<Advance>,
+    /// 待注入到下一句对白行首的 `\c(n)`（由 `\FontColor(n)` 设置，匹配 `sub_41F650`）。
+    pending_font_color: Option<u8>,
     /// 剧本表 `id.tbl`（`IDSxxxx` → `.scn` 文件名）。
     ///
     /// `None` = 表没读到（容器缺 `id.tbl`、或名字表不在）。这时跨文件跳转
@@ -755,6 +757,7 @@ impl AdvDriver {
             pending_exit: None,
             pending_movie: None,
             deferred: None,
+            pending_font_color: None,
             scenario,
             assets,
             script_name: String::new(),
@@ -1073,6 +1076,12 @@ impl AdvDriver {
                     let cap = DialogueLayout::for_kind(&kind).line_cap;
                     self.state.dialogue_kind = kind.clone();
                     self.state.lines = self.layout_lines_with_cap(&lines, cap);
+                    if let Some(c) = self.pending_font_color.take() {
+                        let prefix = format!("\\c({c})");
+                        for line in &mut self.state.lines {
+                            *line = format!("{prefix}{line}");
+                        }
+                    }
                     self.state.waiting = true;
                     return Ok(Advance::NextLine);
                 }
@@ -1218,15 +1227,12 @@ impl AdvDriver {
                     if let Some(ch) = self.audio_mut() {
                         if enabled {
                             ch.play_bgm_with_fade(id, fade_in_x10, fade_out_x10);
-                            let _ = volume; // 音量系数：音频层暂未接（见下）
+                            // `volume`（arg2）传给 `sub_41FB00(this, arg2, 3)`；
+                            // 实测脚本全为 3，且当前 `ChannelSet` 仅在构造时接收 `Gains`。
+                            let _ = volume;
                         } else {
-                            // 查询/停播分支：原版在此判定「BGM 在播吗」。
-                            // 我们的音频层目前没有对外暴露 IsPlaying，
-                            // 保守做法是**不动当前 BGM**（不误停、不误播）。
-                            //
-                            // ⚠ 这不是完整实现：`\Bgm(0,...)` 的「停播」语义
-                            //   需要等音频层提供 `is_playing()` 后再补。
-                            //   已登记为 `docs/64` §3 B1 的残留。
+                            // `\Bgm(0,...)`：停止当前 BGM（`adv_sound.tbl` 中 0 映射为停播）
+                            ch.stop_bgm();
                         }
                     }
                     // 计数器仍然照旧 +1：`--sweep` 一类统计依赖这个数，
@@ -1410,9 +1416,18 @@ impl AdvDriver {
                     }
                     self.side_effects += 1;
                 }
+                Action::FontColor { color } => {
+                    // 原版 `sub_41F650` 在文本缓冲里将 `\FontColor(n)` 改写为 `\c(n)`，
+                    // 这里暂存并在下一句对白排版后注入行首（使 `adv_text::body_lines` 生效）。
+                    self.pending_font_color = Some(color.clamp(0, 7) as u8);
+                    self.side_effects += 1;
+                }
+                // `\FontSize(n)`：刻意保持空转（`0x41F726` 写入 `CGMan+12544`，
+                // 但渲染 DLL 侧无读取者，见 `docs/12` §3.2 / `docs/10` §3.4）。
+                Action::FontSize { .. } => {
+                    self.side_effects += 1;
+                }
                 Action::BMove { .. }
-                | Action::FontColor { .. }
-                | Action::FontSize { .. }
                 | Action::SaveLabel { .. }
                 | Action::ItemWin { .. }
                 | Action::ParamWin
@@ -2217,6 +2232,24 @@ mod tests {
         assert!(!d.state().lines.is_empty(), "应该有台词");
     }
 
+    #[test]
+    fn fontcolor_injects_color_prefix_into_dialogue() {
+        let src = "IDS0001:{\n\\FontColor(3)\n@1(\n  你好，世界。\n@@)\n}/";
+        let script = scn_parser::parse(src).expect("应能解析");
+        let mut d = AdvDriver::new(script);
+        d.start_first().expect("应能启动");
+        let adv = d.advance().expect("应能推进");
+        assert!(matches!(adv, Advance::NextLine), "got {adv:?}");
+        assert!(
+            d.state()
+                .lines
+                .first()
+                .is_some_and(|l| l.starts_with("\\c(3)")),
+            "emitted dialogue should carry \\c(3) prefix, got {:?}",
+            d.state().lines
+        );
+    }
+
     /// `\Exit` **不再**终止脚本 —— 它只产生一个 [`Advance::Exit`] 事件。
     ///
     /// # 这条测试是旧语义的墓志铭
@@ -2941,7 +2974,7 @@ mod tests {
     ///
     /// 真正落进 `Action::Other` 的是「在 `KNOWN_COMMANDS` 里、但没有专用动作」
     /// 的那 23 条：`TimeAdd` / `BMove` / `CalcForm` / `SelNum` / `SelStart` /
-    /// `FontColor` / `FontSize` / `Movie` / `SaveLabel` / `GetRand` / `RandJump` /
+    /// `FontColor`（现已注入 `\c(n)`）/ `FontSize`（刻意空转）/ `Movie` / `SaveLabel` / `GetRand` / `RandJump` /
     /// `Speaker` / `ItemWin` / `TimeSet` / `ICatch` / `ParamWin` / `TimeCheck` /
     /// `RatShow` / `RatWait` / `RatClear` / `Chapter` / `FontClear` / `SaveEnable`。
     /// 其中 `RatShow` / `RatWait` / `RatClear` 已被 `RatCommand` 消化，
