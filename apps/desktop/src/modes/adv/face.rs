@@ -141,6 +141,18 @@ pub struct MinifaceImage {
     pub full_path: String,
     /// 解码后的 RGBA8 画布（实测 102×120，直通 alpha）。
     pub surface: fmt_image::Surface,
+    /// T32 头自带的绘制坐标 `(pos_x, pos_y)`（F1：优先使用头内坐标，居中仅作 fallback）。
+    pub pos: Option<(i32, i32)>,
+}
+
+impl MinifaceImage {
+    /// 优先返回 T32 头的 `pos`，拿不到时回退到 `FACE_WIN` 内居中计算。
+    #[allow(dead_code, reason = "Step 3 Batch 2 F1 接线前预留")]
+    pub fn resolved_position(&self) -> Option<(f32, f32)> {
+        self.pos
+            .map(|(x, y)| (x as f32, y as f32))
+            .or_else(|| draw_position((self.surface.width, self.surface.height)))
+    }
 }
 
 /// 头像取不到时的**具体**原因。
@@ -429,6 +441,9 @@ pub fn load_miniface(
         )));
     }
 
+    let pos = fmt_image::Header::parse(&bytes)
+        .ok()
+        .map(|hdr| (hdr.pos_x, hdr.pos_y));
     let surface =
         fmt_image::Surface::decode(&bytes).map_err(|e| FaceMissing::Decode(format!("{e}")))?;
 
@@ -442,7 +457,11 @@ pub fn load_miniface(
         );
     }
 
-    Ok(MinifaceImage { full_path, surface })
+    Ok(MinifaceImage {
+        full_path,
+        surface,
+        pos,
+    })
 }
 
 /// 头像层这一帧需要做什么（[`FaceLayer::observe`] 的返回值）。
