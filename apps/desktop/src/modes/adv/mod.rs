@@ -3337,6 +3337,9 @@ impl AdvScene {
                     let tex = if reused {
                         self.bg_tex.expect("刚判断过 Some")
                     } else {
+                        if let Some(old) = self.bg_tex {
+                            renderer.free_texture(old);
+                        }
                         renderer.upload(&img.surface)
                     };
                     // 日志里把「哪个包的哪一条」写全（`full_path` 同时含容器与条目）：
@@ -3526,6 +3529,9 @@ impl AdvScene {
                 let tex = if reused {
                     self.portrait_tex[slot].expect("刚判断过 Some")
                 } else {
+                    if let Some(old) = self.portrait_tex[slot] {
+                        renderer.free_texture(old);
+                    }
                     renderer.upload(&surf)
                 };
                 // 统一写回：复用分支指向的还是同一张（写回是幂等的），
@@ -3835,6 +3841,9 @@ impl AdvScene {
                     let tex = if reused {
                         self.place_tex.expect("刚判断过 Some")
                     } else {
+                        if let Some(old) = self.place_tex {
+                            renderer.free_texture(old);
+                        }
                         renderer.upload(&img.surface)
                     };
                     self.place_tex = Some(tex);
@@ -4016,6 +4025,9 @@ impl AdvScene {
                 let tex = if reused {
                     self.face_tex.expect("刚判断过 Some")
                 } else {
+                    if let Some(old) = self.face_tex {
+                        renderer.free_texture(old);
+                    }
                     renderer.upload(&img.surface)
                 };
                 println!(

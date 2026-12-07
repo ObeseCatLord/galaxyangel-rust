@@ -214,6 +214,12 @@ pub(super) struct SceneState {
     ///
     /// 生产路径恒为 `false`。测试里必须关掉它，否则「点一下音量格」真的会响。
     audio_silent: bool,
+    /// CPU 侧替换/关闭贴图后暂存的待回收 GPU 句柄（由 `prepare_gpu` / `apply_pending` 统一释放）。
+    stale_textures: Vec<TextureId>,
+    /// 窗口期复用的 `Assets` 句柄，避免每次切屏重扫 200 个 `.pak`。
+    cached_assets: Option<std::sync::Arc<crate::assets_source::Assets>>,
+    /// 窗口期复用的系统字库，避免每次刷新存档槽重读 `simhei.ttf`。
+    cached_font: Option<fmt_font::SystemFont>,
 }
 
 /// 鉴赏底部栏（`pxscr00.rat`）的缓存。
@@ -262,7 +268,20 @@ struct AlbumBar {
     page_reveal_secs: f32,
 }
 
-/// 放大看图用的贴图（按资源名缓存，一生只 `upload` 一次）。
+impl AlbumBar {
+    fn collect_texture_ids(&self, out: &mut Vec<TextureId>) {
+        self.scene.collect_texture_ids(out);
+        if let Some(m) = &self.mask {
+            m.collect_texture_ids(out);
+        }
+        out.extend(self.bgm_digits.iter().map(|&(t, _, _, _)| t));
+        out.extend(self.bgm_thumbs.values().map(|&(t, _, _, _, _, _)| t));
+        out.extend(self.page_digits.iter().map(|&(t, _, _, _)| t));
+        out.extend(self.page_thumbs.values().map(|&(t, _, _, _)| t));
+    }
+}
+
+/// 放大看图用的贴图（按资源名缓存，一次只保留当前图和淡出中的前图）。
 struct AlbumZoom {
     /// 上传时用的资源名（换图时才重新上传）
     asset: String,
@@ -276,6 +295,19 @@ struct AlbumZoom {
     fading_out: bool,
     /// 步进切图时保留在底层的上一张大图（`sub_409040` `0x30000000`）
     prev: Option<(TextureId, (u32, u32))>,
+}
+
+impl AlbumZoom {
+    fn collect_texture_ids(&self, out: &mut Vec<TextureId>) {
+        if self.texture != TextureId(u32::MAX) {
+            out.push(self.texture);
+        }
+        if let Some((prev_id, _)) = self.prev {
+            if prev_id != TextureId(u32::MAX) {
+                out.push(prev_id);
+            }
+        }
+    }
 }
 
 /// `SAVELOAD` 的槽位文字叠加层。
@@ -557,6 +589,9 @@ impl SceneState {
             modal: None,
             modal_resolution: None,
             audio_silent: false,
+            stale_textures: Vec::new(),
+            cached_assets: None,
+            cached_font: None,
         }
     }
 
@@ -772,6 +807,49 @@ impl SceneState {
     ///
     /// 每一条都是「状态跨界面泄漏」，症状离原因很远（画面上多一层），
     /// 所以判据收在这**一处**，按场景名分派（与 `enter_submode` 的入口判据同源）。
+    fn flush_stale_textures(&mut self, renderer: &mut Renderer) {
+        for id in self.stale_textures.drain(..) {
+            renderer.free_texture(id);
+        }
+    }
+
+    fn collect_all_texture_ids(&self, out: &mut Vec<TextureId>) {
+        self.scene.collect_texture_ids(out);
+        if let Some(bar) = &self.album_bar {
+            bar.collect_texture_ids(out);
+        }
+        if let Some(zoom) = &self.album_zoom {
+            zoom.collect_texture_ids(out);
+        }
+        if let Some(slot) = &self.slot_text {
+            out.push(slot.texture);
+        }
+        if let Some(modal) = &self.modal {
+            modal.collect_all_texture_ids(out);
+        }
+    }
+
+    fn ensure_assets(&mut self) -> Option<std::sync::Arc<crate::assets_source::Assets>> {
+        if let Some(a) = &self.cached_assets {
+            return Some(std::sync::Arc::clone(a));
+        }
+        let opened = std::sync::Arc::new(crate::assets_source::Assets::open_default().ok()?);
+        self.cached_assets = Some(std::sync::Arc::clone(&opened));
+        Some(opened)
+    }
+
+    fn load_scene_cached(
+        &mut self,
+        name: &str,
+        renderer: &mut Renderer,
+    ) -> Result<LoadedScene, super::load::SceneError> {
+        if let Some(assets) = self.ensure_assets() {
+            super::load::load_scene_with_assets(name, &assets, renderer)
+        } else {
+            load_scene(name, renderer)
+        }
+    }
+
     fn drop_foreign_submode_state(&mut self) {
         if !super::album::is_album_scene(&self.scene.name) {
             if let Some(mut bgm) = self.album_bgm.take() {
@@ -779,8 +857,12 @@ impl SceneState {
                 println!("  [ALBUM] 离开鉴赏，BGM 已停");
             }
             self.album = None;
-            self.album_bar = None;
-            self.album_zoom = None;
+            if let Some(bar) = self.album_bar.take() {
+                bar.collect_texture_ids(&mut self.stale_textures);
+            }
+            if let Some(zoom) = self.album_zoom.take() {
+                zoom.collect_texture_ids(&mut self.stale_textures);
+            }
         }
         if !super::config::is_config_scene(&self.scene.name) {
             if let Some(audio) = self.config_preview.take() {
@@ -795,7 +877,9 @@ impl SceneState {
         }
         if SaveLoadMode::from_scene_name(&self.scene.name).is_none() {
             self.slots = None;
-            self.slot_text = None;
+            if let Some(slot) = self.slot_text.take() {
+                self.stale_textures.push(slot.texture);
+            }
         }
         if DialogKind::from_rat_name(&self.scene.name).is_none() {
             self.pending_dialog = None;
@@ -823,6 +907,7 @@ impl SceneState {
     /// 幂等：已经建好的不会重建（`rt-gfx` 的 `upload` 只增不减）。
     /// 由 `frame_sprites` 每帧调一次（场景名未变时是一次几句判断）。
     pub(super) fn prepare_gpu(&mut self, renderer: &mut Renderer) {
+        self.flush_stale_textures(renderer);
         if self.gpu_prepared {
             return;
         }
@@ -1027,11 +1112,20 @@ impl SceneState {
         if self.album_zoom.as_ref().is_some_and(|z| z.asset == asset) {
             return;
         }
-        let prev = self
-            .album_zoom
-            .as_ref()
-            .filter(|z| !z.fading_out && z.size.0 > 0 && z.size.1 > 0)
-            .map(|z| (z.texture, z.size));
+        let prev = match self.album_zoom.take() {
+            Some(z) if !z.fading_out && z.size.0 > 0 && z.size.1 > 0 => {
+                if let Some((old_prev, _)) = z.prev {
+                    renderer.free_texture(old_prev);
+                }
+                Some((z.texture, z.size))
+            }
+            Some(z) => {
+                z.collect_texture_ids(&mut self.stale_textures);
+                self.flush_stale_textures(renderer);
+                None
+            }
+            None => None,
+        };
         let fade_secs = if self.play_anims { 0.0 } else { 0.2 };
         let texture = load_texture(&asset, renderer);
         match texture {
@@ -1081,11 +1175,14 @@ impl SceneState {
             self.slots = Some(SlotTable::scan_dir_with_summaries(&self.save_directory()));
         }
         let table = self.slots.clone().unwrap_or_else(SlotTable::empty);
-        match open_system_font() {
+        if self.cached_font.is_none() {
+            self.cached_font = open_system_font();
+        }
+        match self.cached_font.as_ref() {
             Some(font) => {
                 let (drawn, disabled, locked) = saveload::render_slots(
                     &mut canvas,
-                    &font,
+                    font,
                     &table,
                     mode,
                     &mut self.button_mgr,
@@ -1360,12 +1457,19 @@ impl SceneState {
                 }
             }
         }
-        if let Some(zoom) = self.album_zoom.as_mut() {
+        if let Some(mut zoom) = self.album_zoom.take() {
             zoom.fade_secs = (zoom.fade_secs + dt.max(0.0)).min(0.2);
             if zoom.fading_out && zoom.fade_secs >= 0.2 {
-                self.album_zoom = None;
-            } else if zoom.fade_secs >= 0.2 {
-                zoom.prev = None;
+                zoom.collect_texture_ids(&mut self.stale_textures);
+            } else {
+                if zoom.fade_secs >= 0.2 {
+                    if let Some((prev_id, _)) = zoom.prev.take() {
+                        if prev_id != TextureId(u32::MAX) {
+                            self.stale_textures.push(prev_id);
+                        }
+                    }
+                }
+                self.album_zoom = Some(zoom);
             }
         }
         if let Some(bar) = self.album_bar.as_mut() {
@@ -2546,10 +2650,14 @@ impl SceneState {
                     if let Some(z) = self.album_zoom.as_mut() {
                         z.fading_out = true;
                         z.fade_secs = 0.0;
-                        z.prev = None;
+                        if let Some((prev_id, _)) = z.prev.take() {
+                            if prev_id != TextureId(u32::MAX) {
+                                self.stale_textures.push(prev_id);
+                            }
+                        }
                     }
-                } else {
-                    self.album_zoom = None;
+                } else if let Some(z) = self.album_zoom.take() {
+                    z.collect_texture_ids(&mut self.stale_textures);
                 }
             }
             AlbumAction::PlayMovie { movie_id, label } => {
@@ -2573,7 +2681,9 @@ impl SceneState {
                         eprintln!("  [ALBUM] {why}");
                     }
                 }
-                self.album_zoom = None;
+                if let Some(z) = self.album_zoom.take() {
+                    z.collect_texture_ids(&mut self.stale_textures);
+                }
                 self.leave_via_history_or(DEFAULT_TITLE_SCENE.to_owned());
             }
         }
@@ -2813,9 +2923,16 @@ impl SceneState {
     /// 失败时**保持当前场景不动**，并打印原因。半截换场（新场景没加载完
     /// 就把旧的丢掉）会留下一个空画面，比不换更糟。
     pub(super) fn apply_pending(&mut self, renderer: &mut Renderer) -> bool {
+        self.flush_stale_textures(renderer);
         if let Some(modal) = self.modal.as_ref() {
             if modal.fading_out && modal.tick >= modal.fade_out_target {
-                self.modal = None;
+                if let Some(closed) = self.modal.take() {
+                    let mut ids = Vec::new();
+                    closed.collect_all_texture_ids(&mut ids);
+                    for id in ids {
+                        renderer.free_texture(id);
+                    }
+                }
                 if let Some(res) = self.modal_resolution.take() {
                     self.apply_dialog_resolution_modal(res);
                 }
@@ -2823,11 +2940,12 @@ impl SceneState {
             }
         }
         if let Some(rat_name) = self.pending_modal.take() {
-            match load_scene(&rat_name, renderer) {
+            match self.load_scene_cached(&rat_name, renderer) {
                 Ok(loaded) => {
                     let mut m = SceneState::new(loaded, None, self.play_anims);
                     m.play_anims = self.play_anims;
                     m.started = Some(Instant::now());
+                    m.cached_assets = self.cached_assets.clone();
                     self.modal = Some(Box::new(m));
                     return true;
                 }
@@ -2846,6 +2964,11 @@ impl SceneState {
             }
             self.pending_exit = false;
             self.exit_requested = true;
+            let mut ids = Vec::new();
+            self.collect_all_texture_ids(&mut ids);
+            for id in ids {
+                renderer.free_texture(id);
+            }
             return false;
         }
         let Some(ref _jump_ref) = self.pending else {
@@ -2873,8 +2996,9 @@ impl SceneState {
             PendingJump::Pop(e) => (e, JumpKind::Pop),
             PendingJump::Replace(e) => (e, JumpKind::Replace),
         };
-        match load_scene(&entry, renderer) {
+        match self.load_scene_cached(&entry, renderer) {
             Ok(loaded) => {
+                self.scene.collect_texture_ids(&mut self.stale_textures);
                 self.adopt_scene(loaded, kind);
                 // 新场景可能要加载底部栏 / 槽位文字层（GPU 部分在这里做，
                 // 因为 `enter_submode` 拿不到 `Renderer`）。
@@ -2945,6 +3069,9 @@ impl SceneState {
         next.slot_text = self.slot_text.take();
         next.loaded_save = self.loaded_save.take();
         next.audio_silent = self.audio_silent;
+        next.stale_textures = std::mem::take(&mut self.stale_textures);
+        next.cached_assets = self.cached_assets.take();
+        next.cached_font = self.cached_font.take();
         // 选中项**回到第 0 项**：新场景的按钮列表与旧场景无关，
         // 沿用旧下标会指到一张完全不同的按钮上（甚至越界）。
         *self = next;

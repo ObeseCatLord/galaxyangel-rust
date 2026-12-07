@@ -69,7 +69,6 @@ struct GpuTexture {
     // 持有底层资源，保证绑定组不会悬空
     _texture: wgpu::Texture,
     _view: wgpu::TextureView,
-    _sampler: wgpu::Sampler,
 }
 
 /// 一个 sprite 顶点：屏幕像素位置 + 归一化 UV + 乘算颜色。
@@ -440,6 +439,8 @@ pub struct Renderer {
     /// 所以布局必须留着（`globals_bind_group` 里的布局拿不出来）。
     globals_bind_group_layout: wgpu::BindGroupLayout,
     texture_layout: wgpu::BindGroupLayout,
+    /// 所有 sprite 贴图共享同一个采样器，避免每张贴图新建一份（DX12 上限 2048 个采样器）。
+    sprite_sampler: wgpu::Sampler,
 
     /// 逻辑分辨率（游戏坐标的宽高）。
     ///
@@ -460,7 +461,9 @@ pub struct Renderer {
     /// 本帧的批次
     batches: Vec<Batch>,
 
-    textures: Vec<GpuTexture>,
+    textures: Vec<Option<GpuTexture>>,
+    /// 已释放可复用的 `textures` 下标池，防止长会话或频繁切屏时槽位无限增长。
+    free_slots: Vec<u32>,
 
     /// `begin_frame` 里拿到的帧资源，`end_frame` 消费掉
     frame: Option<FrameTarget>,
@@ -682,6 +685,17 @@ impl Renderer {
         let logical = (crate::SCREEN_WIDTH, crate::SCREEN_HEIGHT);
         let view = ViewTransform::letterbox(logical.0, logical.1, width, height);
 
+        let sprite_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("rt-gfx sprite sampler"),
+            // 像素画：放大用最近邻，避免糊边
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            ..Default::default()
+        });
+
         let renderer = Self {
             device,
             queue,
@@ -693,6 +707,7 @@ impl Renderer {
             globals_bind_group,
             globals_bind_group_layout: globals_layout,
             texture_layout,
+            sprite_sampler,
             logical,
             view,
             fit_to_surface: true,
@@ -701,6 +716,7 @@ impl Renderer {
             vertices: Vec::new(),
             batches: Vec::new(),
             textures: Vec::new(),
+            free_slots: Vec::new(),
             frame: None,
             capture_pending: false,
             last_capture: None,
@@ -756,16 +772,6 @@ impl Renderer {
         }
 
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("rt-gfx sprite sampler"),
-            // 像素画：放大用最近邻，避免糊边
-            mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Nearest,
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            ..Default::default()
-        });
 
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("rt-gfx sprite bind group"),
@@ -777,21 +783,36 @@ impl Renderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
+                    resource: wgpu::BindingResource::Sampler(&self.sprite_sampler),
                 },
             ],
         });
 
-        let id = TextureId(self.textures.len() as u32);
-        self.textures.push(GpuTexture {
+        let gpu_tex = GpuTexture {
             bind_group,
             width: surf.width,
             height: surf.height,
             _texture: texture,
             _view: view,
-            _sampler: sampler,
-        });
-        id
+        };
+        if let Some(slot_idx) = self.free_slots.pop() {
+            self.textures[slot_idx as usize] = Some(gpu_tex);
+            TextureId(slot_idx)
+        } else {
+            let id = TextureId(self.textures.len() as u32);
+            self.textures.push(Some(gpu_tex));
+            id
+        }
+    }
+
+    /// 释放一张已上传的贴图并回收槽位（幂等：无效或已释放的句柄安全忽略）。
+    pub fn free_texture(&mut self, id: TextureId) {
+        let idx = id.0 as usize;
+        if let Some(slot) = self.textures.get_mut(idx) {
+            if slot.take().is_some() {
+                self.free_slots.push(id.0);
+            }
+        }
     }
 
     /// 用新的像素内容覆盖一张**已存在**的贴图，尺寸必须完全相同。
@@ -815,11 +836,9 @@ impl Renderer {
     /// （调用方应当改用 `upload` 新建一张）。尺寸不一致时**不做任何写入**，
     /// 避免越界或局部更新的半张图。
     pub fn update_texture(&mut self, id: TextureId, surf: &fmt_image::Surface) -> bool {
-        let idx = id.0 as usize;
-        if idx >= self.textures.len() {
+        let Some(t) = self.textures.get(id.0 as usize).and_then(|o| o.as_ref()) else {
             return false;
-        }
-        let t = &self.textures[idx];
+        };
         if t.width != surf.width || t.height != surf.height {
             return false;
         }
@@ -849,16 +868,17 @@ impl Renderer {
         true
     }
 
-    /// 该贴图的像素尺寸；句柄无效返回 `None`。
+    /// 该贴图的像素尺寸；句柄无效或已释放返回 `None`。
     pub fn texture_size(&self, id: TextureId) -> Option<(u32, u32)> {
         self.textures
             .get(id.0 as usize)
+            .and_then(|o| o.as_ref())
             .map(|t| (t.width, t.height))
     }
 
-    /// 已上传的贴图数量。
+    /// 当前活跃（未释放）的贴图数量。
     pub fn texture_count(&self) -> usize {
-        self.textures.len()
+        self.textures.iter().filter(|t| t.is_some()).count()
     }
 
     /// 开始一帧：拿交换链图像、建编码器、清空上帧的顶点。
@@ -965,7 +985,13 @@ impl Renderer {
         tint: [f32; 4],
         blend: BlendMode,
     ) {
-        if self.frame.is_none() || id.0 as usize >= self.textures.len() {
+        if self.frame.is_none()
+            || self
+                .textures
+                .get(id.0 as usize)
+                .and_then(|o| o.as_ref())
+                .is_none()
+        {
             return;
         }
 
@@ -1039,7 +1065,11 @@ impl Renderer {
                         };
                         pass.set_pipeline(p);
                     }
-                    if let Some(tex) = self.textures.get(batch.texture.0 as usize) {
+                    if let Some(tex) = self
+                        .textures
+                        .get(batch.texture.0 as usize)
+                        .and_then(|o| o.as_ref())
+                    {
                         pass.set_bind_group(1, &tex.bind_group, &[]);
                         pass.draw(batch.range.clone(), 0..1);
                     }
@@ -1223,7 +1253,11 @@ impl Renderer {
                         };
                         pass.set_pipeline(p);
                     }
-                    if let Some(tex) = self.textures.get(batch.texture.0 as usize) {
+                    if let Some(tex) = self
+                        .textures
+                        .get(batch.texture.0 as usize)
+                        .and_then(|o| o.as_ref())
+                    {
                         pass.set_bind_group(1, &tex.bind_group, &[]);
                         pass.draw(batch.range.clone(), 0..1);
                     }

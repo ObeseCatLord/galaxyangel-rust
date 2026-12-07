@@ -147,6 +147,16 @@ impl LoadedScene {
         self.additive_textures.contains(&name.to_ascii_lowercase())
     }
 
+    /// 收集本场景持有的全部 GPU 贴图句柄（主贴图 + 按钮变体 + `.tan` 多帧），
+    /// 供换场/退出时交给 `Renderer::free_texture` 回收。
+    pub(super) fn collect_texture_ids(&self, out: &mut Vec<TextureId>) {
+        out.extend(self.ids.iter().flatten().copied());
+        out.extend(self.variant_ids.values().map(|&(id, _, _)| id));
+        for anim in self.tan_anims.values() {
+            out.extend(anim.frames.iter().map(|f| f.id));
+        }
+    }
+
     /// 对象下标 `obj` 的像素来源贴图名（沿 `lMaster` 解析）。
     ///
     /// `sprites()` 用它把「这个 quad 是哪个按钮」翻成「该显示哪张变体」。
@@ -526,6 +536,14 @@ fn load_button_variants(
 /// （将来 mod 覆盖层必须插在这一层；硬编码 `HubArchive::open` 会把那扇门关死）。
 pub(super) fn load_scene(name: &str, renderer: &mut Renderer) -> Result<LoadedScene, SceneError> {
     let assets = Assets::open_default().map_err(SceneError::Assets)?;
+    load_scene_with_assets(name, &assets, renderer)
+}
+
+pub(super) fn load_scene_with_assets(
+    name: &str,
+    assets: &Assets,
+    renderer: &mut Renderer,
+) -> Result<LoadedScene, SceneError> {
 
     let raw = assets
         .read_path(name)
