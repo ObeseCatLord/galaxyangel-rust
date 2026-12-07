@@ -968,3 +968,121 @@ fn preview_requests_match_original_looping_and_fade_out() {
     assert!(!se.looping);
     assert_eq!(se.fade_out_ms, 100);
 }
+
+// ---------------------------------------------------------------------------
+// ⑥ DISABLE_V / DISABLE_A / DISABLE_AV 限制模式
+// ---------------------------------------------------------------------------
+
+#[test]
+fn disable_v_disables_whole_voice_row() {
+    let session = ConfigSession::new_with(
+        default_gas(),
+        Restrictions {
+            voice: true,
+            restricted_items: false,
+        },
+    );
+    let mut mgr = config_button_manager();
+    session.sync_button_locks(&mut mgr);
+
+    for id in 30..=35 {
+        assert!(
+            !mgr.button(id).expect("按钮存在").enabled,
+            "DISABLE_V 时语音行按钮 {id} 必须禁用"
+        );
+    }
+    for id in (24..=29).chain(36..=41).chain(20..=22) {
+        assert!(
+            mgr.button(id).expect("按钮存在").enabled,
+            "仅 DISABLE_V 时按钮 {id} 不应被禁用"
+        );
+    }
+}
+
+#[test]
+fn disable_v_blocks_voice_button_click() {
+    let mut session = ConfigSession::new_with(
+        default_gas(),
+        Restrictions {
+            voice: true,
+            restricted_items: false,
+        },
+    );
+    let before = *session.editing();
+    for id in 30..=35 {
+        assert!(
+            matches!(session.on_button(id), ConfigOutcome::Blocked { button_id, .. } if button_id == id),
+            "DISABLE_V 下点击语音按钮 {id} 必须返回 Blocked"
+        );
+        assert_eq!(*session.editing(), before, "Blocked 不得改写 editing");
+    }
+}
+
+#[test]
+fn restricted_items_disable_20_22() {
+    let mut session = ConfigSession::new_with(
+        default_gas(),
+        Restrictions {
+            voice: false,
+            restricted_items: true,
+        },
+    );
+    let mut mgr = config_button_manager();
+    session.sync_button_locks(&mut mgr);
+
+    for id in 20..=22 {
+        assert!(
+            !mgr.button(id).expect("按钮存在").enabled,
+            "DISABLE_A 时按钮 {id} 必须禁用"
+        );
+    }
+    for id in 30..=35 {
+        assert!(
+            mgr.button(id).expect("按钮存在").enabled,
+            "仅 DISABLE_A 时语音行按钮 {id} 不应禁用"
+        );
+    }
+    let before = *session.editing();
+    for id in 20..=22 {
+        assert!(
+            matches!(session.on_button(id), ConfigOutcome::Blocked { button_id, .. } if button_id == id),
+            "DISABLE_A 下点击受限按钮 {id} 必须返回 Blocked"
+        );
+        assert_eq!(*session.editing(), before, "Blocked 不得改写 editing");
+    }
+}
+
+#[test]
+fn title_vs_ingame_variant_selection() {
+    assert_eq!(
+        (
+            Restrictions::none().key_for(),
+            Restrictions::none().variant_for()
+        ),
+        ("CONFIG", "poscr01.rat")
+    );
+    let disable_v = Restrictions {
+        voice: true,
+        restricted_items: false,
+    };
+    assert_eq!(
+        (disable_v.key_for(), disable_v.variant_for()),
+        ("DISABLE_V", "poscr02.rat")
+    );
+    let disable_a = Restrictions {
+        voice: false,
+        restricted_items: true,
+    };
+    assert_eq!(
+        (disable_a.key_for(), disable_a.variant_for()),
+        ("DISABLE_A", "poscr03.rat")
+    );
+    let disable_av = Restrictions {
+        voice: true,
+        restricted_items: true,
+    };
+    assert_eq!(
+        (disable_av.key_for(), disable_av.variant_for()),
+        ("DISABLE_AV", "poscr04.rat")
+    );
+}

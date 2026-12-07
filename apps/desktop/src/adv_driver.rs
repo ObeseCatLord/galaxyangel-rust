@@ -837,13 +837,25 @@ impl AdvDriver {
     /// 把 `GAP0` 进度档里的 2048 个 flag 位图写入 VM 变量表（`flg0000..flg2047`）。
     pub fn apply_save_flags(&mut self, record: &fmt_save::ProgressRecord) -> usize {
         let mut count = 0usize;
-        for idx in 0..2048usize {
+        for idx in 0..fmt_save::FLG_COUNT {
             if record.flg_get(idx) {
                 self.vm.set_var(&format!("flg{idx:04}"), 1);
                 count += 1;
             }
         }
         count
+    }
+
+    /// 把 VM 变量表里的 `flg0000..flg2047` 打包回 256 字节位图（`apply_save_flags` 的逆操作）。
+    #[allow(dead_code, reason = "Step 2 Chunk 1 新增，待下一阶段接入 AdvSession 存档导出")]
+    pub fn export_save_flags(&self) -> [u8; fmt_save::FLG_BYTES] {
+        let mut flg = [0u8; fmt_save::FLG_BYTES];
+        for idx in 0..fmt_save::FLG_COUNT {
+            if self.vm.var(&format!("flg{idx:04}")) != 0 {
+                flg[idx / 8] |= 1 << (idx % 8);
+            }
+        }
+        flg
     }
 
     /// 当前画面状态。
@@ -3705,5 +3717,19 @@ mod playability_e2e_tests {
         } else {
             panic!("整个流程没出现过 speaker —— 那么这条断言等于没跑。报告：\n{r:#?}");
         }
+    }
+
+    #[test]
+    fn export_save_flags_roundtrips_apply_save_flags() {
+        let script = scn_parser::parse_bytes(b"").expect("空脚本应可解析");
+        let mut driver = AdvDriver::new(script);
+        let mut record = fmt_save::ProgressRecord::default();
+        for bit in [0usize, 1, 7, 8, 19, 103, 1023, 2047] {
+            record.flg_set(bit);
+        }
+        let applied = driver.apply_save_flags(&record);
+        assert_eq!(applied, 8);
+        let exported = driver.export_save_flags();
+        assert_eq!(exported, record.flg);
     }
 }

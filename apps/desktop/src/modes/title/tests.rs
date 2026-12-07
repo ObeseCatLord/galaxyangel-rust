@@ -2783,3 +2783,88 @@ fn leaving_a_submode_drops_its_overlay_state() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+
+#[test]
+fn overlay_go_title_confirm_and_cancel_emit_expected_overlay_exit() {
+    use super::dialog::{DialogAction, DialogKind};
+    use super::state::{OverlayExit, SceneState};
+
+    // 取消（Esc / 111）-> BackToParent
+    let mut cancel_state = SceneState::new(
+        synthetic_loaded_scene("pdscr03.rat", &[110, 111]),
+        None,
+        false,
+    )
+    .with_silent_audio();
+    cancel_state.set_overlay_mode(true);
+    cancel_state.set_pending_dialog(DialogKind::GoTitle, DialogAction::ReturnToTitle, "");
+    cancel_state.enter_submode();
+    cancel_state.request_cancel();
+    assert_eq!(cancel_state.take_overlay_exit(), Some(OverlayExit::BackToParent));
+
+    // 确认（110）-> ToTitle
+    let mut confirm_state = SceneState::new(
+        synthetic_loaded_scene("pdscr03.rat", &[110, 111]),
+        None,
+        false,
+    )
+    .with_silent_audio();
+    confirm_state.set_overlay_mode(true);
+    confirm_state.set_pending_dialog(DialogKind::GoTitle, DialogAction::ReturnToTitle, "");
+    confirm_state.enter_submode();
+    confirm_state.select_button_for_test(110);
+    confirm_state.confirm();
+    assert_eq!(confirm_state.take_overlay_exit(), Some(OverlayExit::ToTitle));
+    assert_eq!(confirm_state.take_overlay_exit(), None);
+}
+
+#[test]
+fn overlay_save_snapshot_writes_real_flags_to_slot() {
+    use super::dialog::{DialogAction, DialogKind, DialogResolution};
+    use super::state::SceneState;
+
+    let dir = std::env::temp_dir().join("ga_test_overlay_save_snapshot");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("建临时存档目录");
+
+    let mut state = SceneState::new(
+        synthetic_loaded_scene("pfscr10.rat", &[230, 242]),
+        None,
+        false,
+    )
+    .with_save_dir(&dir)
+    .with_silent_audio();
+    state.set_overlay_mode(true);
+
+    let mut rec = fmt_save::ProgressRecord::default();
+    rec.flg_set(42);
+    let snap = fmt_save::ProgressSave {
+        time: fmt_save::SaveTime::default(),
+        block1_len: 28,
+        unknown_18: [4, 10, 0, 0, 0, 0, 0],
+        record_len: 460,
+        record: rec,
+        after_record: fmt_save::gap0::ProgressTrailer::default().to_bytes(),
+    };
+    state.set_save_snapshot(snap);
+    state.enter_submode();
+    state.open_dialog(
+        DialogKind::Save,
+        DialogAction::SaveSlot {
+            slot: 0,
+            overwrite: false,
+        },
+        "pfscr10.rat",
+    );
+    state.apply_dialog_resolution(DialogResolution::Confirmed(DialogAction::SaveSlot {
+        slot: 0,
+        overwrite: false,
+    }));
+
+    let loaded_slot = super::saveload::load_slot(&dir, 0).expect("写入的存档应可正常读回");
+    assert_eq!(loaded_slot.progress.unknown_18[0], 4);
+    assert_eq!(loaded_slot.progress.record.flg_set_ids(), vec![42]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

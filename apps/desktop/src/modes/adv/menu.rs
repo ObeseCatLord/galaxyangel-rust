@@ -150,7 +150,8 @@ use rt_rat_scene::{
 use crate::assets_source::Assets;
 use crate::audio::sys_sfx::SysSfx;
 use crate::modes::router;
-use crate::modes::router::{SceneKind, SceneRequest};
+use crate::modes::router::{DialogVariant, SceneKind, SceneRequest};
+use crate::modes::title::config::Restrictions;
 
 /// 不是贴图的扩展名 —— 它们是**特效参数**，`fmt-image` 解不出来。
 ///
@@ -193,16 +194,23 @@ pub(super) enum MenuAction {
 }
 
 impl MenuAction {
-    /// 目标场景类型。`Close` 没有目标（它回 ADV，不是新场景）→ `None`。
-    pub(super) fn target(self) -> Option<SceneKind> {
+    /// 转换为路由层场景请求（`sub_412C00` 跳表：`91→12 / 92→13 / 93→14(DISABLE_A) / 94→4(4) / 95→None`）。
+    pub(super) fn scene_request(self) -> Option<SceneRequest> {
         match self {
-            // 四元组里写的类型号：91→12、92→13、93→14、94→4。
-            Self::Load => Some(SceneKind::Load),
-            Self::Save => Some(SceneKind::Save),
-            Self::Config => Some(SceneKind::Config),
-            Self::GoTitle => Some(SceneKind::Dialog),
+            Self::Load => Some(SceneRequest::plain(SceneKind::Load)),
+            Self::Save => Some(SceneRequest::plain(SceneKind::Save)),
+            Self::Config => Some(SceneRequest::config(Restrictions {
+                voice: false,
+                restricted_items: true,
+            })),
+            Self::GoTitle => Some(SceneRequest::dialog(DialogVariant::GoTitle)),
             Self::Close => None,
         }
+    }
+
+    /// 目标场景类型。`Close` 没有目标（它回 ADV，不是新场景）→ `None`。
+    pub(super) fn target(self) -> Option<SceneKind> {
+        self.scene_request().map(|req| req.kind)
     }
 
     /// 日志/报告里的短名。
@@ -249,7 +257,7 @@ pub(super) enum MenuEvent {
     Ignored,
     /// 玩家选了「关闭」：退出菜单，回 ADV
     Close,
-    /// 玩家选了别的项：原版会切场景，本移植尚未实现那些场景
+    /// 玩家选了换场项（Load / Save / Config / GoTitle）：开始退场动画并向宿主发请求
     Chosen(MenuAction),
 }
 
@@ -566,6 +574,8 @@ pub(super) struct Menu {
     buttons: Vec<(i32, MenuAction)>,
     /// 当前选中的下标。
     selected: usize,
+    /// 防止在退场/换场过程中重复点击同一按钮（对应原版 `state = 4` 防重入）。
+    pending_action: Option<MenuAction>,
     /// 系统音效（悬停 / 确认 / 取消）。
     ///
     /// `None` = 没有音频（容器打不开 / 单测 / 无设备）。
@@ -596,6 +606,7 @@ impl Menu {
             scene: None,
             buttons: Vec::new(),
             selected: 0,
+            pending_action: None,
             sfx: None,
         }
     }
@@ -649,6 +660,12 @@ impl Menu {
         self.scene = None;
         self.buttons.clear();
         self.selected = 0;
+        self.pending_action = None;
+    }
+
+    /// 消费一次已确认的换场动作（如果有）。
+    pub(super) fn take_pending_action(&mut self) -> Option<MenuAction> {
+        self.pending_action.take()
     }
 
     // ---- 系统音效（`docs/97` §2）------------------------------------------
@@ -814,8 +831,9 @@ impl Menu {
     ///   「未直接调 `PlaySysSE(2)`」，与 `SAVELOAD`（虚表 `[13]` 直呼）不同。
     ///   这一条**不能**照抄 `title::state::request_cancel`，那边是 TITLE。
     pub(super) fn handle(&mut self, event: InputEvent) -> MenuEvent {
-        // 还没加载完（GPU 那一帧还没到），或正在播退场动画（防重入）：吞掉事件
+        // 还没加载完（GPU 那一帧还没到），或正在播退场动画 / 已有待处理换场（防重入）：吞掉事件
         if self.scene.is_none()
+            || self.pending_action.is_some()
             || self
                 .scene
                 .as_ref()
@@ -932,6 +950,9 @@ impl Menu {
 
     /// 回车/点击：执行当前选中项。
     fn confirm(&mut self) -> MenuEvent {
+        if self.pending_action.is_some() {
+            return MenuEvent::Ignored;
+        }
         let Some((id, action)) = self.buttons.get(self.selected).copied() else {
             println!("  [菜单] 没有按钮可确认");
             return MenuEvent::Ignored;
@@ -953,15 +974,16 @@ impl Menu {
                 MenuEvent::Close
             }
             Some(kind) => {
-                // 原版这里写四元组换场景。本移植还没有 save/load/config 场景，
-                // 所以**只报告不假装**：菜单保持打开，玩家可以继续选。
                 println!(
-                    "         原版：写场景四元组 `{{{}={}, …}}` 切到 `{}` 场景",
+                    "         原版：写场景四元组 `{{{}={}, …}}` 切到 `{}` 场景（`state = 4` + `SetEffect(1)`）",
                     kind.id(),
                     kind.entry_name(),
                     kind.entry_name()
                 );
-                println!("         本移植尚未实现该场景，菜单保持打开");
+                self.pending_action = Some(action);
+                if let Some(scene) = self.scene.as_mut() {
+                    scene.start_exit();
+                }
                 MenuEvent::Chosen(action)
             }
         }
@@ -996,6 +1018,7 @@ impl Menu {
             scene: None,
             buttons,
             selected: 0,
+            pending_action: None,
             sfx: None,
         }
     }
@@ -1295,11 +1318,58 @@ mod tests {
     }
 
     #[test]
-    fn confirm_on_scene_button_stays_in_menu() {
+    fn confirm_on_scene_button_queues_pending_action_and_blocks_duplicate() {
         let mut menu = Menu::with_buttons_for_test(MENU_BUTTON_FORWARD.to_vec());
-        // 第 0 项 = 读档。原版会切场景；我们还没实现，所以菜单保持打开。
+        // 第 0 项 = 读档：确认后记录 pending_action，防止重复点击。
         assert_eq!(menu.confirm(), MenuEvent::Chosen(MenuAction::Load));
         assert!(menu.is_open());
+        assert_eq!(menu.confirm(), MenuEvent::Ignored, "重复点击必须被防重入拦截");
+        assert_eq!(menu.take_pending_action(), Some(MenuAction::Load));
+        assert_eq!(menu.take_pending_action(), None);
+    }
+
+    #[test]
+    fn chosen_config_emits_scene_14() {
+        let req = MenuAction::Config
+            .scene_request()
+            .expect("Config 必须产生场景请求");
+        assert_eq!(req.kind, SceneKind::Config);
+        assert_eq!(req.kind.id(), 14);
+        assert_eq!(
+            req.config,
+            Some(Restrictions {
+                voice: false,
+                restricted_items: true,
+            })
+        );
+        assert_eq!(req.dialog, None);
+    }
+
+    #[test]
+    fn chosen_go_title_emits_dialog_variant_4() {
+        let req = MenuAction::GoTitle
+            .scene_request()
+            .expect("GoTitle 必须产生场景请求");
+        assert_eq!(req.kind, SceneKind::Dialog);
+        assert_eq!(req.dialog, Some(DialogVariant::GoTitle));
+        assert_eq!(req.dialog.map(DialogVariant::id), Some(4));
+        assert_eq!(req.config, None);
+    }
+
+    #[test]
+    fn scene_request_rejects_missing_variant() {
+        let req = MenuAction::GoTitle
+            .scene_request()
+            .expect("GoTitle 必须产生场景请求");
+        assert_ne!(
+            req,
+            SceneRequest::plain(SceneKind::Dialog),
+            "GoTitle 绝不能退化成不带变体的 plain(Dialog)"
+        );
+        assert!(matches!(
+            SceneRequest::from_engine_fields(SceneKind::Dialog.id(), None),
+            Err(router::RouteError::MissingDialogVariant)
+        ));
     }
 
     #[test]
@@ -1482,9 +1552,7 @@ mod tests {
     }
 
     #[test]
-    fn confirm_on_untargeted_button_does_not_close() {
-        // 读档/存档/设置/返回主界面在原版里是**切场景**，不是关菜单。
-        // 那几个场景本移植还没有，所以菜单必须保持打开。
+    fn confirm_on_scene_button_returns_chosen_and_starts_pending_transition() {
         for action in [
             MenuAction::Load,
             MenuAction::Save,
@@ -1498,7 +1566,8 @@ mod tests {
                 .expect("动作必须在表里");
             menu.selected = idx;
             assert_eq!(menu.confirm(), MenuEvent::Chosen(action));
-            assert!(menu.is_open(), "{} 不该关闭菜单", action.label());
+            assert!(menu.is_open(), "{} 退场期间菜单应保持打开", action.label());
+            assert_eq!(menu.take_pending_action(), Some(action));
         }
     }
 
@@ -1746,6 +1815,7 @@ mod tests {
             scene: Some(scene),
             buttons: vec![(95, MenuAction::Close)],
             selected: 0,
+            pending_action: None,
             sfx: None,
         };
 
@@ -1803,6 +1873,7 @@ mod tests {
             scene: Some(scene),
             buttons: MENU_BUTTON_FORWARD.to_vec(),
             selected: 0,
+            pending_action: None,
             sfx: Some(silent_sfx()),
         };
         menu.set_sfx(Some(silent_sfx()));
@@ -2077,6 +2148,7 @@ mod tests {
             scene: Some(scene_without_gpu(&assets, 10)),
             buttons: MENU_BUTTON_FORWARD.to_vec(),
             selected: 0,
+            pending_action: None,
             sfx: None,
         };
         let (x, y) = button_center(&menu, 91).expect("91 可见");

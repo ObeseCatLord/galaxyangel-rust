@@ -3,6 +3,8 @@
 //! `TITLE_BUTTON_FORWARD` 存的是引擎里的**裸编号**（`sub_41AD20` 写的那两个整数），
 //! 这样这张表能和反编译逐字对照。
 
+use crate::modes::title::config::Restrictions;
+
 use super::dialog::DialogVariant;
 use super::error::RouteError;
 use super::kind::SceneKind;
@@ -12,21 +14,41 @@ use super::kind::SceneKind;
 /// 原版把它写在 `app+796` 起：`[0]` 类型号、`[1]` 变体/模式、
 /// `[2]` 标志、`[3]` 交给 dialog 的那个数（见 `sub_41AD20` 与 `sub_40DA30`）。
 ///
-/// 这里只保留**目前已查清的两个字段**：类型与 dialog 变体。
-/// `[1]` 那个「模式」值（按钮 1/4 写 1、按钮 3 写 2、按钮 2/5 写 3）
-/// **用途未确定**，所以不建模 —— 编一个名字上去只会误导后来人。
+/// ## 已知四元组（`docs/95` §1.4 & `sub_41AD20`）
+/// - 标题菜单 `sub_41AD20`：`[1]` 为 `1`（按钮 1/4）、`2`（按钮 3）、`3`（按钮 2/5）
+/// - ADV 菜单 `sub_412C00`：`CONFIG`（按钮 93）写 `{14, 2, 1, 1}`，`[1]=2, [2]=1`（挂起父场景并在返回时重放 `SetEffect(1)`）；
+///   `GoTitle`（按钮 94）写 `{4, 3, 1, 4}`，`[1]=3, [2]=1`（挂起父场景，`[3]=4` 为 `go_title` dialog）
+/// - ADV `Esc` 菜单：`{16, 3, 1, 6|7}`，`[1]=3, [2]=1`
+/// - `GoTitle` 确认（`110`）：`{8, 1, 1, 1}`，切 `TITLE`（`8`）并清栈
+///
+/// 这里保留目前已明确使用的三个载荷字段：`kind`、`dialog` 与 `config`（`DISABLE_V`/`DISABLE_A`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SceneRequest {
     /// 目标场景类型
     pub kind: SceneKind,
     /// 若目标是 `dialog`，显示哪个变体；其它类型恒为 `None`
     pub dialog: Option<DialogVariant>,
+    /// 若目标是 `config`，附加的限制标志（`CONFIG`/`DISABLE_V`/`DISABLE_A`/`DISABLE_AV`）
+    pub config: Option<Restrictions>,
 }
 
 impl SceneRequest {
-    /// 造一个不带 dialog 变体的请求。
+    /// 造一个不带 dialog 变体与 config 限制的请求。
     pub(crate) const fn plain(kind: SceneKind) -> Self {
-        Self { kind, dialog: None }
+        Self {
+            kind,
+            dialog: None,
+            config: None,
+        }
+    }
+
+    /// 造一个带 `DISABLE_V` / `DISABLE_A` 限制的 `config` 请求。
+    pub(crate) const fn config(restrictions: Restrictions) -> Self {
+        Self {
+            kind: SceneKind::Config,
+            dialog: None,
+            config: Some(restrictions),
+        }
     }
 
     /// 造一个 dialog 请求。
@@ -34,6 +56,7 @@ impl SceneRequest {
         Self {
             kind: SceneKind::Dialog,
             dialog: Some(variant),
+            config: None,
         }
     }
 

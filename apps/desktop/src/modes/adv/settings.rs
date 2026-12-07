@@ -1,0 +1,120 @@
+//! ADV 运行期设置快照（从 `GAS1` / `GameData+0x00..+0x34` 同步）。
+//!
+//! 依据：
+//! - `0x004055D0` (`ApplyConfig`)：将 `GAS1` 的前 `0x38` 字节写入 `[app+0x308]`（`GameData`）。
+//! - `0x004D39F8` / `0x00424DC6..0x00424DDE`：`+0x04` 自动播页速度（按钮 `13→2, 14→1, 15→0`）。
+//! - `0x0040D530` / `0x004112CE`：`+0x08` 画面/过场特效开关（按钮 `16→0, 17→1`）。
+//! - `0x0040D550` / `0x00403D55`：`+0x0C` 纹理位深（按钮 `18→16, 19→32`）。
+//! - `0x0040D5E0` / `0x00416A96`：`+0x10` 3D 精细度（按钮 `20→2, 21→1, 22→0`，缓存至 `[ebx+0x3A18]`）。
+
+/// 自动播页翻页等待速度档位（`docs/95` §3.2：`[GameData+0x04]`）。
+///
+/// 原版 `0x00424DC6..0x00424DDE` 映射与 Config 表 `0x004D39F8`：
+/// * `0`（按钮 15）→ `300 ms`（`Fast`）
+/// * `1`（按钮 14，默认）→ `1500 ms`（`Normal`）
+/// * `2`（按钮 13）→ `2500 ms`（`Slow`）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum AutoSpeed {
+    Fast,
+    #[default]
+    Normal,
+    Slow,
+}
+
+impl AutoSpeed {
+    /// 从 `GasSettings.unknown_00[1]`（`+0x04`，表 `0x004D39F8`）还原速度档位。
+    pub(crate) const fn from_config(raw: u32) -> Self {
+        match raw {
+            0 => Self::Fast,
+            1 => Self::Normal,
+            2 => Self::Slow,
+            _ => Self::Normal,
+        }
+    }
+
+    pub(crate) const fn delay_ms(self) -> f32 {
+        match self {
+            Self::Fast => 300.0,
+            Self::Normal => 1500.0,
+            Self::Slow => 2500.0,
+        }
+    }
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Fast => "快 (300ms)",
+            Self::Normal => "标准 (1500ms)",
+            Self::Slow => "慢 (2500ms)",
+        }
+    }
+}
+
+/// ADV 运行期可见的非音量配置项（来自 `0x004055D0 ApplyConfig` 的 `GameData+0x04..+0x10`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RuntimeConfig {
+    pub auto_speed: AutoSpeed,
+    pub skip_transitions: bool,
+    pub tex_depth: u32,
+    pub effect_level: u32,
+}
+
+impl Default for RuntimeConfig {
+    fn default() -> Self {
+        Self::from_gas(&fmt_save::GasSettings::default())
+    }
+}
+
+impl RuntimeConfig {
+    /// 从 `fmt_save::GasSettings` 提取 ADV 运行期设置。
+    ///
+    /// 字段映射对应 `0x004055D0` 与 `0x004D39F8`：
+    /// - `unknown_00[1]` (`+0x04`) → `auto_speed`（`13→2(Slow), 14→1(Normal), 15→0(Fast)`）
+    /// - `unknown_00[2]` (`+0x08`) → `skip_transitions`（`!= 0` 为开启）
+    /// - `tex_depth` (`+0x0C`) → `tex_depth`（`16` / `32`）
+    /// - `unknown_10` (`+0x10`) → `effect_level`（`2` / `1` / `0`）
+    pub(crate) fn from_gas(g: &fmt_save::GasSettings) -> Self {
+        Self {
+            auto_speed: AutoSpeed::from_config(g.unknown_00[1]),
+            skip_transitions: g.unknown_00[2] != 0,
+            tex_depth: g.tex_depth,
+            effect_level: g.unknown_10,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_config_from_gas_matches_4d39f8_table() {
+        let mut g = fmt_save::GasSettings::default();
+        g.unknown_00[1] = 2; // button 13 -> Slow (2500ms)
+        g.unknown_00[2] = 0; // button 16 -> off
+        g.tex_depth = 16; // button 18 -> 16-bit
+        g.unknown_10 = 2; // button 20 -> high effect
+
+        let cfg = RuntimeConfig::from_gas(&g);
+        assert_eq!(cfg.auto_speed, AutoSpeed::Slow);
+        assert_eq!(cfg.auto_speed.delay_ms(), 2500.0);
+        assert!(!cfg.skip_transitions);
+        assert_eq!(cfg.tex_depth, 16);
+        assert_eq!(cfg.effect_level, 2);
+
+        g.unknown_00[1] = 1; // button 14 -> Normal (1500ms)
+        g.unknown_00[2] = 1; // button 17 -> on
+        g.tex_depth = 32; // button 19 -> 32-bit
+        g.unknown_10 = 0; // button 22 -> low effect
+        let cfg = RuntimeConfig::from_gas(&g);
+        assert_eq!(cfg.auto_speed, AutoSpeed::Normal);
+        assert_eq!(cfg.auto_speed.delay_ms(), 1500.0);
+        assert!(cfg.skip_transitions);
+        assert_eq!(cfg.tex_depth, 32);
+        assert_eq!(cfg.effect_level, 0);
+
+        g.unknown_00[1] = 0; // button 15 -> Fast (300ms)
+        let cfg = RuntimeConfig::from_gas(&g);
+        assert_eq!(cfg.auto_speed, AutoSpeed::Fast);
+        assert_eq!(cfg.auto_speed.delay_ms(), 300.0);
+    }
+}

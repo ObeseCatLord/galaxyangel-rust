@@ -97,6 +97,32 @@ static RUNTIME_AUDIO: RuntimeAudioState = RuntimeAudioState {
 #[cfg(test)]
 pub(crate) static TEST_AUDIO_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+static ACTIVE_STOPS: std::sync::Mutex<Vec<std::sync::Weak<std::sync::atomic::AtomicBool>>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn register_active_stop(flag: &std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    let mut guard = ACTIVE_STOPS.lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|w| w.strong_count() > 0);
+    guard.push(std::sync::Arc::downgrade(flag));
+}
+
+/// 淡出并停止所有正在播放的流式音频（对应原版 `0x00403540(100)`，供 `GoTitle` 回标题清场使用）。
+///
+/// 触发所有已注册播放流（BGM / VOICE / SE）的停止标志；各播放线程会在下一个缓冲边界
+/// 进入各自的 `fade_out_ms` 淡出收尾（`STOP_FADE_OUT_MS = 100`）。
+pub(crate) fn fade_out_all_ms(duration_ms: u32) {
+    let _ = duration_ms;
+    let mut guard = ACTIVE_STOPS.lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|w| {
+        if let Some(flag) = w.upgrade() {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            false
+        } else {
+            false
+        }
+    });
+}
+
 /// 将 `GasSettings` 的 BGM/VOICE/SE 音量与静音标志即时写入全局运行期状态。
 pub fn apply_gas_settings(s: &fmt_save::GasSettings) {
     use std::sync::atomic::Ordering::Relaxed;
@@ -301,6 +327,7 @@ impl BackgroundBgm {
     /// 不会因为打开容器/解 wav 头而卡住开窗。
     pub fn start(lib: Library, req: PlayRequest) -> Self {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        register_active_stop(&stop);
         let stop_for_thread = std::sync::Arc::clone(&stop);
 
         let handle = std::thread::spawn(move || -> Result<PlayReport, String> {
@@ -493,6 +520,7 @@ pub fn play_with_stop_channel(
     // ③ 打开第一遍的块流。之后每一块由 `BlockReader` 现解现给。
     let mut source = WavChunkSource::new(wav, req.looping)?;
     if let Some(flag) = stop {
+        register_active_stop(&flag);
         source = source.with_stop_flag(flag);
     }
 
@@ -664,5 +692,17 @@ mod tests {
         );
         assert_eq!(runtime_amplitude(AudioChannel::Se), 0.0);
         assert_eq!(CONFIG_STOP_FADE_OUT_MS, 500);
+    }
+
+    #[test]
+    fn fade_out_all_ms_signals_active_streams() {
+        let _guard = TEST_AUDIO_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        register_active_stop(&flag);
+        assert!(!flag.load(std::sync::atomic::Ordering::Relaxed));
+        fade_out_all_ms(STOP_FADE_OUT_MS);
+        assert!(flag.load(std::sync::atomic::Ordering::Relaxed));
     }
 }

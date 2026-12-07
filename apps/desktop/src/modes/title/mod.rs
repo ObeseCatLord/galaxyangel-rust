@@ -577,13 +577,422 @@ pub(crate) fn windowed_title(
 /// 单窗口完整游戏入口：在同一 `EventLoop` / `Window` 内运行标题与子界面，
 /// 点「新游戏」或「读档确认」后直接在原窗口内无缝切入 ADV（不再关闭重启新窗口）。
 pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum OverlayParent {
+        Adv,
+    }
+
     enum GamePhase {
         Title {
             state: SceneState,
             bgm: Option<crate::audio::BackgroundBgm>,
         },
         Adv(crate::modes::adv::AdvSession),
+        Overlay {
+            parent: OverlayParent,
+            suspended_adv: Option<crate::modes::adv::AdvSession>,
+            state: SceneState,
+            bgm: Option<crate::audio::BackgroundBgm>,
+            from_config: bool,
+        },
         Empty,
+    }
+
+    enum PhaseDrive {
+        Input(InputEvent),
+        Frame(f32),
+    }
+
+    enum PhaseTransition {
+        None,
+        StartAdv {
+            loaded_save: Option<saveload::LoadedSaveGame>,
+            sfx: Option<crate::audio::sys_sfx::SysSfx>,
+        },
+        OpenAdvOverlay {
+            request: router::SceneRequest,
+        },
+        OverlayBackToAdv,
+        OverlayLoadSave {
+            loaded_save: saveload::LoadedSaveGame,
+            sfx: Option<crate::audio::sys_sfx::SysSfx>,
+        },
+        OverlayToTitle {
+            sfx: Option<crate::audio::sys_sfx::SysSfx>,
+        },
+    }
+
+    fn pump_phase(
+        slot: &mut GamePhase,
+        drive: PhaseDrive,
+        renderer: &mut Renderer,
+        adv_mode: crate::adv_text::GameMode,
+        exiter: &rt_gfx::window::ExitHandle,
+        anim: &rt_gfx::window::AnimateHandle,
+        cursor: &SharedCursor,
+        title_shot: &mut Option<TitleShot>,
+    ) -> Vec<SpriteDraw> {
+        let mut sprites_out = Vec::new();
+        let transition = match slot {
+            GamePhase::Title { state, bgm } => {
+                let mut sprites = match drive {
+                    PhaseDrive::Input(event) => {
+                        track_cursor_coords(cursor, event);
+                        state.handle(event, renderer)
+                    }
+                    PhaseDrive::Frame(dt) => {
+                        if let Some(shot) = title_shot.as_mut() {
+                            shot.flush(renderer);
+                        }
+                        sync_cursor_scene(cursor, state.scene_name());
+                        let s = state.frame_sprites(dt.min(0.05), renderer);
+                        if state.is_fading_out_to_exit() {
+                            if let Some(b) = bgm.take() {
+                                report_bgm(b.stop());
+                            }
+                        }
+                        s
+                    }
+                };
+                sync_title_bgm(state, bgm);
+                if state.take_exit_request() {
+                    if let Some(b) = bgm.take() {
+                        report_bgm(b.stop());
+                    }
+                    exiter.request_exit();
+                }
+                if let Some(loaded) = state.take_loaded_save() {
+                    println!(
+                        "  [读档] 槽 {} · {} · 时间 {:04}/{:02}/{:02} {:02}:{:02} · {} 个 flag · 场景号 {:?}（同窗切入 ADV）",
+                        loaded.slot + 1,
+                        loaded.path.display(),
+                        loaded.time.year,
+                        loaded.time.month,
+                        loaded.time.day,
+                        loaded.time.hour,
+                        loaded.time.minute,
+                        loaded.flg_popcount,
+                        loaded.target_scene_id
+                    );
+                    if let Some(b) = bgm.take() {
+                        report_bgm(b.stop());
+                    }
+                    let sfx = state.take_sfx();
+                    state.release_gpu(renderer);
+                    PhaseTransition::StartAdv {
+                        loaded_save: Some(loaded),
+                        sfx,
+                    }
+                } else if state.take_new_game_request() {
+                    println!("  [新游戏] 同窗无缝切入 ADV（0000.scn）");
+                    if let Some(b) = bgm.take() {
+                        report_bgm(b.stop());
+                    }
+                    let sfx = state.take_sfx();
+                    state.release_gpu(renderer);
+                    PhaseTransition::StartAdv {
+                        loaded_save: None,
+                        sfx,
+                    }
+                } else {
+                    if matches!(drive, PhaseDrive::Frame(_)) {
+                        if let Some(shot) = title_shot.as_mut() {
+                            shot.maybe_request(
+                                state.scene_name(),
+                                state.is_shot_ready(),
+                                renderer,
+                            );
+                        }
+                        anim.set(true);
+                    }
+                    push_cursor(cursor, &mut sprites, renderer);
+                    sprites_out = sprites;
+                    PhaseTransition::None
+                }
+            }
+            GamePhase::Adv(session) => {
+                match drive {
+                    PhaseDrive::Input(event) => {
+                        session.handle(event);
+                    }
+                    PhaseDrive::Frame(dt) => {
+                        session.tick(dt);
+                        let _ = session.maybe_request_shot(renderer);
+                    }
+                }
+                if let Some(request) = session.take_scene_request() {
+                    PhaseTransition::OpenAdvOverlay { request }
+                } else {
+                    let sprites = session.sprites(renderer);
+                    if matches!(drive, PhaseDrive::Frame(_)) {
+                        session.flush_shot(renderer);
+                    }
+                    anim.set(session.busy());
+                    sprites_out = sprites;
+                    PhaseTransition::None
+                }
+            }
+            GamePhase::Overlay {
+                parent: OverlayParent::Adv,
+                state,
+                ..
+            } => {
+                let mut sprites = match drive {
+                    PhaseDrive::Input(event) => {
+                        track_cursor_coords(cursor, event);
+                        state.handle(event, renderer)
+                    }
+                    PhaseDrive::Frame(dt) => {
+                        sync_cursor_scene(cursor, state.scene_name());
+                        state.frame_sprites(dt.min(0.05), renderer)
+                    }
+                };
+                if let Some(loaded) = state.take_loaded_save() {
+                    println!(
+                        "  [读档] 游戏内读档槽 {} · {}（替换当前 ADV 会话）",
+                        loaded.slot + 1,
+                        loaded.path.display()
+                    );
+                    let sfx = state.take_sfx();
+                    PhaseTransition::OverlayLoadSave {
+                        loaded_save: loaded,
+                        sfx,
+                    }
+                } else if let Some(exit) = state.take_overlay_exit() {
+                    match exit {
+                        state::OverlayExit::BackToParent => PhaseTransition::OverlayBackToAdv,
+                        state::OverlayExit::ToTitle => {
+                            let sfx = state.take_sfx();
+                            PhaseTransition::OverlayToTitle { sfx }
+                        }
+                        state::OverlayExit::Quit => {
+                            exiter.request_exit();
+                            PhaseTransition::None
+                        }
+                    }
+                } else {
+                    if matches!(drive, PhaseDrive::Frame(_)) {
+                        anim.set(true);
+                    }
+                    push_cursor(cursor, &mut sprites, renderer);
+                    sprites_out = sprites;
+                    PhaseTransition::None
+                }
+            }
+            GamePhase::Empty => PhaseTransition::None,
+        };
+
+        match transition {
+            PhaseTransition::None => sprites_out,
+            PhaseTransition::StartAdv { loaded_save, sfx } => {
+                match crate::modes::adv::AdvSession::start(
+                    None,
+                    adv_mode,
+                    renderer,
+                    exiter.clone(),
+                    sfx,
+                    loaded_save,
+                ) {
+                    Ok(mut session) => {
+                        let sprites = session.sprites(renderer);
+                        anim.set(session.busy());
+                        *slot = GamePhase::Adv(session);
+                        sprites
+                    }
+                    Err(e) => {
+                        eprintln!("切入 ADV 失败：{e}");
+                        exiter.request_exit();
+                        Vec::new()
+                    }
+                }
+            }
+            PhaseTransition::OpenAdvOverlay { request } => {
+                let GamePhase::Adv(mut adv) = std::mem::replace(slot, GamePhase::Empty) else {
+                    return Vec::new();
+                };
+                let resolved = match router::resolve(request, None) {
+                    Ok(path) => path,
+                    Err(e) => {
+                        eprintln!("  [叠层] 路由解析失败：{e}");
+                        let sprites = adv.sprites(renderer);
+                        *slot = GamePhase::Adv(adv);
+                        return sprites;
+                    }
+                };
+                let Some(rat_name) = resolved.entry().map(str::to_owned) else {
+                    eprintln!("  [叠层] 路由未返回 .rat 入口：{request:?}");
+                    let sprites = adv.sprites(renderer);
+                    *slot = GamePhase::Adv(adv);
+                    return sprites;
+                };
+                let loaded = match load_scene(&rat_name, renderer) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("  [叠层] 加载场景 {rat_name} 失败：{e}");
+                        let sprites = adv.sprites(renderer);
+                        *slot = GamePhase::Adv(adv);
+                        return sprites;
+                    }
+                };
+                report_scene(&loaded, None, false);
+                let mut state = SceneState::new(loaded, None, true);
+                state.set_overlay_mode(true);
+                if let Some(sfx) = adv.take_sfx() {
+                    state.attach_sfx(sfx);
+                }
+                let from_config = request.kind == router::SceneKind::Config;
+                match request.kind {
+                    router::SceneKind::Config => {
+                        state.set_config_origin(state::ConfigOrigin::InGame);
+                    }
+                    router::SceneKind::Save => {
+                        let snap = adv.snapshot_progress(saveload::now_as_save_time());
+                        state.set_save_snapshot(snap);
+                    }
+                    router::SceneKind::Dialog => {
+                        if request.dialog == Some(router::DialogVariant::GoTitle) {
+                            state.set_pending_dialog(
+                                dialog::DialogKind::GoTitle,
+                                dialog::DialogAction::ReturnToTitle,
+                                "",
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+                state.enter_submode();
+                state.started = Some(Instant::now());
+                state.prepare_gpu(renderer);
+                sync_cursor_scene(cursor, state.scene_name());
+                let mut sprites = state.sprites();
+                push_cursor(cursor, &mut sprites, renderer);
+                anim.set(true);
+                *slot = GamePhase::Overlay {
+                    parent: OverlayParent::Adv,
+                    suspended_adv: Some(adv),
+                    state,
+                    bgm: None,
+                    from_config,
+                };
+                sprites
+            }
+            PhaseTransition::OverlayBackToAdv => {
+                let GamePhase::Overlay {
+                    mut suspended_adv,
+                    mut state,
+                    mut bgm,
+                    from_config,
+                    ..
+                } = std::mem::replace(slot, GamePhase::Empty)
+                else {
+                    return Vec::new();
+                };
+                if let Some(b) = bgm.take() {
+                    report_bgm(b.stop());
+                }
+                let sfx = state.take_sfx();
+                state.release_gpu(renderer);
+                if let Some(mut adv) = suspended_adv.take() {
+                    adv.attach_sfx(sfx);
+                    if from_config {
+                        let path = config::gas1_io::default_settings_path();
+                        if let Ok(gas1) = config::gas1_io::load_or_default(&path) {
+                            adv.apply_runtime_config(&gas1.settings);
+                        }
+                    }
+                    let sprites = adv.sprites(renderer);
+                    anim.set(adv.busy());
+                    *slot = GamePhase::Adv(adv);
+                    sprites
+                } else {
+                    report_sys_sfx(sfx);
+                    Vec::new()
+                }
+            }
+            PhaseTransition::OverlayLoadSave { loaded_save, sfx } => {
+                let GamePhase::Overlay {
+                    suspended_adv,
+                    mut state,
+                    mut bgm,
+                    ..
+                } = std::mem::replace(slot, GamePhase::Empty)
+                else {
+                    report_sys_sfx(sfx);
+                    return Vec::new();
+                };
+                if let Some(b) = bgm.take() {
+                    report_bgm(b.stop());
+                }
+                drop(suspended_adv);
+                state.release_gpu(renderer);
+                match crate::modes::adv::AdvSession::start(
+                    None,
+                    adv_mode,
+                    renderer,
+                    exiter.clone(),
+                    sfx,
+                    Some(loaded_save),
+                ) {
+                    Ok(mut session) => {
+                        let sprites = session.sprites(renderer);
+                        anim.set(session.busy());
+                        *slot = GamePhase::Adv(session);
+                        sprites
+                    }
+                    Err(e) => {
+                        eprintln!("读档切入 ADV 失败：{e}");
+                        exiter.request_exit();
+                        Vec::new()
+                    }
+                }
+            }
+            PhaseTransition::OverlayToTitle { sfx } => {
+                let GamePhase::Overlay {
+                    suspended_adv,
+                    mut state,
+                    mut bgm,
+                    ..
+                } = std::mem::replace(slot, GamePhase::Empty)
+                else {
+                    report_sys_sfx(sfx);
+                    return Vec::new();
+                };
+                if let Some(b) = bgm.take() {
+                    report_bgm(b.stop());
+                }
+                drop(suspended_adv);
+                state.release_gpu(renderer);
+                match load_scene(DEFAULT_TITLE_SCENE, renderer) {
+                    Ok(loaded) => {
+                        report_scene(&loaded, None, true);
+                        let mut next_state = SceneState::new(loaded, None, true);
+                        next_state.enter_submode();
+                        if let Some(sfx) = sfx {
+                            next_state.attach_sfx(sfx);
+                        }
+                        next_state.started = Some(Instant::now());
+                        next_state.prepare_gpu(renderer);
+                        sync_cursor_scene(cursor, next_state.scene_name());
+                        let mut next_bgm = start_title_bgm();
+                        sync_title_bgm(&next_state, &mut next_bgm);
+                        let mut sprites = next_state.sprites();
+                        push_cursor(cursor, &mut sprites, renderer);
+                        anim.set(true);
+                        *slot = GamePhase::Title {
+                            state: next_state,
+                            bgm: next_bgm,
+                        };
+                        sprites
+                    }
+                    Err(e) => {
+                        eprintln!("回标题加载 {DEFAULT_TITLE_SCENE} 失败：{e}");
+                        report_sys_sfx(sfx);
+                        exiter.request_exit();
+                        Vec::new()
+                    }
+                }
+            }
+        }
     }
 
     let scene = DEFAULT_SCENE.to_owned();
@@ -597,7 +1006,9 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
 
     let mut initial_bgm = start_title_bgm();
     let mut sys_sfx = Some(start_sys_sfx());
-    let mut title_shot = TitleShot::from_env();
+    let title_shot: Rc<RefCell<Option<TitleShot>>> = Rc::new(RefCell::new(TitleShot::from_env()));
+    let input_shot = Rc::clone(&title_shot);
+    let frame_shot = Rc::clone(&title_shot);
 
     let cursor: SharedCursor = Rc::new(RefCell::new(None));
     let ready_cursor = Rc::clone(&cursor);
@@ -651,166 +1062,31 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
         }))
         .on_input(Box::new(move |event: InputEvent, renderer: &mut Renderer| {
             let mut slot = input_phase.borrow_mut();
-            let switch_to_adv: Option<(
-                Option<saveload::LoadedSaveGame>,
-                Option<crate::audio::sys_sfx::SysSfx>,
-            )> =
-                match &mut *slot {
-                    GamePhase::Title { state, bgm } => {
-                        track_cursor_coords(&input_cursor, event);
-                        let mut sprites = state.handle(event, renderer);
-                        sync_title_bgm(state, bgm);
-                        if state.take_exit_request() {
-                            input_exiter.request_exit();
-                        }
-                        if let Some(loaded) = state.take_loaded_save() {
-                            println!(
-                                "  [读档] 槽 {} · {} · 时间 {:04}/{:02}/{:02} {:02}:{:02} · {} 个 flag · 场景号 {:?}（同窗切入 ADV）",
-                                loaded.slot + 1,
-                                loaded.path.display(),
-                                loaded.time.year,
-                                loaded.time.month,
-                                loaded.time.day,
-                                loaded.time.hour,
-                                loaded.time.minute,
-                                loaded.flg_popcount,
-                                loaded.target_scene_id
-                            );
-                            if let Some(b) = bgm.take() {
-                                report_bgm(b.stop());
-                            }
-                            let sfx = state.take_sfx();
-                            state.release_gpu(renderer);
-                            Some((Some(loaded), sfx))
-                        } else if state.take_new_game_request() {
-                            println!("  [新游戏] 同窗无缝切入 ADV（0000.scn）");
-                            if let Some(b) = bgm.take() {
-                                report_bgm(b.stop());
-                            }
-                            let sfx = state.take_sfx();
-                            state.release_gpu(renderer);
-                            Some((None, sfx))
-                        } else {
-                            push_cursor(&input_cursor, &mut sprites, renderer);
-                            return sprites;
-                        }
-                    }
-                    GamePhase::Adv(session) => {
-                        session.handle(event);
-                        input_anim.set(session.busy());
-                        return session.sprites(renderer);
-                    }
-                    GamePhase::Empty => return Vec::new(),
-                };
-
-            if let Some((loaded_save, sfx)) = switch_to_adv {
-                match crate::modes::adv::AdvSession::start(
-                    None,
-                    adv_mode,
-                    renderer,
-                    input_exiter.clone(),
-                    sfx,
-                    loaded_save,
-                ) {
-                    Ok(mut session) => {
-                        let sprites = session.sprites(renderer);
-                        input_anim.set(session.busy());
-                        *slot = GamePhase::Adv(session);
-                        return sprites;
-                    }
-                    Err(e) => {
-                        eprintln!("切入 ADV 失败：{e}");
-                        input_exiter.request_exit();
-                    }
-                }
-            }
-            Vec::new()
+            let mut shot = input_shot.borrow_mut();
+            pump_phase(
+                &mut slot,
+                PhaseDrive::Input(event),
+                renderer,
+                adv_mode,
+                &input_exiter,
+                &input_anim,
+                &input_cursor,
+                &mut shot,
+            )
         }))
         .on_frame(Box::new(move |dt: f32, renderer: &mut Renderer| {
             let mut slot = frame_phase.borrow_mut();
-            let switch_to_adv: Option<(
-                Option<saveload::LoadedSaveGame>,
-                Option<crate::audio::sys_sfx::SysSfx>,
-            )> =
-                match &mut *slot {
-                    GamePhase::Title { state, bgm } => {
-                        if let Some(shot) = title_shot.as_mut() {
-                            shot.flush(renderer);
-                        }
-                        sync_cursor_scene(&frame_cursor, state.scene_name());
-                        let mut sprites = state.frame_sprites(dt.min(0.05), renderer);
-                        sync_title_bgm(state, bgm);
-                        if state.is_fading_out_to_exit() {
-                            if let Some(b) = bgm.take() {
-                                report_bgm(b.stop());
-                            }
-                        }
-                        if state.take_exit_request() {
-                            if let Some(b) = bgm.take() {
-                                report_bgm(b.stop());
-                            }
-                            frame_exiter.request_exit();
-                        }
-                        if let Some(loaded) = state.take_loaded_save() {
-                            if let Some(b) = bgm.take() {
-                                report_bgm(b.stop());
-                            }
-                            let sfx = state.take_sfx();
-                            state.release_gpu(renderer);
-                            Some((Some(loaded), sfx))
-                        } else if state.take_new_game_request() {
-                            if let Some(b) = bgm.take() {
-                                report_bgm(b.stop());
-                            }
-                            let sfx = state.take_sfx();
-                            state.release_gpu(renderer);
-                            Some((None, sfx))
-                        } else {
-                            if let Some(shot) = title_shot.as_mut() {
-                                shot.maybe_request(
-                                    state.scene_name(),
-                                    state.is_shot_ready(),
-                                    renderer,
-                                );
-                            }
-                            push_cursor(&frame_cursor, &mut sprites, renderer);
-                            anim.set(true);
-                            return sprites;
-                        }
-                    }
-                    GamePhase::Adv(session) => {
-                        session.tick(dt);
-                        let _ = session.maybe_request_shot(renderer);
-                        let sprites = session.sprites(renderer);
-                        session.flush_shot(renderer);
-                        anim.set(session.busy());
-                        return sprites;
-                    }
-                    GamePhase::Empty => return Vec::new(),
-                };
-
-            if let Some((loaded_save, sfx)) = switch_to_adv {
-                match crate::modes::adv::AdvSession::start(
-                    None,
-                    adv_mode,
-                    renderer,
-                    frame_exiter.clone(),
-                    sfx,
-                    loaded_save,
-                ) {
-                    Ok(mut session) => {
-                        let sprites = session.sprites(renderer);
-                        anim.set(session.busy());
-                        *slot = GamePhase::Adv(session);
-                        return sprites;
-                    }
-                    Err(e) => {
-                        eprintln!("切入 ADV 失败：{e}");
-                        frame_exiter.request_exit();
-                    }
-                }
-            }
-            Vec::new()
+            let mut shot = frame_shot.borrow_mut();
+            pump_phase(
+                &mut slot,
+                PhaseDrive::Frame(dt),
+                renderer,
+                adv_mode,
+                &frame_exiter,
+                &anim,
+                &frame_cursor,
+                &mut shot,
+            )
         }));
 
     let result = app.run();
@@ -823,6 +1099,18 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
         }
         GamePhase::Adv(session) => {
             report_sys_sfx(session.take_sfx());
+        }
+        GamePhase::Overlay {
+            suspended_adv,
+            state,
+            bgm,
+            ..
+        } => {
+            if let Some(b) = bgm.take() {
+                report_bgm(b.stop());
+            }
+            report_sys_sfx(state.take_sfx());
+            drop(suspended_adv.take());
         }
         GamePhase::Empty => {}
     }

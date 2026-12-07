@@ -37,10 +37,11 @@
 //! | `DISABLE_A` | `poscr03.rat` | 游戏内受限项 |
 //! | `DISABLE_AV` | `poscr04.rat` | 双禁用 |
 //!
-//! `docs/35` §3.3.5 的结论是：决定走哪条的分支条件是 `VOICE` 试听样本能否加载，
-//! 而在本构建里可达的只有 `CONFIG`（`poscr01`）。所以本模块只提供
-//! [`is_config_scene`] 做**识别**，不实现「该用哪个变体」的判据 ——
-//! 那需要试听样本的加载结果，属于接线层的事，编一个判据只会误导。
+//! `docs/35` §3.3.5 的结论是：决定走哪条的分支条件是 `VOICE` 试听样本能否加载
+//! （对应 [`Restrictions::voice`]），以及是否从游戏内菜单进入
+//! （对应 [`Restrictions::restricted_items`]，禁用 `20..=22`）。
+//! 本模块提供 [`Restrictions`]、[`Restrictions::variant_for`] / [`Restrictions::key_for`]
+//! 与 [`is_config_scene`]，供路由表和 `ConfigSession` 共用。
 //!
 //! # 本模块不负责
 //!
@@ -72,6 +73,63 @@ const CONFIG_VARIANTS: [(&str, &str, Option<&str>); 4] = [
 ];
 
 const TEX16_VARIANTS: [&str; 4] = ["coscr01.rat", "coscr02.rat", "coscr03.rat", "coscr04.rat"];
+
+/// `CONFIG` 界面的能力限制（对应 `config.tbl` 的 `CONFIG` / `DISABLE_V` / `DISABLE_A` / `DISABLE_AV`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Restrictions {
+    /// `DISABLE_V`：VOICE 试听不可用时禁用语音行（按钮 `30..=35`）。
+    pub voice: bool,
+    /// `DISABLE_A`：游戏内（`ADV`）打开设置时禁用受限项（按钮 `20..=22`）。
+    pub restricted_items: bool,
+}
+
+impl Restrictions {
+    /// 无限制（标题菜单进入且语音试听可用）。
+    pub(crate) const fn none() -> Self {
+        Self {
+            voice: false,
+            restricted_items: false,
+        }
+    }
+
+    /// 对应的 `config.tbl` `TEX32` 键名。
+    pub(crate) const fn key_for(self) -> &'static str {
+        match (self.voice, self.restricted_items) {
+            (false, false) => "CONFIG",
+            (true, false) => "DISABLE_V",
+            (false, true) => "DISABLE_A",
+            (true, true) => "DISABLE_AV",
+        }
+    }
+
+    /// 对应的 `TEX32` 场景 `.rat` 文件名（`poscr01..04.rat`）。
+    pub(crate) const fn variant_for(self) -> &'static str {
+        match (self.voice, self.restricted_items) {
+            (false, false) => CONFIG_VARIANTS[0].1,
+            (true, false) => CONFIG_VARIANTS[1].1,
+            (false, true) => CONFIG_VARIANTS[2].1,
+            (true, true) => CONFIG_VARIANTS[3].1,
+        }
+    }
+}
+
+/// 根据 `.rat` 文件名判断是否属于 `DISABLE_V` / `DISABLE_AV` 变体（`poscr02`/`poscr04`/`coscr02`/`coscr04`）。
+pub(crate) fn scene_disables_voice(name: &str) -> bool {
+    let leaf = super::dialog::rat_leaf(name);
+    leaf.eq_ignore_ascii_case("poscr02.rat")
+        || leaf.eq_ignore_ascii_case("poscr04.rat")
+        || leaf.eq_ignore_ascii_case("coscr02.rat")
+        || leaf.eq_ignore_ascii_case("coscr04.rat")
+}
+
+/// 根据 `.rat` 文件名判断是否属于 `DISABLE_A` / `DISABLE_AV` 变体（`poscr03`/`poscr04`/`coscr03`/`coscr04`）。
+pub(crate) fn scene_disables_restricted(name: &str) -> bool {
+    let leaf = super::dialog::rat_leaf(name);
+    leaf.eq_ignore_ascii_case("poscr03.rat")
+        || leaf.eq_ignore_ascii_case("poscr04.rat")
+        || leaf.eq_ignore_ascii_case("coscr03.rat")
+        || leaf.eq_ignore_ascii_case("coscr04.rat")
+}
 
 /// 四张 `CONFIG` 变体的文件名（`poscr01..04.rat`）。
 pub(crate) fn variant_rat_names() -> [&'static str; 4] {
