@@ -233,13 +233,26 @@ impl HubArchive {
         &self.volumes
     }
 
-    /// 按 hash 查条目（利用索引的 hash 升序做二分）。
+    /// 按 hash 查条目。相同 ID 时返回索引中第一个匹配条目。
     pub fn find_by_hash(&self, hash: u32) -> Option<&Entry> {
         let pos = self
             .by_hash
-            .binary_search_by_key(&hash, |&i| self.entries[i as usize].hash)
-            .ok()?;
-        self.entries.get(self.by_hash[pos] as usize)
+            .partition_point(|&i| self.entries[i as usize].hash < hash);
+        let index = *self.by_hash.get(pos)? as usize;
+        let entry = &self.entries[index];
+        (entry.hash == hash).then_some(entry)
+    }
+
+    /// 按使用指定版本路径规则的 CP932 文件名查找条目。
+    ///
+    /// `path` 是传给原版 `OpenInternalFile` 的路径。虚拟路径中的容器前缀
+    /// （`gadat000.pak+`）由调用方处理。
+    pub fn find_by_cp932_path(
+        &self,
+        path: &[u8],
+        scope: nametable::FilenameScope,
+    ) -> Option<&Entry> {
+        self.find_by_hash(nametable::filehash_cp932(path, scope)?)
     }
 
     // ------------------------------------------------------------------
