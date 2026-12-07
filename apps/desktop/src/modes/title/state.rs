@@ -726,8 +726,14 @@ impl SceneState {
                     audio.is_available()
                 );
             }
+            let mut preview = self.open_preview_audio();
+            if !mapping::VolumeRow::Bgm.is_muted(&session.editing().settings) {
+                preview.play(super::config::preview::PreviewKind::Bgm {
+                    gain: mapping::VolumeRow::Bgm.volume(&session.editing().settings),
+                });
+            }
             self.config = Some(session);
-            self.config_preview = Some(self.open_preview_audio());
+            self.config_preview = Some(preview);
         }
 
         // ---- ALBUM：`Album.tbl` + 状态机（跨场景保留）----
@@ -1391,6 +1397,19 @@ impl SceneState {
         }
     }
 
+    fn handle_focus_change_for_mgr(&mut self, mgr: &RatButtonManager, change: FocusChange) {
+        let Some(button_id) = change.entered() else {
+            return;
+        };
+        let notify_flags = mgr
+            .button(button_id)
+            .map(|e| e.notify_flags)
+            .unwrap_or(0);
+        if notify_flags & NOTIFY_HOVER_SOUND != 0 {
+            self.play_hover_sfx();
+        }
+    }
+
     /// 按墙钟重采一次 tick：**单调不减**、到 `rest_tick` 封顶。
     ///
     /// # 为什么必须单调不减（这条是实测踩出来的）
@@ -1725,7 +1744,7 @@ impl SceneState {
                         ((bar.bgm_fade_secs / 0.2).clamp(0.0, 1.0) * 255.0).round() as u8,
                     )) * u16::from(bgm_reveal_alpha))
                         / 255) as u8;
-                    let mut push_bgm_visual = |idx: usize, alpha: u8| {
+                    let mut push_bgm_visual = |idx: usize, alpha: u8, draw_digits: bool| {
                         if alpha == 0 {
                             return;
                         }
@@ -1744,7 +1763,7 @@ impl SceneState {
                                 ));
                             }
                         }
-                        if bar.bgm_digits.len() == 10 {
+                        if draw_digits && bar.bgm_digits.len() == 10 {
                             let num = idx + 1;
                             if num >= 10 {
                                 let (t_tex, tw, th, _tprio) = bar.bgm_digits[(num / 10) % 10];
@@ -1782,9 +1801,10 @@ impl SceneState {
                         }
                     };
                     if let Some(prev_idx) = bar.prev_bgm_index {
-                        push_bgm_visual(prev_idx, bgm_out);
+                        let same_digits = ((prev_idx + 1) >= 10) == ((album.bgm_index() + 1) >= 10);
+                        push_bgm_visual(prev_idx, bgm_out, same_digits);
                     }
-                    push_bgm_visual(album.bgm_index(), bgm_in);
+                    push_bgm_visual(album.bgm_index(), bgm_in, true);
                 }
                 if let Some(mask) = bar.mask.as_ref() {
                     let idle_mask_mgr = RatButtonManager::from_rat_filtered(&mask.rat, |_| false);
@@ -2068,7 +2088,13 @@ impl SceneState {
         let change = bar
             .buttons
             .on_mouse_move_reported(&plan, &bar.scene.rat, x, y, false);
-        self.handle_focus_change(change);
+        let hover_nf = change
+            .entered()
+            .and_then(|id| bar.buttons.button(id).map(|e| e.notify_flags))
+            .unwrap_or(0);
+        if hover_nf & NOTIFY_HOVER_SOUND != 0 {
+            self.play_hover_sfx();
+        }
     }
 
     /// `Esc` / 返回：**先播取消音效**（`se_id = 2` → `ses_0002.wav`），
@@ -2086,6 +2112,13 @@ impl SceneState {
     /// 所以「Esc 返回」与「Esc 退出」都响同一个音 —— 判据只有「按了 Esc」这一条。
     pub(super) fn request_cancel(&mut self) -> Option<String> {
         if self.fading_out {
+            return None;
+        }
+        // `sub_416120`: SAVELOAD 入场动画未播完（`this[7] & 8 == 0`）时，Esc 静默忽略。
+        if SaveLoadMode::from_scene_name(&self.scene.name).is_some()
+            && self.play_anims
+            && self.tick < self.rest_tick
+        {
             return None;
         }
         self.play_cancel_sfx();
@@ -2830,8 +2863,8 @@ impl SceneState {
                 match self.history.last().cloned() {
                     Some(parent) => self.pending = Some(PendingJump::Pop(parent)),
                     None => {
-                        println!("             → 无上级场景，关闭当前存取档窗口");
-                        self.exit_requested = true;
+                        println!("             → 无上级场景，播退场关闭当前存取档窗口");
+                        self.request_exit_with_fade();
                     }
                 }
             }
@@ -3202,7 +3235,19 @@ impl SceneState {
         let change = bar
             .buttons
             .on_mouse_move_reported(&plan, &bar.scene.rat, x, y, false);
-        self.handle_focus_change(change);
+        let hover_nf = change
+            .entered()
+            .and_then(|id| bar.buttons.button(id).map(|e| e.notify_flags))
+            .unwrap_or(0);
+        let click_nf = bar
+            .buttons
+            .button(button_id)
+            .map(|e| e.notify_flags)
+            .unwrap_or(0);
+        if hover_nf & NOTIFY_HOVER_SOUND != 0 {
+            self.play_hover_sfx();
+        }
+        self.play_commit_sfx(click_nf);
         println!("点击 ({x:.0}, {y:.0}) → [ALBUM] 底部栏 buttonID {button_id}");
         // 主场景那边把焦点清掉，免得画面同时高亮两个按钮
         self.button_mgr.clear_focus();
@@ -3232,7 +3277,7 @@ impl SceneState {
                     .button_mgr
                     .on_mouse_move_reported(&plan, &modal.scene.rat, x, y, false);
                 modal.sync_selected_to_focus_if_any();
-                self.handle_focus_change(change);
+                self.handle_focus_change_for_mgr(&modal.button_mgr, change);
             }
             InputEvent::Click { x, y } => {
                 let plan = plan_frame_dual(&modal.scene.rat, modal.tick, modal.loop_tick, &modal.scene.table);
@@ -3240,7 +3285,7 @@ impl SceneState {
                     let change = modal
                         .button_mgr
                         .on_mouse_move_reported(&plan, &modal.scene.rat, x, y, false);
-                    self.handle_focus_change(change);
+                    self.handle_focus_change_for_mgr(&modal.button_mgr, change);
                     if let Some(commit) = modal.button_mgr.on_lbutton_up(false) {
                         self.play_commit_sfx(commit.notify_flags);
                         resolved_button = Some(commit.button_id);
@@ -3271,8 +3316,15 @@ impl SceneState {
                 }
             }
         }
-        if self.modal_resolution.is_some() {
-            if self.play_anims && modal.fade_out_target > modal.rest_tick {
+        if let Some(res) = self.modal_resolution.as_ref() {
+            let skip_modal_fade = matches!(
+                res,
+                DialogResolution::Confirmed(DialogAction::ReturnToTitle)
+            ) && self
+                .pending_dialog
+                .as_ref()
+                .is_some_and(|d| d.kind == DialogKind::GoTitle);
+            if !skip_modal_fade && self.play_anims && modal.fade_out_target > modal.rest_tick {
                 modal.fading_out = true;
                 modal.playing = true;
                 modal.tick = modal.tick.max(modal.rest_tick);
@@ -3280,6 +3332,9 @@ impl SceneState {
                 modal.elapsed_secs = (modal.tick as f32) * (ms_per_frame as f32) / 1000.0;
                 self.modal = Some(modal);
             } else if let Some(res) = self.modal_resolution.take() {
+                let mut ids = Vec::new();
+                modal.collect_all_texture_ids(&mut ids);
+                self.stale_textures.extend(ids);
                 self.apply_dialog_resolution_modal(res);
             }
         } else {

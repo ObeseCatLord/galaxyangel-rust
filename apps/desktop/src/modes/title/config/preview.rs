@@ -90,14 +90,14 @@ impl PreviewKind {
         }
     }
 
-    /// 播放请求：循环 + 3000 ms 淡入（原版 `PlayWave(值槽, 1, 0xBB8)`），
-    /// 停止走 100 ms 淡出（`StopWave` 内置，`docs/38` §4.7）。
+    /// 播放请求：只有 BGM 行循环 + 3000 ms 淡入（原版 `PlayWave(值槽, 1, 0xBB8)`），
+    /// VOICE / SE 只播一次（`PlayWave(值槽, 0, ...)`），停止走 100 ms 淡出。
     fn request(self) -> PlayRequest {
         PlayRequest {
             key: asset_source::AssetKey::path(self.file_name()),
             gain: self.gain(),
             fade_in_ms: gain::DEFAULT_FADE_IN_MS,
-            looping: true,
+            looping: matches!(self, Self::Bgm { .. }),
             max_secs: None,
             fade_out_ms: crate::audio::STOP_FADE_OUT_MS,
         }

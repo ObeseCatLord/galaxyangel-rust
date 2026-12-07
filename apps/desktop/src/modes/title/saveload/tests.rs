@@ -350,7 +350,8 @@ fn newest_slot_is_chosen_by_timestamp_not_by_slot_index() {
     // 槽 2 与槽 0 只差 2 毫秒 —— 毫秒必须参与比较
     assert_eq!(table.newest_slot_index(), Some(2));
     assert_eq!(table.locked_button_id(SaveLoadMode::Load), Some(212));
-    assert_eq!(table.locked_button_id(SaveLoadMode::Save), Some(232));
+    // 存档模式优先锁定第一个空槽（槽 1 = 231，sub_414AF0 / sub_4152D0）
+    assert_eq!(table.locked_button_id(SaveLoadMode::Save), Some(231));
 }
 
 /// 每一个时间字段都要参与比较（年 / 月 / 日 / 时 / 分 / 秒 / 毫秒）。
@@ -545,9 +546,9 @@ fn disabled_buttons_are_load_mode_only() {
         "存档模式 11 个槽全部可写"
     );
 
-    // 最新槽在两个模式里都是锁定项
+    // 读档模式锁定最新槽（216），存档模式优先锁定第一个空槽（槽 0 = 230）
     assert_eq!(table.locked_button_id(SaveLoadMode::Load), Some(216));
-    assert_eq!(table.locked_button_id(SaveLoadMode::Save), Some(236));
+    assert_eq!(table.locked_button_id(SaveLoadMode::Save), Some(230));
 }
 
 // ---------------------------------------------------------------------------
@@ -653,7 +654,7 @@ fn sync_in_save_mode_leaves_every_slot_enabled() {
     let mut mgr = slot_button_manager(SaveLoadMode::Save);
     let (disabled, locked) = table.sync_button_states(SaveLoadMode::Save, &mut mgr);
     assert!(disabled.is_empty());
-    assert_eq!(locked, Some(235));
+    assert_eq!(locked, Some(231));
 
     for slot in 0..SLOT_COUNT {
         let id = 230 + slot as i32;
@@ -661,11 +662,11 @@ fn sync_in_save_mode_leaves_every_slot_enabled() {
         assert!(entry.enabled, "槽 {slot} 在存档模式下必须可用");
         assert_eq!(
             entry.locked,
-            slot == 5,
-            "槽 {slot} 的锁定状态（最新槽是 5）"
+            slot == 1,
+            "槽 {slot} 的锁定状态（存档模式锁定第一个空槽 1）"
         );
     }
-    assert_eq!(mgr.visual_for(235), ButtonVisual::Locked);
+    assert_eq!(mgr.visual_for(231), ButtonVisual::Locked);
     assert_eq!(mgr.visual_for(230), ButtonVisual::Normal);
     // 返回按钮（242）不该被碰
     assert_eq!(mgr.visual_for(242), ButtonVisual::Normal);

@@ -2447,9 +2447,9 @@ fn saveload_save_mode_writes_a_real_save_file_after_confirmation() {
     assert_eq!(table.occupied_count(), 1, "刚写的槽必须被扫到");
     assert!(!table.is_empty(2));
     assert_eq!(
-        state.button_locked(232),
+        state.button_locked(230),
         true,
-        "刚写的槽是最新的，必须 %sl 高亮"
+        "存档模式锁定第一个空槽（槽 0 = 230）"
     );
 
     // ④ 再点同一个槽（现在非空）→ 弹 overwrite（type = 3 = pdscr02.rat）

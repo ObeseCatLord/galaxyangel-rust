@@ -414,13 +414,17 @@ impl SlotTable {
         }
     }
 
-    /// 需要 `%sl` 锁定高亮的按钮（最新非空槽）。
-    ///
-    /// `0x00415169..0x0041518D`：`FindNewestSlot` 返回 `-1` 就整个跳过，
-    /// 否则 `LockRatButton(newest + 0xD2/0xE6, 1)`。
+    /// 需要 `%sl` 锁定高亮的按钮（`sub_414AF0` `16621..16631`）：
+    /// - 读档模式（`Load`）：锁定最新非空槽（`sub_415320`）；
+    /// - 存档模式（`Save`）：优先锁定第一个空槽（`sub_4152D0`），全满时才回退最新槽（`sub_415320`）。
     pub(crate) fn locked_button_id(&self, mode: SaveLoadMode) -> Option<i32> {
-        let newest = self.newest_slot_index()?;
-        mode.slot_button_id(newest)
+        let idx = match mode {
+            SaveLoadMode::Load => self.newest_slot_index()?,
+            SaveLoadMode::Save => (0..SLOT_COUNT)
+                .find(|&i| self.is_empty(i))
+                .or_else(|| self.newest_slot_index())?,
+        };
+        mode.slot_button_id(idx)
     }
 
     /// 把「空槽禁用 + 最新槽锁定」一次性同步到按钮管理器。
