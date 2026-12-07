@@ -318,6 +318,17 @@ struct MenuScene {
 }
 
 impl MenuScene {
+    /// 释放菜单场景已上传到 GPU 的基础贴图与四态变体贴图。
+    #[allow(dead_code)]
+    fn release_gpu(&self, renderer: &mut Renderer) {
+        for id in self.ids.iter().flatten().copied() {
+            renderer.free_texture(id);
+        }
+        for &(id, _, _) in self.variant_ids.values() {
+            renderer.free_texture(id);
+        }
+    }
+
     /// 推进 `dt` 秒。返回 `true` 表示退场动画刚播完，宿主应关闭菜单。
     fn advance(&mut self, dt: f32) -> bool {
         if self.phase == MenuPhase::Ready {
@@ -661,6 +672,18 @@ impl Menu {
         self.buttons.clear();
         self.selected = 0;
         self.pending_action = None;
+    }
+
+    /// 关闭菜单并释放 `MenuScene` 已上传到 GPU 的贴图（`ids` 与 `variant_ids`）。
+    ///
+    /// 有 `Renderer` 的宿主路径应调用本方法，避免反复开关菜单导致贴图泄漏；
+    /// 无 GPU 的单测继续使用 [`Self::close`]。
+    #[allow(dead_code)]
+    pub(super) fn close_with_renderer(&mut self, renderer: &mut Renderer) {
+        if let Some(scene) = self.scene.take() {
+            scene.release_gpu(renderer);
+        }
+        self.close();
     }
 
     /// 消费一次已确认的换场动作（如果有）。

@@ -2868,3 +2868,105 @@ fn overlay_save_snapshot_writes_real_flags_to_slot() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn overlay_kind_dialog_prepends_frozen_adv_sprites() {
+    use rt_gfx::{SpriteDraw, TextureId};
+
+    let adv = vec![
+        SpriteDraw::new(TextureId(1), 0.0, 0.0),
+        SpriteDraw::new(TextureId(2), 10.0, 20.0),
+    ];
+    let over = vec![SpriteDraw::new(TextureId(99), 100.0, 120.0)];
+    let out = super::compose_overlay_sprites(super::OverlayKind::Dialog, adv, over);
+    assert_eq!(out.len(), 3);
+    assert_eq!(out[0].texture, TextureId(1));
+    assert_eq!(out[1].texture, TextureId(2));
+    assert_eq!(out[2].texture, TextureId(99));
+}
+
+#[test]
+fn overlay_kind_subscene_does_not_prepend_adv_sprites() {
+    use rt_gfx::{SpriteDraw, TextureId};
+
+    let adv = vec![
+        SpriteDraw::new(TextureId(1), 0.0, 0.0),
+        SpriteDraw::new(TextureId(2), 10.0, 20.0),
+    ];
+    let over = vec![SpriteDraw::new(TextureId(77), 50.0, 60.0)];
+    let out = super::compose_overlay_sprites(super::OverlayKind::SubScene, adv, over);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].texture, TextureId(77));
+}
+
+#[test]
+fn overlay_exit_never_emits_empty_frame() {
+    use rt_gfx::{SpriteDraw, TextureId};
+
+    use super::state::PendingResult;
+
+    // 当叠层在 PendingResult::Freed 帧不再产出自身精灵时，Dialog 仍保留冻结的 ADV 底图帧，不会吐出空画面。
+    assert_ne!(PendingResult::Freed, PendingResult::Switched);
+    let adv = vec![SpriteDraw::new(TextureId(1), 0.0, 0.0)];
+    let out = super::compose_overlay_sprites(super::OverlayKind::Dialog, adv, Vec::new());
+    assert!(!out.is_empty());
+    assert_eq!(out[0].texture, TextureId(1));
+}
+
+#[test]
+fn stall_does_not_skip_fade() {
+    use std::time::{Duration, Instant};
+
+    use super::state::SceneState;
+
+    let mut loaded = synthetic_loaded_scene("ptscr00.rat", &[1, 2]);
+    loaded.rat.fade_in = 10;
+    loaded.rat.fade_out = 20;
+    let mut state = SceneState::new(loaded, None, true).with_silent_audio();
+    // 模拟一次 5 秒的窗口卡顿/最小化（started 墙钟已远远超过淡入时长）
+    state.started = Some(Instant::now() - Duration::from_secs(5));
+    for _ in 0..3 {
+        state.advance_by(1.0 / 60.0);
+    }
+    // 即使随后发生输入（不再调用 resample_tick），tick 也只能按帧间隔单调推进，不能跳到 rest_tick
+    state.select(1);
+    assert!(
+        state.tick_for_test() < state.rest_tick_for_test(),
+        "卡顿后不应跳过淡入：tick={} rest_tick={}",
+        state.tick_for_test(),
+        state.rest_tick_for_test()
+    );
+}
+
+#[test]
+fn go_title_dialog_cancel_has_non_empty_target() {
+    use super::dialog::{DialogAction, DialogKind};
+    use super::state::{OverlayExit, SceneState};
+
+    let mut state = SceneState::new(
+        synthetic_loaded_scene("pdscr03.rat", &[110, 111]),
+        None,
+        false,
+    )
+    .with_silent_audio();
+    state.set_overlay_mode(true);
+    state.set_pending_dialog(
+        DialogKind::GoTitle,
+        DialogAction::ReturnToTitle,
+        super::DEFAULT_TITLE_SCENE,
+    );
+    state.set_overlay_exit_kind(Some(OverlayExit::BackToParent));
+    state.enter_submode();
+
+    let pending = state.pending_dialog().expect("GoTitle 弹窗应已挂起");
+    assert!(
+        !pending.return_scene.is_empty(),
+        "GoTitle 弹窗的 return_scene 不得为空"
+    );
+    assert_eq!(pending.return_scene, super::DEFAULT_TITLE_SCENE);
+
+    // 即使 overlay 内已有历史栈，取消也不会把空字符串压入 PendingJump::Push("")
+    state.push_history_for_test("pfscr00.rat");
+    state.request_cancel();
+    assert_ne!(state.pending_jump_for_test(), Some(""));
+}
