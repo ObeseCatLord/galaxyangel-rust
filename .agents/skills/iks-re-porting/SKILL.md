@@ -12,7 +12,7 @@ description: >-
 
 1. **反汇编与 PE 校验（证据底线 & 查表提效）**：
    - `python tools/disasm.py <VA> -n <count>`（基于 `pefile` + `capstone`，直接反汇编 `D:\ga\{GA_chs.exe, Iks2DGrp.dll, IksApp.dll, IksBase.dll, IksSnd.dll}`）。
-   - **禁止整本通读大 `.c` 文件**：全量伪 C 文件（`target/ida_pseudo/*.c`）达 3–4MB，必须先查 `*.index.json`、`docs/96-全二进制函数总地图.md` 或 `Select-String` 定位目标函数行号，再 `read_file(StartLine, EndLine)` 仅看 50–150 行；已核实的函数名/结构体偏移建议同步回写符号表，避免重复识别 `sub_xxxx`。
+   - **禁止整本通读大 `.c` 文件**：全量伪 C 文件（`reverse/ida_pseudo/*.c`）达 3–4MB，必须先查 `reverse/ida_pseudo/*.index.json`、`docs/96-全二进制函数总地图.md` 或 `Select-String` 定位目标函数行号，再 `read_file(StartLine, EndLine)` 仅看 50–150 行；已核实的函数名/结构体偏移建议同步回写符号表，避免重复识别 `sub_xxxx`。
    - 需要批量自动分析结构体/交叉引用时，直接调用无头 IDA 9.1：`D:\idapro91\idat.exe -A -S"<script.py>" <binary>`。
 2. **资源与 `.rat` 结构无头探测**：
    - `python tools/probe_rat.py --name <xxx.rat>`：直接打印 `.rat` 头（`fps / frame / fade_in / fade_out / priority`）与全部对象关键帧。

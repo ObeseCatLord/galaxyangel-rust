@@ -49,7 +49,7 @@ DATADIR = r"D:\ga"
 INDEX_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                          "target", "ida_index")
 PSEUDO_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                          "target", "ida_pseudo")
+                          "reverse", "ida_pseudo")
 
 ALIAS = {
     "2d": "Iks2DGrp", "3d": "Iks3DGrp", "base": "IksBase",

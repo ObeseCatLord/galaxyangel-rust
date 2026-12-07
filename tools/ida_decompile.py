@@ -20,7 +20,7 @@ IDA 9 的反编译器对 32 位 x86 可用（`hexx64.dll` 同时处理 32/64 位
 & 'D:\idapro91\ida.exe' -A -S"D:\ga_remake\tools\ida_decompile.py" "D:\ga\IksSnd.dll.i64"
 ```
 
-输出 `target/ida_pseudo/<name>.c`（一个大文件，每个函数一段，带地址和签名）
+输出 `reverse/ida_pseudo/<name>.c`（一个大文件，每个函数一段，带地址和签名）
 以及 `<name>.index.json`（函数名 → 行号，便于定位）。
 
 # 注意
@@ -42,7 +42,7 @@ import ida_nalt
 import idautils
 import idc
 
-OUT_DIR = r"D:\ga_remake\target\ida_pseudo"
+OUT_DIR = r"D:\ga_remake\reverse\ida_pseudo"
 ONLY = os.environ.get("IDA_DECOMPILE_ONLY", "").strip()  # 可选：只反编译名字含此串的
 
 

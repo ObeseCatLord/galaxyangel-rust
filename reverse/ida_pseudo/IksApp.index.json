@@ -1,0 +1,3302 @@
+{
+"??0CAppFrame@@IAE@XZ": {
+"ea": 1645088768,
+"end": 1645088930,
+"line": 2
+},
+"sub_620E10D0": {
+"ea": 1645088976,
+"end": 1645089063,
+"line": 28
+},
+"??1CAppFrame@@MAE@XZ": {
+"ea": 1645089072,
+"end": 1645089177,
+"line": 52
+},
+"?InitModulePath@CAppFrame@@AAEXXZ": {
+"ea": 1645089184,
+"end": 1645089244,
+"line": 70
+},
+"?Create@CAppFrame@@UAEJPAUtagAppCreateState@@@Z": {
+"ea": 1645089248,
+"end": 1645089500,
+"line": 92
+},
+"??0tagAppCreateState@@QAE@XZ": {
+"ea": 1645089504,
+"end": 1645089553,
+"line": 138
+},
+"?Run@CAppFrame@@UAEJXZ": {
+"ea": 1645089568,
+"end": 1645089723,
+"line": 154
+},
+"??4tagAppCreateState@@QAEAAU0@ABU0@@Z": {
+"ea": 1645089728,
+"end": 1645089750,
+"line": 186
+},
+"?WndProc@CAppFrame@@CGJPAUHWND__@@IIJ@Z": {
+"ea": 1645089760,
+"end": 1645089793,
+"line": 197
+},
+"?MsgProc@CAppFrame@@EAEJPAUHWND__@@IIJ@Z": {
+"ea": 1645089808,
+"end": 1645090605,
+"line": 209
+},
+"?OnApp@CAppFrame@@MAEXIIJ@Z": {
+"ea": 1645090928,
+"end": 1645090931,
+"line": 392
+},
+"?OnChar@CAppFrame@@MAEXDJ@Z": {
+"ea": 1645090944,
+"end": 1645090947,
+"line": 399
+},
+"?OnClose@CAppFrame@@MAEHXZ": {
+"ea": 1645090960,
+"end": 1645090964,
+"line": 406
+},
+"?OnCommand@CAppFrame@@MAEXIJ@Z": {
+"ea": 1645090976,
+"end": 1645090979,
+"line": 413
+},
+"?OnCreate@CAppFrame@@MAEHPAUHWND__@@PAUtagCREATESTRUCTA@@@Z": {
+"ea": 1645090992,
+"end": 1645090997,
+"line": 420
+},
+"?OnDestroy@CAppFrame@@MAEXXZ": {
+"ea": 1645091008,
+"end": 1645091009,
+"line": 427
+},
+"?OnDisplayChange@CAppFrame@@MAEXKKK@Z": {
+"ea": 1645091024,
+"end": 1645091027,
+"line": 434
+},
+"?OnDropFiles@CAppFrame@@MAEXI@Z": {
+"ea": 1645091040,
+"end": 1645091043,
+"line": 441
+},
+"?OnEndSession@CAppFrame@@MAEXH@Z": {
+"ea": 1645091056,
+"end": 1645091059,
+"line": 448
+},
+"?OnKeyDown@CAppFrame@@MAEXHJ@Z": {
+"ea": 1645091072,
+"end": 1645091075,
+"line": 455
+},
+"?OnKeyUp@CAppFrame@@MAEXHJ@Z": {
+"ea": 1645091088,
+"end": 1645091091,
+"line": 462
+},
+"?OnLButtonDblClk@CAppFrame@@MAEXIUtagPOINT@@@Z": {
+"ea": 1645091104,
+"end": 1645091107,
+"line": 469
+},
+"?OnLButtonDown@CAppFrame@@MAEXIUtagPOINT@@@Z": {
+"ea": 1645091120,
+"end": 1645091123,
+"line": 476
+},
+"?OnLButtonUp@CAppFrame@@MAEXIUtagPOINT@@@Z": {
+"ea": 1645091136,
+"end": 1645091139,
+"line": 483
+},
+"?OnMButtonUp@CAppFrame@@MAEXIUtagPOINT@@@Z": {
+"ea": 1645091152,
+"end": 1645091155,
+"line": 490
+},
+"?OnMButtonDblClk@CAppFrame@@MAEXIUtagPOINT@@@Z": {
+"ea": 1645091168,
+"end": 1645091171,
+"line": 497
+},
+"?OnMButtonDown@CAppFrame@@MAEXIUtagPOINT@@@Z": {
+"ea": 1645091184,
+"end": 1645091187,
+"line": 504
+},
+"?OnMouseWheel@CAppFrame@@MAEXIFUtagPOINT@@@Z": {
+"ea": 1645091200,
+"end": 1645091203,
+"line": 511
+},
+"?OnMouseMove@CAppFrame@@MAEXIUtagPOINT@@@Z": {
+"ea": 1645091216,
+"end": 1645091219,
+"line": 518
+},
+"?OnPaint@CAppFrame@@MAEXXZ": {
+"ea": 1645091232,
+"end": 1645091233,
+"line": 525
+},
+"?OnQueryEndSession@CAppFrame@@MAEHXZ": {
+"ea": 1645091248,
+"end": 1645091254,
+"line": 532
+},
+"?OnQueryOpen@CAppFrame@@MAEHXZ": {
+"ea": 1645091264,
+"end": 1645091270,
+"line": 539
+},
+"?OnRButtonDblClk@CAppFrame@@MAEXIUtagPOINT@@@Z": {
+"ea": 1645091280,
+"end": 1645091283,
+"line": 546
+},
+"?OnRButtonDown@CAppFrame@@MAEXIUtagPOINT@@@Z": {
+"ea": 1645091296,
+"end": 1645091299,
+"line": 553
+},
+"?OnRButtonUp@CAppFrame@@MAEXIUtagPOINT@@@Z": {
+"ea": 1645091312,
+"end": 1645091315,
+"line": 560
+},
+"?OnSysKeyDown@CAppFrame@@MAEXHJ@Z": {
+"ea": 1645091328,
+"end": 1645091331,
+"line": 567
+},
+"?OnSysKeyUp@CAppFrame@@MAEXHJ@Z": {
+"ea": 1645091344,
+"end": 1645091347,
+"line": 574
+},
+"?OnUser@CAppFrame@@MAEXIIJ@Z": {
+"ea": 1645091360,
+"end": 1645091363,
+"line": 581
+},
+"??BCAppFrame@@QBEPAUHWND__@@XZ": {
+"ea": 1645091376,
+"end": 1645091390,
+"line": 588
+},
+"?GetModulePath@CAppFrame@@QBEPBDXZ": {
+"ea": 1645091392,
+"end": 1645091396,
+"line": 598
+},
+"?GetLastError@CAppFrame@@QBEKXZ": {
+"ea": 1645091408,
+"end": 1645091412,
+"line": 605
+},
+"?SetLastError@CAppFrame@@QBEXK@Z": {
+"ea": 1645091424,
+"end": 1645091434,
+"line": 612
+},
+"?PostClose@CAppFrame@@UBEXXZ": {
+"ea": 1645091440,
+"end": 1645091460,
+"line": 619
+},
+"?CheckWheelMessage@CAppFrame@@IAEXI@Z": {
+"ea": 1645091472,
+"end": 1645091475,
+"line": 626
+},
+"?SetActiveWindow@CAppFrame@@QBEPAUHWND__@@XZ": {
+"ea": 1645091488,
+"end": 1645091502,
+"line": 633
+},
+"?GetClientRect@CAppFrame@@QBEHPAUtagRECT@@@Z": {
+"ea": 1645091504,
+"end": 1645091525,
+"line": 640
+},
+"?GetWindowRect@CAppFrame@@QBEHPAUtagRECT@@@Z": {
+"ea": 1645091536,
+"end": 1645091557,
+"line": 647
+},
+"?GetWindowTextA@CAppFrame@@QBEHPADH@Z": {
+"ea": 1645091568,
+"end": 1645091594,
+"line": 654
+},
+"?IsIconic@CAppFrame@@QBEHXZ": {
+"ea": 1645091600,
+"end": 1645091614,
+"line": 661
+},
+"?SetWindowPos@CAppFrame@@QBEHPAUHWND__@@HHI@Z": {
+"ea": 1645091616,
+"end": 1645091658,
+"line": 668
+},
+"?SetWindowTextA@CAppFrame@@QBEHPBD@Z": {
+"ea": 1645091664,
+"end": 1645091685,
+"line": 679
+},
+"?PostMessageA@CAppFrame@@QBEHIIJ@Z": {
+"ea": 1645091696,
+"end": 1645091727,
+"line": 686
+},
+"?SendMessageA@CAppFrame@@QBEJIIJ@Z": {
+"ea": 1645091728,
+"end": 1645091759,
+"line": 693
+},
+"?SetIcon@CAppFrame@@QBEPAUHICON__@@PAU2@H@Z": {
+"ea": 1645091760,
+"end": 1645091798,
+"line": 700
+},
+"?DrawMenuBar@CAppFrame@@QBEHXZ": {
+"ea": 1645091808,
+"end": 1645091822,
+"line": 707
+},
+"?GetMenu@CAppFrame@@QBEPAUHMENU__@@XZ": {
+"ea": 1645091824,
+"end": 1645091838,
+"line": 714
+},
+"?GetSystemMenu@CAppFrame@@QBEPAUHMENU__@@H@Z": {
+"ea": 1645091840,
+"end": 1645091861,
+"line": 721
+},
+"?SetMenu@CAppFrame@@QBEHPAUHMENU__@@@Z": {
+"ea": 1645091872,
+"end": 1645091893,
+"line": 728
+},
+"?SetCapture@CAppFrame@@QBEPAUHWND__@@XZ": {
+"ea": 1645091904,
+"end": 1645091918,
+"line": 735
+},
+"?ReleaseCapture@CAppFrame@@QBEXXZ": {
+"ea": 1645091920,
+"end": 1645091926,
+"line": 742
+},
+"?ClientToScreen@CAppFrame@@QBEHPAUtagPOINT@@@Z": {
+"ea": 1645091936,
+"end": 1645091957,
+"line": 750
+},
+"?ScreenToClient@CAppFrame@@QBEHPAUtagPOINT@@@Z": {
+"ea": 1645091968,
+"end": 1645091989,
+"line": 757
+},
+"?GetDC@CAppFrame@@QBEPAUHDC__@@XZ": {
+"ea": 1645092000,
+"end": 1645092014,
+"line": 764
+},
+"?ReleaseDC@CAppFrame@@QBEHPAUHDC__@@@Z": {
+"ea": 1645092016,
+"end": 1645092037,
+"line": 771
+},
+"??0tagD3DAppCreateState@@QAE@XZ": {
+"ea": 1645092048,
+"end": 1645092104,
+"line": 778
+},
+"??4tagD3DAppCreateState@@QAEAAU0@ABU0@@Z": {
+"ea": 1645092112,
+"end": 1645092134,
+"line": 795
+},
+"?Is@CD3DFrame@@ABEKK@Z": {
+"ea": 1645092144,
+"end": 1645092159,
+"line": 806
+},
+"?Set@CD3DFrame@@ABEXK@Z": {
+"ea": 1645092160,
+"end": 1645092181,
+"line": 813
+},
+"?Reset@CD3DFrame@@ABEXK@Z": {
+"ea": 1645092192,
+"end": 1645092215,
+"line": 820
+},
+"?ConfirmDevice@CD3DFrame@@MAEHABU_D3DCAPS8@@KW4_D3DFORMAT@@@Z": {
+"ea": 1645092224,
+"end": 1645092232,
+"line": 827
+},
+"?OnInitApp@CD3DFrame@@MAEJXZ": {
+"ea": 1645092240,
+"end": 1645092243,
+"line": 838
+},
+"?OnInitDevice@CD3DFrame@@MAEJXZ": {
+"ea": 1645092256,
+"end": 1645092259,
+"line": 845
+},
+"?OnValidateDevice@CD3DFrame@@MAEJXZ": {
+"ea": 1645092272,
+"end": 1645092275,
+"line": 852
+},
+"?OnUpdateFrame@CD3DFrame@@MAEJM@Z": {
+"ea": 1645092288,
+"end": 1645092293,
+"line": 859
+},
+"?OnScene@CD3DFrame@@MAEJXZ": {
+"ea": 1645092304,
+"end": 1645092307,
+"line": 866
+},
+"?OnInvalidateDevice@CD3DFrame@@MAEJXZ": {
+"ea": 1645092320,
+"end": 1645092323,
+"line": 873
+},
+"?OnDeleteDevice@CD3DFrame@@MAEJXZ": {
+"ea": 1645092336,
+"end": 1645092339,
+"line": 880
+},
+"?OnCleanupApp@CD3DFrame@@MAEJXZ": {
+"ea": 1645092352,
+"end": 1645092355,
+"line": 887
+},
+"?OnIntervalEvent@CD3DFrame@@MAEJK@Z": {
+"ea": 1645092368,
+"end": 1645092373,
+"line": 894
+},
+"?GetD3D@CD3DFrame@@QBEPAUIDirect3D8@@XZ": {
+"ea": 1645092384,
+"end": 1645092391,
+"line": 901
+},
+"?GetD3DDevice@CD3DFrame@@QBEPAUIDirect3DDevice8@@XZ": {
+"ea": 1645092400,
+"end": 1645092407,
+"line": 908
+},
+"?GetCurrentFPS@CD3DFrame@@QBEMXZ": {
+"ea": 1645092416,
+"end": 1645092423,
+"line": 915
+},
+"?IsGDISurfaceFront@CD3DFrame@@QBEHXZ": {
+"ea": 1645092432,
+"end": 1645092457,
+"line": 922
+},
+"?Present@CD3DFrame@@ABEJXZ": {
+"ea": 1645092464,
+"end": 1645092499,
+"line": 929
+},
+"?PresentGDISurface@CD3DFrame@@QBEXXZ": {
+"ea": 1645092512,
+"end": 1645092597,
+"line": 946
+},
+"?GetDeviceClearParam@CD3DFrame@@QBEXPAK0PAM0@Z": {
+"ea": 1645092608,
+"end": 1645092659,
+"line": 970
+},
+"??0CD3DFrame@@IAE@XZ": {
+"ea": 1645092672,
+"end": 1645092994,
+"line": 985
+},
+"sub_620E20B0": {
+"ea": 1645093040,
+"end": 1645093127,
+"line": 1042
+},
+"??1CD3DFrame@@UAE@XZ": {
+"ea": 1645093136,
+"end": 1645093420,
+"line": 1066
+},
+"sub_620E2230": {
+"ea": 1645093424,
+"end": 1645093645,
+"line": 1117
+},
+"?Create@CD3DFrame@@QAEJPAUtagD3DAppCreateState@@@Z": {
+"ea": 1645093648,
+"end": 1645094219,
+"line": 1173
+},
+"?LoadCursorA@CD3DFrame@@QAEJPBD@Z": {
+"ea": 1645094224,
+"end": 1645094258,
+"line": 1280
+},
+"?EnumDevice@CD3DFrame@@AAEJXZ": {
+"ea": 1645094272,
+"end": 1645097371,
+"line": 1291
+},
+"sub_620E31A0": {
+"ea": 1645097376,
+"end": 1645097610,
+"line": 1946
+},
+"sub_620E3290": {
+"ea": 1645097616,
+"end": 1645097669,
+"line": 2011
+},
+"sub_620E32D0": {
+"ea": 1645097680,
+"end": 1645097732,
+"line": 2028
+},
+"sub_620E3310": {
+"ea": 1645097744,
+"end": 1645097830,
+"line": 2035
+},
+"sub_620E3370": {
+"ea": 1645097840,
+"end": 1645097965,
+"line": 2057
+},
+"sub_620E33F0": {
+"ea": 1645097968,
+"end": 1645098098,
+"line": 2092
+},
+"sub_620E3480": {
+"ea": 1645098112,
+"end": 1645098194,
+"line": 2127
+},
+"sub_620E34E0": {
+"ea": 1645098208,
+"end": 1645098443,
+"line": 2157
+},
+"sub_620E35D0": {
+"ea": 1645098448,
+"end": 1645098683,
+"line": 2224
+},
+"?FindDepthStencilFormat@CD3DFrame@@AAEHIW4_D3DDEVTYPE@@W4_D3DFORMAT@@PAW43@@Z": {
+"ea": 1645098688,
+"end": 1645098870,
+"line": 2291
+},
+"?ResetPresentParam@CD3DFrame@@IAEJXZ": {
+"ea": 1645098880,
+"end": 1645099188,
+"line": 2334
+},
+"sub_620E38C0": {
+"ea": 1645099200,
+"end": 1645099357,
+"line": 2400
+},
+"?InitDevice@CD3DFrame@@AAEJXZ": {
+"ea": 1645099360,
+"end": 1645099991,
+"line": 2456
+},
+"sub_620E3BE0": {
+"ea": 1645100000,
+"end": 1645100541,
+"line": 2561
+},
+"?ToggleScreenMode@CD3DFrame@@IAEJXZ": {
+"ea": 1645100624,
+"end": 1645100967,
+"line": 2653
+},
+"?ResetScreenMode@CD3DFrame@@IAEJXZ": {
+"ea": 1645100976,
+"end": 1645101140,
+"line": 2719
+},
+"?ResetDevice@CD3DFrame@@IAEJXZ": {
+"ea": 1645101152,
+"end": 1645101389,
+"line": 2753
+},
+"?ForceWindowed@CD3DFrame@@AAEJXZ": {
+"ea": 1645101392,
+"end": 1645101412,
+"line": 2803
+},
+"?CleanupDevice@CD3DFrame@@AAEXXZ": {
+"ea": 1645101424,
+"end": 1645101667,
+"line": 2811
+},
+"?UpdateFrame@CD3DFrame@@AAEJXZ": {
+"ea": 1645101680,
+"end": 1645102110,
+"line": 2863
+},
+"?AdjustWindow@CD3DFrame@@AAEJXZ": {
+"ea": 1645102112,
+"end": 1645102329,
+"line": 2942
+},
+"?IsFullScreen@CD3DFrame@@QBEHXZ": {
+"ea": 1645102336,
+"end": 1645102349,
+"line": 2977
+},
+"?PostClose@CD3DFrame@@UBEXXZ": {
+"ea": 1645102352,
+"end": 1645102390,
+"line": 2984
+},
+"?SetDeviceClearParam@CD3DFrame@@QBEJKKMK@Z": {
+"ea": 1645102400,
+"end": 1645102514,
+"line": 2999
+},
+"?Run@CD3DFrame@@UAEJXZ": {
+"ea": 1645102528,
+"end": 1645103005,
+"line": 3036
+},
+"?IntervalEvent@CD3DFrame@@AAEJXZ": {
+"ea": 1645103008,
+"end": 1645103367,
+"line": 3111
+},
+"?Pause@CD3DFrame@@QBEXH@Z": {
+"ea": 1645103376,
+"end": 1645103412,
+"line": 3173
+},
+"?GetCurrentSurfaceNo@CD3DFrame@@IBEJXZ": {
+"ea": 1645103424,
+"end": 1645103446,
+"line": 3187
+},
+"?RenderScene@CD3DFrame@@AAEJXZ": {
+"ea": 1645103456,
+"end": 1645103577,
+"line": 3194
+},
+"?MsgProc@CD3DFrame@@EAEJPAUHWND__@@IIJ@Z": {
+"ea": 1645103584,
+"end": 1645105388,
+"line": 3216
+},
+"sub_620E53A0": {
+"ea": 1645106080,
+"end": 1645106314,
+"line": 3544
+},
+"sub_620E5490": {
+"ea": 1645106320,
+"end": 1645106542,
+"line": 3605
+},
+"sub_620E5570": {
+"ea": 1645106544,
+"end": 1645106600,
+"line": 3668
+},
+"sub_620E55B0": {
+"ea": 1645106608,
+"end": 1645106641,
+"line": 3687
+},
+"sub_620E55E0": {
+"ea": 1645106656,
+"end": 1645106712,
+"line": 3699
+},
+"sub_620E5650": {
+"ea": 1645106768,
+"end": 1645106787,
+"line": 3718
+},
+"sub_620E56A0": {
+"ea": 1645106848,
+"end": 1645106888,
+"line": 3731
+},
+"sub_620E56D0": {
+"ea": 1645106896,
+"end": 1645106910,
+"line": 3745
+},
+"sub_620E56E0": {
+"ea": 1645106912,
+"end": 1645106924,
+"line": 3756
+},
+"sub_620E56F0": {
+"ea": 1645106928,
+"end": 1645107502,
+"line": 3767
+},
+"sub_620E5930": {
+"ea": 1645107504,
+"end": 1645107710,
+"line": 3928
+},
+"sub_620E5A00": {
+"ea": 1645107712,
+"end": 1645107726,
+"line": 3994
+},
+"sub_620E5A10": {
+"ea": 1645107728,
+"end": 1645108563,
+"line": 4001
+},
+"sub_620E5D60": {
+"ea": 1645108576,
+"end": 1645108946,
+"line": 4221
+},
+"sub_620E5EE0": {
+"ea": 1645108960,
+"end": 1645109158,
+"line": 4330
+},
+"sub_620E5FB0": {
+"ea": 1645109168,
+"end": 1645109187,
+"line": 4397
+},
+"sub_620E5FD0": {
+"ea": 1645109200,
+"end": 1645109974,
+"line": 4410
+},
+"sub_620E62E0": {
+"ea": 1645109984,
+"end": 1645110183,
+"line": 4630
+},
+"sub_620E63B0": {
+"ea": 1645110192,
+"end": 1645110225,
+"line": 4701
+},
+"sub_620E63E0": {
+"ea": 1645110240,
+"end": 1645110296,
+"line": 4711
+},
+"sub_620E6420": {
+"ea": 1645110304,
+"end": 1645110716,
+"line": 4732
+},
+"nullsub_1": {
+"ea": 1645110720,
+"end": 1645110723,
+"line": 4816
+},
+"sub_620E65D0": {
+"ea": 1645110736,
+"end": 1645110782,
+"line": 4823
+},
+"sub_620E6600": {
+"ea": 1645110784,
+"end": 1645111805,
+"line": 4845
+},
+"sub_620E6A00": {
+"ea": 1645111808,
+"end": 1645112043,
+"line": 5214
+},
+"sub_620E6AF0": {
+"ea": 1645112048,
+"end": 1645112107,
+"line": 5271
+},
+"sub_620E6B30": {
+"ea": 1645112112,
+"end": 1645112257,
+"line": 5297
+},
+"sub_620E6BD0": {
+"ea": 1645112272,
+"end": 1645112885,
+"line": 5334
+},
+"sub_620E6E40": {
+"ea": 1645112896,
+"end": 1645112977,
+"line": 5527
+},
+"sub_620E6EA0": {
+"ea": 1645112992,
+"end": 1645113513,
+"line": 5560
+},
+"sub_620E70B0": {
+"ea": 1645113520,
+"end": 1645113655,
+"line": 5725
+},
+"sub_620E7140": {
+"ea": 1645113664,
+"end": 1645113746,
+"line": 5766
+},
+"sub_620E71A0": {
+"ea": 1645113760,
+"end": 1645113785,
+"line": 5799
+},
+"sub_620E71C0": {
+"ea": 1645113792,
+"end": 1645113878,
+"line": 5812
+},
+"sub_620E7220": {
+"ea": 1645113888,
+"end": 1645113915,
+"line": 5847
+},
+"sub_620E7240": {
+"ea": 1645113920,
+"end": 1645113957,
+"line": 5859
+},
+"sub_620E7270": {
+"ea": 1645113968,
+"end": 1645114035,
+"line": 5883
+},
+"sub_620E72C0": {
+"ea": 1645114048,
+"end": 1645114065,
+"line": 5907
+},
+"sub_620E72E0": {
+"ea": 1645114080,
+"end": 1645114560,
+"line": 5919
+},
+"nullsub_2": {
+"ea": 1645114560,
+"end": 1645114561,
+"line": 6019
+},
+"sub_620E74D0": {
+"ea": 1645114576,
+"end": 1645114961,
+"line": 6026
+},
+"sub_620E7660": {
+"ea": 1645114976,
+"end": 1645115441,
+"line": 6093
+},
+"sub_620E7840": {
+"ea": 1645115456,
+"end": 1645115473,
+"line": 6198
+},
+"sub_620E7860": {
+"ea": 1645115488,
+"end": 1645115517,
+"line": 6210
+},
+"sub_620E7880": {
+"ea": 1645115520,
+"end": 1645115944,
+"line": 6226
+},
+"sub_620E7A30": {
+"ea": 1645115952,
+"end": 1645116195,
+"line": 6354
+},
+"sub_620E7B30": {
+"ea": 1645116208,
+"end": 1645116941,
+"line": 6424
+},
+"sub_620E7E10": {
+"ea": 1645116944,
+"end": 1645117022,
+"line": 6610
+},
+"sub_620E7E60": {
+"ea": 1645117024,
+"end": 1645117479,
+"line": 6634
+},
+"sub_620E8030": {
+"ea": 1645117488,
+"end": 1645117515,
+"line": 6769
+},
+"sub_620E8050": {
+"ea": 1645117520,
+"end": 1645117942,
+"line": 6782
+},
+"sub_620E8200": {
+"ea": 1645117952,
+"end": 1645118371,
+"line": 6909
+},
+"sub_620E83B0": {
+"ea": 1645118384,
+"end": 1645118766,
+"line": 7013
+},
+"sub_620E8530": {
+"ea": 1645118768,
+"end": 1645119054,
+"line": 7111
+},
+"sub_620E8650": {
+"ea": 1645119056,
+"end": 1645119490,
+"line": 7211
+},
+"sub_620E8810": {
+"ea": 1645119504,
+"end": 1645119916,
+"line": 7323
+},
+"sub_620E89B0": {
+"ea": 1645119920,
+"end": 1645120342,
+"line": 7387
+},
+"sub_620E8B60": {
+"ea": 1645120352,
+"end": 1645120362,
+"line": 7495
+},
+"sub_620E8B70": {
+"ea": 1645120368,
+"end": 1645120535,
+"line": 7503
+},
+"sub_620E8C20": {
+"ea": 1645120544,
+"end": 1645120580,
+"line": 7526
+},
+"sub_620E8C50": {
+"ea": 1645120592,
+"end": 1645120627,
+"line": 7540
+},
+"_DllMain@12": {
+"ea": 1645120640,
+"end": 1645120666,
+"line": 7551
+},
+"sub_620E8CA0": {
+"ea": 1645120672,
+"end": 1645120733,
+"line": 7560
+},
+"sub_620E8CE0": {
+"ea": 1645120736,
+"end": 1645120820,
+"line": 7575
+},
+"GetVersionExA": {
+"ea": 1645120896,
+"end": 1645120902,
+"line": 7595
+},
+"SetCurrentDirectoryA": {
+"ea": 1645120902,
+"end": 1645120908,
+"line": 7603
+},
+"GetModuleFileNameA": {
+"ea": 1645120908,
+"end": 1645120914,
+"line": 7611
+},
+"WaitForSingleObject": {
+"ea": 1645120914,
+"end": 1645120920,
+"line": 7619
+},
+"DeleteCriticalSection": {
+"ea": 1645120920,
+"end": 1645120926,
+"line": 7627
+},
+"InitializeCriticalSection": {
+"ea": 1645120926,
+"end": 1645120932,
+"line": 7635
+},
+"OutputDebugStringA": {
+"ea": 1645120932,
+"end": 1645120938,
+"line": 7643
+},
+"LeaveCriticalSection": {
+"ea": 1645120938,
+"end": 1645120944,
+"line": 7651
+},
+"EnterCriticalSection": {
+"ea": 1645120944,
+"end": 1645120950,
+"line": 7659
+},
+"RegisterWindowMessageA": {
+"ea": 1645120950,
+"end": 1645120956,
+"line": 7667
+},
+"PeekMessageA": {
+"ea": 1645120956,
+"end": 1645120962,
+"line": 7675
+},
+"DestroyWindow": {
+"ea": 1645120962,
+"end": 1645120968,
+"line": 7683
+},
+"IsWindow": {
+"ea": 1645120968,
+"end": 1645120974,
+"line": 7691
+},
+"CharPrevExA": {
+"ea": 1645120974,
+"end": 1645120980,
+"line": 7699
+},
+"LoadAcceleratorsA": {
+"ea": 1645120980,
+"end": 1645120986,
+"line": 7707
+},
+"CreateWindowExA": {
+"ea": 1645120986,
+"end": 1645120992,
+"line": 7715
+},
+"AdjustWindowRect": {
+"ea": 1645120992,
+"end": 1645120998,
+"line": 7747
+},
+"SetRect": {
+"ea": 1645120998,
+"end": 1645121004,
+"line": 7755
+},
+"RegisterClassExA": {
+"ea": 1645121004,
+"end": 1645121010,
+"line": 7763
+},
+"DispatchMessageA": {
+"ea": 1645121010,
+"end": 1645121016,
+"line": 7771
+},
+"TranslateMessage": {
+"ea": 1645121016,
+"end": 1645121022,
+"line": 7779
+},
+"TranslateAcceleratorA": {
+"ea": 1645121022,
+"end": 1645121028,
+"line": 7787
+},
+"GetMessageA": {
+"ea": 1645121028,
+"end": 1645121034,
+"line": 7795
+},
+"ShowWindow": {
+"ea": 1645121034,
+"end": 1645121040,
+"line": 7803
+},
+"DefWindowProcA": {
+"ea": 1645121040,
+"end": 1645121046,
+"line": 7811
+},
+"GetWindowRect": {
+"ea": 1645121046,
+"end": 1645121052,
+"line": 7819
+},
+"PostQuitMessage": {
+"ea": 1645121052,
+"end": 1645121058,
+"line": 7827
+},
+"PostMessageA": {
+"ea": 1645121058,
+"end": 1645121064,
+"line": 7835
+},
+"SetActiveWindow": {
+"ea": 1645121064,
+"end": 1645121070,
+"line": 7843
+},
+"GetClientRect": {
+"ea": 1645121070,
+"end": 1645121076,
+"line": 7851
+},
+"GetWindowTextA": {
+"ea": 1645121076,
+"end": 1645121082,
+"line": 7859
+},
+"IsIconic": {
+"ea": 1645121082,
+"end": 1645121088,
+"line": 7867
+},
+"SetWindowPos": {
+"ea": 1645121088,
+"end": 1645121094,
+"line": 7875
+},
+"SetWindowTextA": {
+"ea": 1645121094,
+"end": 1645121100,
+"line": 7883
+},
+"SendMessageA": {
+"ea": 1645121100,
+"end": 1645121106,
+"line": 7891
+},
+"DrawMenuBar": {
+"ea": 1645121106,
+"end": 1645121112,
+"line": 7899
+},
+"GetMenu": {
+"ea": 1645121112,
+"end": 1645121118,
+"line": 7907
+},
+"GetSystemMenu": {
+"ea": 1645121118,
+"end": 1645121124,
+"line": 7915
+},
+"SetMenu": {
+"ea": 1645121124,
+"end": 1645121130,
+"line": 7923
+},
+"SetCapture": {
+"ea": 1645121130,
+"end": 1645121136,
+"line": 7931
+},
+"ReleaseCapture": {
+"ea": 1645121136,
+"end": 1645121142,
+"line": 7939
+},
+"ClientToScreen": {
+"ea": 1645121142,
+"end": 1645121148,
+"line": 7947
+},
+"ScreenToClient": {
+"ea": 1645121148,
+"end": 1645121154,
+"line": 7955
+},
+"GetDC": {
+"ea": 1645121154,
+"end": 1645121160,
+"line": 7963
+},
+"ReleaseDC": {
+"ea": 1645121160,
+"end": 1645121166,
+"line": 7971
+},
+"SystemParametersInfoA": {
+"ea": 1645121166,
+"end": 1645121172,
+"line": 7979
+},
+"wsprintfA": {
+"ea": 1645121172,
+"end": 1645121178,
+"line": 7987
+},
+"SetFocus": {
+"ea": 1645121178,
+"end": 1645121184,
+"line": 7991
+},
+"SetWindowLongA": {
+"ea": 1645121184,
+"end": 1645121190,
+"line": 7999
+},
+"GetCursorPos": {
+"ea": 1645121190,
+"end": 1645121196,
+"line": 8007
+},
+"OpenIcon": {
+"ea": 1645121196,
+"end": 1645121202,
+"line": 8015
+},
+"CloseWindow": {
+"ea": 1645121202,
+"end": 1645121208,
+"line": 8023
+},
+"CoInitializeEx": {
+"ea": 1645121208,
+"end": 1645121214,
+"line": 8031
+},
+"CoUninitialize": {
+"ea": 1645121214,
+"end": 1645121220,
+"line": 8039
+},
+"?Logging@@YAXPBD@Z": {
+"ea": 1645121220,
+"end": 1645121226,
+"line": 8047
+},
+"??1CTimeCounter@@QAE@XZ": {
+"ea": 1645121226,
+"end": 1645121232,
+"line": 8055
+},
+"??0CTimeCounter@@QAE@W4CTIMECOUNTER_TYPE@@@Z": {
+"ea": 1645121232,
+"end": 1645121238,
+"line": 8063
+},
+"??1CMMTimer@@QAE@XZ": {
+"ea": 1645121238,
+"end": 1645121244,
+"line": 8071
+},
+"?DeleteTimerEvent@CMMTimer@@QAEHPAX@Z": {
+"ea": 1645121244,
+"end": 1645121250,
+"line": 8079
+},
+"?GetEventHandle@CMMTimer@@QAEPAXPAX@Z": {
+"ea": 1645121250,
+"end": 1645121256,
+"line": 8087
+},
+"?SetTimerEvent@CMMTimer@@QAEPAXKH@Z": {
+"ea": 1645121256,
+"end": 1645121262,
+"line": 8095
+},
+"??0CMMTimer@@QAE@XZ": {
+"ea": 1645121262,
+"end": 1645121268,
+"line": 8103
+},
+"??0CD3DCursor@@QAE@XZ": {
+"ea": 1645121268,
+"end": 1645121274,
+"line": 8111
+},
+"?SetCursor@CD3DCursor@@QAEJPAUHWND__@@PAUIDirect3DDevice8@@PBD@Z": {
+"ea": 1645121274,
+"end": 1645121280,
+"line": 8119
+},
+"?InvalidateDevice@CD3DCursor@@QAEJXZ": {
+"ea": 1645121280,
+"end": 1645121286,
+"line": 8127
+},
+"?ValidateDevice@CD3DCursor@@QAEJPAUIDirect3DDevice8@@@Z": {
+"ea": 1645121286,
+"end": 1645121292,
+"line": 8135
+},
+"??1CD3DCursor@@QAE@XZ": {
+"ea": 1645121292,
+"end": 1645121298,
+"line": 8143
+},
+"?Update@CD3DCursor@@QAEJM@Z": {
+"ea": 1645121298,
+"end": 1645121304,
+"line": 8151
+},
+"?SetCursorPos@CD3DCursor@@QAEXABUtagPOINT@@@Z": {
+"ea": 1645121304,
+"end": 1645121310,
+"line": 8159
+},
+"?Render@CD3DCursor@@QAEJXZ": {
+"ea": 1645121310,
+"end": 1645121316,
+"line": 8167
+},
+"?FilpToGDICursor@CD3DCursor@@QAEJH@Z": {
+"ea": 1645121316,
+"end": 1645121322,
+"line": 8175
+},
+"??_M@YGXPAXIHP6EX0@Z@Z": {
+"ea": 1645121322,
+"end": 1645121450,
+"line": 8183
+},
+"?__ArrayUnwind@@YGXPAXIHP6EX0@Z@Z": {
+"ea": 1645121450,
+"end": 1645121544,
+"line": 8193
+},
+"unknown_libname_1": {
+"ea": 1645121544,
+"end": 1645121566,
+"line": 8204
+},
+"__fpmath": {
+"ea": 1645121566,
+"end": 1645121589,
+"line": 8214
+},
+"nullsub_3": {
+"ea": 1645121589,
+"end": 1645121590,
+"line": 8227
+},
+"__cfltcvt_init": {
+"ea": 1645121590,
+"end": 1645121646,
+"line": 8234
+},
+"sub_620E906E": {
+"ea": 1645121646,
+"end": 1645121662,
+"line": 8250
+},
+"?_JumpToContinuation@@YGXPAXPAUEHRegistrationNode@@@Z": {
+"ea": 1645121662,
+"end": 1645121707,
+"line": 8261
+},
+"sub_620E90B2": {
+"ea": 1645121714,
+"end": 1645121721,
+"line": 8270
+},
+"sub_620E90B9": {
+"ea": 1645121721,
+"end": 1645121728,
+"line": 8283
+},
+"sub_620E90C0": {
+"ea": 1645121728,
+"end": 1645121735,
+"line": 8296
+},
+"?_UnwindNestedFrames@@YGXPAUEHRegistrationNode@@PAUEHExceptionRecord@@@Z": {
+"ea": 1645121735,
+"end": 1645121814,
+"line": 8309
+},
+"___CxxFrameHandler": {
+"ea": 1645121814,
+"end": 1645121868,
+"line": 8325
+},
+"___CxxLongjmpUnwind@4": {
+"ea": 1645121868,
+"end": 1645121894,
+"line": 8337
+},
+"?_CallCatchBlock2@@YAPAXPAUEHRegistrationNode@@PBU_s_FuncInfo@@PAXHK@Z": {
+"ea": 1645121894,
+"end": 1645121978,
+"line": 8344
+},
+"?CatchGuardHandler@@YA?AW4_EXCEPTION_DISPOSITION@@PAUEHExceptionRecord@@PAUCatchGuardRN@@PAX2@Z": {
+"ea": 1645121978,
+"end": 1645122015,
+"line": 8356
+},
+"?_CallSETranslator@@YAHPAUEHExceptionRecord@@PAUEHRegistrationNode@@PAX2PBU_s_FuncInfo@@H1@Z": {
+"ea": 1645122015,
+"end": 1645122197,
+"line": 8374
+},
+"?TranslatorGuardHandler@@YA?AW4_EXCEPTION_DISPOSITION@@PAUEHExceptionRecord@@PAUTranslatorGuardRN@@PAX2@Z": {
+"ea": 1645122197,
+"end": 1645122314,
+"line": 8417
+},
+"?_GetRangeOfTrysToCheck@@YAPBU_s_TryBlockMapEntry@@PBU_s_FuncInfo@@HHPAI1@Z": {
+"ea": 1645122314,
+"end": 1645122437,
+"line": 8447
+},
+"__global_unwind2": {
+"ea": 1645122440,
+"end": 1645122472,
+"line": 8492
+},
+"__unwind_handler": {
+"ea": 1645122472,
+"end": 1645122506,
+"line": 8499
+},
+"__local_unwind2": {
+"ea": 1645122506,
+"end": 1645122610,
+"line": 8514
+},
+"__abnormal_termination": {
+"ea": 1645122610,
+"end": 1645122645,
+"line": 8547
+},
+"__NLG_Notify1": {
+"ea": 1645122645,
+"end": 1645122654,
+"line": 8561
+},
+"__NLG_Notify": {
+"ea": 1645122654,
+"end": 1645122678,
+"line": 8568
+},
+"_sprintf": {
+"ea": 1645122678,
+"end": 1645122760,
+"line": 8578
+},
+"__ftol": {
+"ea": 1645122760,
+"end": 1645122799,
+"line": 8603
+},
+"__onexit": {
+"ea": 1645122799,
+"end": 1645122925,
+"line": 8610
+},
+"_atexit": {
+"ea": 1645122925,
+"end": 1645122943,
+"line": 8646
+},
+"___onexitinit": {
+"ea": 1645122943,
+"end": 1645122990,
+"line": 8653
+},
+"sub_620E95AE": {
+"ea": 1645122990,
+"end": 1645123223,
+"line": 8670
+},
+"_malloc": {
+"ea": 1645123223,
+"end": 1645123241,
+"line": 8721
+},
+"__nh_malloc": {
+"ea": 1645123241,
+"end": 1645123285,
+"line": 8728
+},
+"sub_620E96D5": {
+"ea": 1645123285,
+"end": 1645123537,
+"line": 8747
+},
+"_div": {
+"ea": 1645123537,
+"end": 1645123574,
+"line": 8796
+},
+"__CRT_INIT@12": {
+"ea": 1645123574,
+"end": 1645123791,
+"line": 8814
+},
+"DllEntryPoint": {
+"ea": 1645123791,
+"end": 1645123948,
+"line": 8864
+},
+"__amsg_exit": {
+"ea": 1645123948,
+"end": 1645123999,
+"line": 8912
+},
+"__except_handler3": {
+"ea": 1645124008,
+"end": 1645124197,
+"line": 8922
+},
+"__seh_longjmp_unwind@4": {
+"ea": 1645124197,
+"end": 1645124224,
+"line": 8976
+},
+"?terminate@@YAXXZ": {
+"ea": 1645124224,
+"end": 1645124321,
+"line": 8983
+},
+"?unexpected@@YAXXZ": {
+"ea": 1645124321,
+"end": 1645124345,
+"line": 8997
+},
+"sub_620E9AF9": {
+"ea": 1645124345,
+"end": 1645124431,
+"line": 9011
+},
+"__setdefaultprecision": {
+"ea": 1645124431,
+"end": 1645124449,
+"line": 9033
+},
+"__ms_p5_test_fdiv": {
+"ea": 1645124449,
+"end": 1645124511,
+"line": 9040
+},
+"__ms_p5_mp_test_fdiv": {
+"ea": 1645124511,
+"end": 1645124552,
+"line": 9047
+},
+"__forcdecpt": {
+"ea": 1645124552,
+"end": 1645124642,
+"line": 9061
+},
+"__fassign": {
+"ea": 1645124744,
+"end": 1645124806,
+"line": 9097
+},
+"__cftoe": {
+"ea": 1645124806,
+"end": 1645124903,
+"line": 9120
+},
+"__cftoe2": {
+"ea": 1645124903,
+"end": 1645125097,
+"line": 9135
+},
+"__cftof": {
+"ea": 1645125097,
+"end": 1645125182,
+"line": 9182
+},
+"__cftof2": {
+"ea": 1645125182,
+"end": 1645125349,
+"line": 9197
+},
+"__cftog": {
+"ea": 1645125349,
+"end": 1645125496,
+"line": 9264
+},
+"__cfltcvt": {
+"ea": 1645125496,
+"end": 1645125577,
+"line": 9287
+},
+"__shift": {
+"ea": 1645125577,
+"end": 1645125614,
+"line": 9298
+},
+"___InternalCxxFrameHandler": {
+"ea": 1645125614,
+"end": 1645125769,
+"line": 9311
+},
+"?FindHandler@@YAXPAUEHExceptionRecord@@PAUEHRegistrationNode@@PAU_CONTEXT@@PAXPBU_s_FuncInfo@@EH1@Z": {
+"ea": 1645125769,
+"end": 1645126204,
+"line": 9357
+},
+"?FindHandlerForForeignException@@YAXPAUEHExceptionRecord@@PAUEHRegistrationNode@@PAU_CONTEXT@@PAXPBU_s_FuncInfo@@HH1@Z": {
+"ea": 1645126204,
+"end": 1645126374,
+"line": 9468
+},
+"?TypeMatch@@YAHPBU_s_HandlerType@@PBU_s_CatchableType@@PBU_s_ThrowInfo@@@Z": {
+"ea": 1645126374,
+"end": 1645126467,
+"line": 9505
+},
+"___FrameUnwindToState": {
+"ea": 1645126467,
+"end": 1645126625,
+"line": 9536
+},
+"unknown_libname_2": {
+"ea": 1645126625,
+"end": 1645126647,
+"line": 9555
+},
+"?CatchIt@@YAXPAUEHExceptionRecord@@PAUEHRegistrationNode@@PAU_CONTEXT@@PAXPBU_s_FuncInfo@@PBU_s_HandlerType@@PBU_s_CatchableType@@PBU_s_TryBlockMapEntry@@H1E@Z": {
+"ea": 1645126647,
+"end": 1645126770,
+"line": 9565
+},
+"?CallCatchBlock@@YAPAXPAUEHExceptionRecord@@PAUEHRegistrationNode@@PAU_CONTEXT@@PBU_s_FuncInfo@@PAXHK@Z": {
+"ea": 1645126770,
+"end": 1645127053,
+"line": 9601
+},
+"?ExFilterRethrow@@YAHPAU_EXCEPTION_POINTERS@@@Z": {
+"ea": 1645127053,
+"end": 1645127095,
+"line": 9635
+},
+"?BuildCatchObject@@YAXPAUEHExceptionRecord@@PAUEHRegistrationNode@@PBU_s_HandlerType@@PBU_s_CatchableType@@@Z": {
+"ea": 1645127095,
+"end": 1645127547,
+"line": 9648
+},
+"unknown_libname_3": {
+"ea": 1645127547,
+"end": 1645127650,
+"line": 9779
+},
+"?AdjustPointer@@YAPAXPAXABUPMD@@@Z": {
+"ea": 1645127650,
+"end": 1645127685,
+"line": 9797
+},
+"__CallSettingFrame@12": {
+"ea": 1645127696,
+"end": 1645127772,
+"line": 9811
+},
+"__mtinit": {
+"ea": 1645127772,
+"end": 1645127856,
+"line": 9826
+},
+"__mtterm": {
+"ea": 1645127856,
+"end": 1645127886,
+"line": 9849
+},
+"__initptd": {
+"ea": 1645127886,
+"end": 1645127905,
+"line": 9865
+},
+"__getptd": {
+"ea": 1645127905,
+"end": 1645128008,
+"line": 9877
+},
+"__freeptd": {
+"ea": 1645128008,
+"end": 1645128168,
+"line": 9903
+},
+"GetCurrentThreadId": {
+"ea": 1645128168,
+"end": 1645128174,
+"line": 9937
+},
+"GetCurrentThread": {
+"ea": 1645128174,
+"end": 1645128180,
+"line": 9945
+},
+"__flsbuf": {
+"ea": 1645128180,
+"end": 1645128460,
+"line": 9953
+},
+"__output": {
+"ea": 1645128460,
+"end": 1645130285,
+"line": 10023
+},
+"_write_char": {
+"ea": 1645130317,
+"end": 1645130370,
+"line": 10507
+},
+"_write_multi_char": {
+"ea": 1645130370,
+"end": 1645130419,
+"line": 10533
+},
+"_write_string": {
+"ea": 1645130419,
+"end": 1645130475,
+"line": 10551
+},
+"_get_int_arg": {
+"ea": 1645130475,
+"end": 1645130488,
+"line": 10571
+},
+"_get_int64_arg": {
+"ea": 1645130488,
+"end": 1645130504,
+"line": 10579
+},
+"_get_short_arg": {
+"ea": 1645130504,
+"end": 1645130518,
+"line": 10587
+},
+"__cinit": {
+"ea": 1645130518,
+"end": 1645130563,
+"line": 10595
+},
+"_exit": {
+"ea": 1645130563,
+"end": 1645130580,
+"line": 10605
+},
+"__exit": {
+"ea": 1645130580,
+"end": 1645130597,
+"line": 10612
+},
+"__cexit": {
+"ea": 1645130597,
+"end": 1645130612,
+"line": 10619
+},
+"__c_exit": {
+"ea": 1645130612,
+"end": 1645130627,
+"line": 10626
+},
+"_doexit": {
+"ea": 1645130627,
+"end": 1645130790,
+"line": 10633
+},
+"__lockexit": {
+"ea": 1645130792,
+"end": 1645130801,
+"line": 10675
+},
+"__unlockexit": {
+"ea": 1645130801,
+"end": 1645130810,
+"line": 10682
+},
+"__initterm": {
+"ea": 1645130810,
+"end": 1645130836,
+"line": 10689
+},
+"sub_620EB454": {
+"ea": 1645130836,
+"end": 1645131651,
+"line": 10701
+},
+"sub_620EB783": {
+"ea": 1645131651,
+"end": 1645131889,
+"line": 10890
+},
+"sub_620EB871": {
+"ea": 1645131889,
+"end": 1645131934,
+"line": 10948
+},
+"sub_620EB89E": {
+"ea": 1645131934,
+"end": 1645132262,
+"line": 10971
+},
+"sub_620EB9E6": {
+"ea": 1645132262,
+"end": 1645132355,
+"line": 11043
+},
+"sub_620EBA43": {
+"ea": 1645132355,
+"end": 1645132523,
+"line": 11073
+},
+"___sbh_heap_init": {
+"ea": 1645132733,
+"end": 1645132805,
+"line": 11115
+},
+"___sbh_find_block": {
+"ea": 1645132805,
+"end": 1645132848,
+"line": 11135
+},
+"sub_620EBC30": {
+"ea": 1645132848,
+"end": 1645133657,
+"line": 11149
+},
+"___sbh_alloc_block": {
+"ea": 1645133657,
+"end": 1645134434,
+"line": 11331
+},
+"___sbh_alloc_new_region": {
+"ea": 1645134434,
+"end": 1645134611,
+"line": 11576
+},
+"___sbh_alloc_new_group": {
+"ea": 1645134611,
+"end": 1645134862,
+"line": 11616
+},
+"___sbh_resize_block": {
+"ea": 1645134862,
+"end": 1645135620,
+"line": 11676
+},
+"___sbh_heap_check": {
+"ea": 1645135829,
+"end": 1645136644,
+"line": 11892
+},
+"sub_620ECB04": {
+"ea": 1645136644,
+"end": 1645136650,
+"line": 12097
+},
+"sub_620ECB26": {
+"ea": 1645136678,
+"end": 1645137002,
+"line": 12104
+},
+"sub_620ECC6A": {
+"ea": 1645137002,
+"end": 1645137088,
+"line": 12178
+},
+"sub_620ECCC0": {
+"ea": 1645137088,
+"end": 1645137282,
+"line": 12203
+},
+"sub_620ECD82": {
+"ea": 1645137282,
+"end": 1645137369,
+"line": 12257
+},
+"sub_620ECDD9": {
+"ea": 1645137369,
+"end": 1645137438,
+"line": 12279
+},
+"sub_620ECE1E": {
+"ea": 1645137438,
+"end": 1645137958,
+"line": 12295
+},
+"sub_620ED026": {
+"ea": 1645137958,
+"end": 1645138250,
+"line": 12456
+},
+"sub_620ED14A": {
+"ea": 1645138250,
+"end": 1645138419,
+"line": 12587
+},
+"__mtinitlocks": {
+"ea": 1645138769,
+"end": 1645138810,
+"line": 12656
+},
+"__mtdeletelocks": {
+"ea": 1645138810,
+"end": 1645138918,
+"line": 12666
+},
+"__lock": {
+"ea": 1645138918,
+"end": 1645139015,
+"line": 12689
+},
+"__unlock": {
+"ea": 1645139015,
+"end": 1645139036,
+"line": 12717
+},
+"nullsub_4": {
+"ea": 1645139059,
+"end": 1645139060,
+"line": 12724
+},
+"?_set_new_handler@@YAP6AHI@ZP6AHI@Z@Z": {
+"ea": 1645139060,
+"end": 1645139096,
+"line": 12731
+},
+"sub_620ED498": {
+"ea": 1645139096,
+"end": 1645139102,
+"line": 12744
+},
+"__callnewh": {
+"ea": 1645139102,
+"end": 1645139129,
+"line": 12751
+},
+"__ioinit": {
+"ea": 1645139129,
+"end": 1645139573,
+"line": 12758
+},
+"__ioterm": {
+"ea": 1645139573,
+"end": 1645139657,
+"line": 12871
+},
+"__setenvp": {
+"ea": 1645139657,
+"end": 1645139842,
+"line": 12905
+},
+"__setargv": {
+"ea": 1645139842,
+"end": 1645139995,
+"line": 12950
+},
+"_parse_cmdline": {
+"ea": 1645139995,
+"end": 1645140431,
+"line": 12978
+},
+"___crtGetEnvironmentStringsA": {
+"ea": 1645140431,
+"end": 1645140737,
+"line": 13141
+},
+"__FF_MSGBANNER": {
+"ea": 1645140737,
+"end": 1645140794,
+"line": 13234
+},
+"__NMSG_WRITE": {
+"ea": 1645140794,
+"end": 1645141133,
+"line": 13251
+},
+"_abort": {
+"ea": 1645141182,
+"end": 1645141205,
+"line": 13313
+},
+"__statusfp": {
+"ea": 1645141205,
+"end": 1645141224,
+"line": 13322
+},
+"__clearfp": {
+"ea": 1645141224,
+"end": 1645141244,
+"line": 13329
+},
+"__control87": {
+"ea": 1645141244,
+"end": 1645141297,
+"line": 13337
+},
+"__controlfp": {
+"ea": 1645141297,
+"end": 1645141319,
+"line": 13348
+},
+"__fpreset": {
+"ea": 1645141319,
+"end": 1645141362,
+"line": 13355
+},
+"__abstract_cw": {
+"ea": 1645141362,
+"end": 1645141508,
+"line": 13376
+},
+"__hw_cw": {
+"ea": 1645141508,
+"end": 1645141645,
+"line": 13396
+},
+"__abstract_sw": {
+"ea": 1645141645,
+"end": 1645141698,
+"line": 13416
+},
+"__isctype": {
+"ea": 1645141698,
+"end": 1645141815,
+"line": 13436
+},
+"__tolower": {
+"ea": 1645141815,
+"end": 1645141823,
+"line": 13470
+},
+"_tolower": {
+"ea": 1645141823,
+"end": 1645141934,
+"line": 13477
+},
+"_tolower_0": {
+"ea": 1645141934,
+"end": 1645142137,
+"line": 13511
+},
+"__ZeroTail": {
+"ea": 1645142137,
+"end": 1645142210,
+"line": 13550
+},
+"__IncMan": {
+"ea": 1645142210,
+"end": 1645142296,
+"line": 13571
+},
+"__RoundMan": {
+"ea": 1645142296,
+"end": 1645142436,
+"line": 13597
+},
+"__CopyMan": {
+"ea": 1645142436,
+"end": 1645142463,
+"line": 13628
+},
+"__FillZeroMan": {
+"ea": 1645142463,
+"end": 1645142475,
+"line": 13647
+},
+"__IsZeroMan": {
+"ea": 1645142475,
+"end": 1645142502,
+"line": 13660
+},
+"__ShrMan": {
+"ea": 1645142502,
+"end": 1645142643,
+"line": 13677
+},
+"__ld12cvt": {
+"ea": 1645142643,
+"end": 1645143007,
+"line": 13724
+},
+"sub_620EE3DF": {
+"ea": 1645143007,
+"end": 1645143029,
+"line": 13825
+},
+"sub_620EE3F5": {
+"ea": 1645143029,
+"end": 1645143051,
+"line": 13832
+},
+"__ld12told": {
+"ea": 1645143051,
+"end": 1645143173,
+"line": 13839
+},
+"sub_620EE485": {
+"ea": 1645143173,
+"end": 1645143218,
+"line": 13880
+},
+"__atoldbl": {
+"ea": 1645143218,
+"end": 1645143264,
+"line": 13890
+},
+"sub_620EE4E0": {
+"ea": 1645143264,
+"end": 1645143309,
+"line": 13900
+},
+"__fptostr": {
+"ea": 1645143309,
+"end": 1645143428,
+"line": 13910
+},
+"__fltout2": {
+"ea": 1645143428,
+"end": 1645143520,
+"line": 13965
+},
+"___dtold": {
+"ea": 1645143520,
+"end": 1645143702,
+"line": 13992
+},
+"_strcpy": {
+"ea": 1645143712,
+"end": 1645143719,
+"line": 14051
+},
+"_strcat": {
+"ea": 1645143728,
+"end": 1645143952,
+"line": 14058
+},
+"_memset": {
+"ea": 1645143952,
+"end": 1645144040,
+"line": 14160
+},
+"_memcpy": {
+"ea": 1645144048,
+"end": 1645144869,
+"line": 14206
+},
+"_strlen": {
+"ea": 1645144880,
+"end": 1645145003,
+"line": 14377
+},
+"__fptrap": {
+"ea": 1645145003,
+"end": 1645145010,
+"line": 14416
+},
+"?__CxxUnhandledExceptionFilter@@YGJPAU_EXCEPTION_POINTERS@@@Z": {
+"ea": 1645145012,
+"end": 1645145082,
+"line": 14423
+},
+"sub_620EEBFA": {
+"ea": 1645145082,
+"end": 1645145099,
+"line": 14442
+},
+"sub_620EEC0B": {
+"ea": 1645145099,
+"end": 1645145112,
+"line": 14453
+},
+"?_ValidateRead@@YAHPBXI@Z": {
+"ea": 1645145112,
+"end": 1645145140,
+"line": 14460
+},
+"?_ValidateWrite@@YAHPAXI@Z": {
+"ea": 1645145140,
+"end": 1645145168,
+"line": 14467
+},
+"?_ValidateExecute@@YAHP6GHXZ@Z": {
+"ea": 1645145168,
+"end": 1645145192,
+"line": 14474
+},
+"_strcmp": {
+"ea": 1645145200,
+"end": 1645145332,
+"line": 14481
+},
+"sub_620EECF4": {
+"ea": 1645145332,
+"end": 1645145649,
+"line": 14558
+},
+"__XcptFilter": {
+"ea": 1645145649,
+"end": 1645145967,
+"line": 14619
+},
+"_xcptlookup": {
+"ea": 1645145967,
+"end": 1645146025,
+"line": 14706
+},
+"__lseek": {
+"ea": 1645146025,
+"end": 1645146126,
+"line": 14724
+},
+"__lseek_lk": {
+"ea": 1645146126,
+"end": 1645146241,
+"line": 14745
+},
+"__write": {
+"ea": 1645146241,
+"end": 1645146342,
+"line": 14773
+},
+"__write_lk": {
+"ea": 1645146342,
+"end": 1645146737,
+"line": 14794
+},
+"__getbuf": {
+"ea": 1645146737,
+"end": 1645146805,
+"line": 14888
+},
+"__isatty": {
+"ea": 1645146805,
+"end": 1645146846,
+"line": 14915
+},
+"___initstdio": {
+"ea": 1645146846,
+"end": 1645147014,
+"line": 14925
+},
+"___endstdio": {
+"ea": 1645147014,
+"end": 1645147034,
+"line": 14981
+},
+"__lock_file": {
+"ea": 1645147034,
+"end": 1645147081,
+"line": 14993
+},
+"__lock_file2": {
+"ea": 1645147081,
+"end": 1645147116,
+"line": 15003
+},
+"__unlock_file": {
+"ea": 1645147116,
+"end": 1645147163,
+"line": 15013
+},
+"__unlock_file2": {
+"ea": 1645147163,
+"end": 1645147198,
+"line": 15023
+},
+"_wctomb": {
+"ea": 1645147198,
+"end": 1645147287,
+"line": 15033
+},
+"__wctomb_lk": {
+"ea": 1645147287,
+"end": 1645147392,
+"line": 15056
+},
+"__aulldiv": {
+"ea": 1645147392,
+"end": 1645147496,
+"line": 15094
+},
+"__aullrem": {
+"ea": 1645147504,
+"end": 1645147621,
+"line": 15133
+},
+"_memcpy_0": {
+"ea": 1645147632,
+"end": 1645148453,
+"line": 15174
+},
+"_strtol": {
+"ea": 1645148453,
+"end": 1645148476,
+"line": 15345
+},
+"_strtoxl": {
+"ea": 1645148476,
+"end": 1645148993,
+"line": 15352
+},
+"_strchr": {
+"ea": 1645149040,
+"end": 1645149228,
+"line": 15468
+},
+"_strstr": {
+"ea": 1645149232,
+"end": 1645149360,
+"line": 15538
+},
+"_strncmp": {
+"ea": 1645149360,
+"end": 1645149416,
+"line": 15603
+},
+"__alloca_probe": {
+"ea": 1645149424,
+"end": 1645149471,
+"line": 15649
+},
+"__setmbcp": {
+"ea": 1645149471,
+"end": 1645149900,
+"line": 15660
+},
+"_getSystemCP": {
+"ea": 1645149900,
+"end": 1645149974,
+"line": 15794
+},
+"_CPtoLCID": {
+"ea": 1645149974,
+"end": 1645150025,
+"line": 15818
+},
+"_setSBCS": {
+"ea": 1645150025,
+"end": 1645150066,
+"line": 15836
+},
+"_setSBUpLow": {
+"ea": 1645150066,
+"end": 1645150455,
+"line": 15854
+},
+"__getmbcp": {
+"ea": 1645150455,
+"end": 1645150471,
+"line": 15939
+},
+"___initmbctable": {
+"ea": 1645150471,
+"end": 1645150499,
+"line": 15946
+},
+"___crtMessageBoxA": {
+"ea": 1645150499,
+"end": 1645150636,
+"line": 15960
+},
+"_strncpy": {
+"ea": 1645150640,
+"end": 1645150894,
+"line": 15993
+},
+"_signal": {
+"ea": 1645150894,
+"end": 1645151280,
+"line": 16119
+},
+"_ctrlevent_capture@4": {
+"ea": 1645151280,
+"end": 1645151378,
+"line": 16197
+},
+"_raise": {
+"ea": 1645151378,
+"end": 1645151764,
+"line": 16241
+},
+"_siglookup": {
+"ea": 1645151764,
+"end": 1645151825,
+"line": 16347
+},
+"___pxcptinfoptrs": {
+"ea": 1645151834,
+"end": 1645151843,
+"line": 16365
+},
+"___crtGetStringTypeA": {
+"ea": 1645151843,
+"end": 1645152172,
+"line": 16372
+},
+"_setlocale": {
+"ea": 1645152172,
+"end": 1645152754,
+"line": 16445
+},
+"__setlocale_set_cat": {
+"ea": 1645152754,
+"end": 1645153037,
+"line": 16577
+},
+"__setlocale_get_all": {
+"ea": 1645153037,
+"end": 1645153222,
+"line": 16625
+},
+"__expandlocale": {
+"ea": 1645153222,
+"end": 1645153502,
+"line": 16664
+},
+"sub_620F0CDE": {
+"ea": 1645153502,
+"end": 1645153505,
+"line": 16707
+},
+"__strcats": {
+"ea": 1645153505,
+"end": 1645153542,
+"line": 16714
+},
+"___lc_strtolc": {
+"ea": 1645153542,
+"end": 1645153746,
+"line": 16739
+},
+"___lc_lctostr": {
+"ea": 1645153746,
+"end": 1645153829,
+"line": 16801
+},
+"___crtLCMapStringA": {
+"ea": 1645153829,
+"end": 1645154377,
+"line": 16816
+},
+"_strncnt": {
+"ea": 1645154377,
+"end": 1645154420,
+"line": 16910
+},
+"___addl": {
+"ea": 1645154420,
+"end": 1645154453,
+"line": 16935
+},
+"___add_12": {
+"ea": 1645154453,
+"end": 1645154547,
+"line": 16950
+},
+"___shl_12": {
+"ea": 1645154547,
+"end": 1645154593,
+"line": 16961
+},
+"___shr_12": {
+"ea": 1645154593,
+"end": 1645154638,
+"line": 16982
+},
+"___mtold12": {
+"ea": 1645154638,
+"end": 1645154837,
+"line": 17001
+},
+"___strgtold12": {
+"ea": 1645154837,
+"end": 1645156022,
+"line": 17060
+},
+"___STRINGTOLD": {
+"ea": 1645156070,
+"end": 1645156130,
+"line": 17453
+},
+"_$I10_OUTPUT": {
+"ea": 1645156130,
+"end": 1645156789,
+"line": 17466
+},
+"__dosmaperr": {
+"ea": 1645156789,
+"end": 1645156904,
+"line": 17645
+},
+"__errno": {
+"ea": 1645156904,
+"end": 1645156913,
+"line": 17689
+},
+"___doserrno": {
+"ea": 1645156913,
+"end": 1645156922,
+"line": 17696
+},
+"__alloc_osfhnd": {
+"ea": 1645156922,
+"end": 1645157213,
+"line": 17703
+},
+"__set_osfhnd": {
+"ea": 1645157213,
+"end": 1645157337,
+"line": 17788
+},
+"__free_osfhnd": {
+"ea": 1645157337,
+"end": 1645157464,
+"line": 17825
+},
+"__get_osfhandle": {
+"ea": 1645157464,
+"end": 1645157530,
+"line": 17865
+},
+"__open_osfhandle": {
+"ea": 1645157530,
+"end": 1645157697,
+"line": 17882
+},
+"__lock_fhandle": {
+"ea": 1645157697,
+"end": 1645157792,
+"line": 17927
+},
+"__unlock_fhandle": {
+"ea": 1645157792,
+"end": 1645157826,
+"line": 17949
+},
+"__fcloseall": {
+"ea": 1645157826,
+"end": 1645157955,
+"line": 17956
+},
+"_fflush": {
+"ea": 1645157955,
+"end": 1645158002,
+"line": 17987
+},
+"__fflush_lk": {
+"ea": 1645158002,
+"end": 1645158048,
+"line": 18001
+},
+"__flush": {
+"ea": 1645158048,
+"end": 1645158140,
+"line": 18012
+},
+"sub_620F1EFC": {
+"ea": 1645158140,
+"end": 1645158149,
+"line": 18051
+},
+"_flsall": {
+"ea": 1645158149,
+"end": 1645158313,
+"line": 18058
+},
+"__toupper": {
+"ea": 1645158313,
+"end": 1645158321,
+"line": 18103
+},
+"_toupper": {
+"ea": 1645158321,
+"end": 1645158432,
+"line": 18110
+},
+"_toupper_0": {
+"ea": 1645158432,
+"end": 1645158636,
+"line": 18144
+},
+"___init_time": {
+"ea": 1645158636,
+"end": 1645158781,
+"line": 18185
+},
+"__get_lc_time": {
+"ea": 1645158781,
+"end": 1645159627,
+"line": 18219
+},
+"__free_lc_time": {
+"ea": 1645159627,
+"end": 1645160027,
+"line": 18317
+},
+"___init_numeric": {
+"ea": 1645160027,
+"end": 1645160496,
+"line": 18369
+},
+"_fix_grouping": {
+"ea": 1645160496,
+"end": 1645160551,
+"line": 18441
+},
+"___init_monetary": {
+"ea": 1645160551,
+"end": 1645160754,
+"line": 18475
+},
+"__get_lc_lconv": {
+"ea": 1645160754,
+"end": 1645161044,
+"line": 18515
+},
+"_fix_grouping_0": {
+"ea": 1645161044,
+"end": 1645161099,
+"line": 18556
+},
+"__free_lc_lconv": {
+"ea": 1645161099,
+"end": 1645161177,
+"line": 18590
+},
+"___init_ctype": {
+"ea": 1645161177,
+"end": 1645161758,
+"line": 18609
+},
+"sub_620F2D1E": {
+"ea": 1645161758,
+"end": 1645161761,
+"line": 18738
+},
+"_strcspn": {
+"ea": 1645161776,
+"end": 1645161838,
+"line": 18745
+},
+"_strpbrk": {
+"ea": 1645161840,
+"end": 1645161898,
+"line": 18776
+},
+"___get_qualified_locale": {
+"ea": 1645161898,
+"end": 1645162279,
+"line": 18805
+},
+"_TranslateName": {
+"ea": 1645162279,
+"end": 1645162367,
+"line": 18874
+},
+"_GetLcidFromLangCountry": {
+"ea": 1645162367,
+"end": 1645162502,
+"line": 18905
+},
+"_LangCountryEnumProc@4": {
+"ea": 1645162502,
+"end": 1645163018,
+"line": 18927
+},
+"_GetLcidFromLanguage": {
+"ea": 1645163018,
+"end": 1645163104,
+"line": 19002
+},
+"_LanguageEnumProc@4": {
+"ea": 1645163104,
+"end": 1645163293,
+"line": 19021
+},
+"_GetLcidFromCountry": {
+"ea": 1645163293,
+"end": 1645163348,
+"line": 19061
+},
+"_CountryEnumProc@4": {
+"ea": 1645163348,
+"end": 1645163482,
+"line": 19074
+},
+"_GetLcidFromDefault": {
+"ea": 1645163482,
+"end": 1645163508,
+"line": 19105
+},
+"_ProcessCodePage": {
+"ea": 1645163508,
+"end": 1645163610,
+"line": 19118
+},
+"_TestDefaultCountry": {
+"ea": 1645163610,
+"end": 1645163641,
+"line": 19143
+},
+"_TestDefaultLanguage": {
+"ea": 1645163641,
+"end": 1645163739,
+"line": 19159
+},
+"_IsThisWindowsNT": {
+"ea": 1645163739,
+"end": 1645163793,
+"line": 19184
+},
+"_crtGetLocaleInfoA@16": {
+"ea": 1645163793,
+"end": 1645164023,
+"line": 19194
+},
+"_LcidFromHexString": {
+"ea": 1645164023,
+"end": 1645164080,
+"line": 19252
+},
+"_GetPrimaryLen": {
+"ea": 1645164080,
+"end": 1645164113,
+"line": 19277
+},
+"___ld12mul": {
+"ea": 1645164113,
+"end": 1645164657,
+"line": 19293
+},
+"___multtenpow12": {
+"ea": 1645164657,
+"end": 1645164781,
+"line": 19451
+},
+"_fclose": {
+"ea": 1645164781,
+"end": 1645164830,
+"line": 19497
+},
+"__fclose_lk": {
+"ea": 1645164830,
+"end": 1645164906,
+"line": 19517
+},
+"__commit": {
+"ea": 1645164906,
+"end": 1645165053,
+"line": 19545
+},
+"__Getdays": {
+"ea": 1645165053,
+"end": 1645165196,
+"line": 19583
+},
+"__Getmonths": {
+"ea": 1645165196,
+"end": 1645165345,
+"line": 19639
+},
+"__Gettnames": {
+"ea": 1645165345,
+"end": 1645165907,
+"line": 19697
+},
+"sub_620F3D6E": {
+"ea": 1645165934,
+"end": 1645166184,
+"line": 19829
+},
+"__expandtime": {
+"ea": 1645166184,
+"end": 1645167191,
+"line": 19900
+},
+"__store_str": {
+"ea": 1645167191,
+"end": 1645167230,
+"line": 20090
+},
+"__store_num": {
+"ea": 1645167230,
+"end": 1645167341,
+"line": 20106
+},
+"__store_number": {
+"ea": 1645167341,
+"end": 1645167414,
+"line": 20143
+},
+"__store_winword": {
+"ea": 1645167414,
+"end": 1645168133,
+"line": 20175
+},
+"___getlocaleinfo": {
+"ea": 1645168133,
+"end": 1645168445,
+"line": 20440
+},
+"sub_620F473D": {
+"ea": 1645168445,
+"end": 1645168451,
+"line": 20517
+},
+"___crtGetStringTypeW": {
+"ea": 1645168451,
+"end": 1645168904,
+"line": 20524
+},
+"__itoa": {
+"ea": 1645168904,
+"end": 1645168949,
+"line": 20616
+},
+"_xtoa": {
+"ea": 1645168949,
+"end": 1645169041,
+"line": 20627
+},
+"__ltoa": {
+"ea": 1645169041,
+"end": 1645169083,
+"line": 20678
+},
+"__ultoa": {
+"ea": 1645169083,
+"end": 1645169110,
+"line": 20691
+},
+"__i64toa": {
+"ea": 1645169110,
+"end": 1645169159,
+"line": 20699
+},
+"_x64toa@20": {
+"ea": 1645169159,
+"end": 1645169293,
+"line": 20712
+},
+"__ui64toa": {
+"ea": 1645169293,
+"end": 1645169320,
+"line": 20764
+},
+"__strcmpi": {
+"ea": 1645169328,
+"end": 1645169536,
+"line": 20772
+},
+"__strnicmp": {
+"ea": 1645169536,
+"end": 1645169793,
+"line": 20845
+},
+"_atol": {
+"ea": 1645169793,
+"end": 1645169932,
+"line": 20951
+},
+"__atoi64": {
+"ea": 1645169943,
+"end": 1645170129,
+"line": 20982
+},
+"__close": {
+"ea": 1645170129,
+"end": 1645170222,
+"line": 21019
+},
+"__close_lk": {
+"ea": 1645170222,
+"end": 1645170353,
+"line": 21040
+},
+"__freebuf": {
+"ea": 1645170353,
+"end": 1645170396,
+"line": 21066
+},
+"___tzset": {
+"ea": 1645170396,
+"end": 1645170442,
+"line": 21085
+},
+"__tzset": {
+"ea": 1645170442,
+"end": 1645170464,
+"line": 21101
+},
+"__tzset_lk": {
+"ea": 1645170464,
+"end": 1645171111,
+"line": 21110
+},
+"__isindst_0": {
+"ea": 1645171144,
+"end": 1645171572,
+"line": 21243
+},
+"_cvtdate": {
+"ea": 1645171572,
+"end": 1645171892,
+"line": 21340
+},
+"___crtGetLocaleInfoW": {
+"ea": 1645171892,
+"end": 1645172167,
+"line": 21421
+},
+"___crtGetLocaleInfoA": {
+"ea": 1645172167,
+"end": 1645172453,
+"line": 21475
+},
+"__allmul": {
+"ea": 1645172464,
+"end": 1645172516,
+"line": 21529
+},
+"_getenv": {
+"ea": 1645172549,
+"end": 1645172674,
+"line": 21539
+},
+"__mbsnbicoll": {
+"ea": 1645172674,
+"end": 1645172737,
+"line": 21570
+},
+"___wtomb_environ": {
+"ea": 1645172737,
+"end": 1645172847,
+"line": 21585
+},
+"___crtCompareStringA": {
+"ea": 1645172847,
+"end": 1645173484,
+"line": 21619
+},
+"_strncnt_0": {
+"ea": 1645173484,
+"end": 1645173527,
+"line": 21760
+},
+"___crtsetenv": {
+"ea": 1645173527,
+"end": 1645173918,
+"line": 21785
+},
+"_findenv": {
+"ea": 1645173918,
+"end": 1645174006,
+"line": 21906
+},
+"_copy_environ": {
+"ea": 1645174006,
+"end": 1645174109,
+"line": 21934
+},
+"__mbschr": {
+"ea": 1645174109,
+"end": 1645174260,
+"line": 21977
+},
+"__strdup": {
+"ea": 1645174260,
+"end": 1645174303,
+"line": 22016
+},
+"??0_Lockit@std@@QAE@XZ": {
+"ea": 1645174303,
+"end": 1645174459,
+"line": 22029
+},
+"??1_Lockit@std@@QAE@XZ": {
+"ea": 1645174459,
+"end": 1645174480,
+"line": 22059
+},
+"Direct3DCreate8": {
+"ea": 1645174480,
+"end": 1645174486,
+"line": 22067
+},
+"RtlUnwind": {
+"ea": 1645174486,
+"end": 1645174492,
+"line": 22075
+},
+"HeapFree": {
+"ea": 1645174492,
+"end": 1645174498,
+"line": 22083
+},
+"HeapAlloc": {
+"ea": 1645174498,
+"end": 1645174504,
+"line": 22091
+},
+"GetCommandLineA": {
+"ea": 1645174504,
+"end": 1645174510,
+"line": 22099
+},
+"GetVersion": {
+"ea": 1645174510,
+"end": 1645174516,
+"line": 22107
+},
+"GetProcAddress": {
+"ea": 1645174516,
+"end": 1645174522,
+"line": 22115
+},
+"GetModuleHandleA": {
+"ea": 1645174522,
+"end": 1645174528,
+"line": 22123
+},
+"GetCurrentThreadId_0": {
+"ea": 1645174528,
+"end": 1645174534,
+"line": 22131
+},
+"TlsSetValue": {
+"ea": 1645174534,
+"end": 1645174540,
+"line": 22139
+},
+"TlsAlloc": {
+"ea": 1645174540,
+"end": 1645174546,
+"line": 22147
+},
+"TlsFree": {
+"ea": 1645174546,
+"end": 1645174552,
+"line": 22155
+},
+"SetLastError": {
+"ea": 1645174552,
+"end": 1645174558,
+"line": 22163
+},
+"TlsGetValue": {
+"ea": 1645174558,
+"end": 1645174564,
+"line": 22171
+},
+"GetLastError": {
+"ea": 1645174564,
+"end": 1645174570,
+"line": 22179
+},
+"GetCurrentThread_0": {
+"ea": 1645174570,
+"end": 1645174576,
+"line": 22187
+},
+"ExitProcess": {
+"ea": 1645174576,
+"end": 1645174582,
+"line": 22195
+},
+"TerminateProcess": {
+"ea": 1645174582,
+"end": 1645174588,
+"line": 22203
+},
+"GetCurrentProcess": {
+"ea": 1645174588,
+"end": 1645174594,
+"line": 22211
+},
+"HeapReAlloc": {
+"ea": 1645174594,
+"end": 1645174600,
+"line": 22219
+},
+"HeapSize": {
+"ea": 1645174600,
+"end": 1645174606,
+"line": 22227
+},
+"GetEnvironmentVariableA": {
+"ea": 1645174606,
+"end": 1645174612,
+"line": 22235
+},
+"HeapDestroy": {
+"ea": 1645174612,
+"end": 1645174618,
+"line": 22243
+},
+"HeapCreate": {
+"ea": 1645174618,
+"end": 1645174624,
+"line": 22251
+},
+"VirtualFree": {
+"ea": 1645174624,
+"end": 1645174630,
+"line": 22259
+},
+"VirtualAlloc": {
+"ea": 1645174630,
+"end": 1645174636,
+"line": 22267
+},
+"IsBadWritePtr": {
+"ea": 1645174636,
+"end": 1645174642,
+"line": 22275
+},
+"FatalAppExitA": {
+"ea": 1645174642,
+"end": 1645174648,
+"line": 22283
+},
+"SetHandleCount": {
+"ea": 1645174648,
+"end": 1645174654,
+"line": 22291
+},
+"GetStdHandle": {
+"ea": 1645174654,
+"end": 1645174660,
+"line": 22299
+},
+"GetFileType": {
+"ea": 1645174660,
+"end": 1645174666,
+"line": 22307
+},
+"GetStartupInfoA": {
+"ea": 1645174666,
+"end": 1645174672,
+"line": 22315
+},
+"FreeEnvironmentStringsA": {
+"ea": 1645174672,
+"end": 1645174678,
+"line": 22323
+},
+"FreeEnvironmentStringsW": {
+"ea": 1645174678,
+"end": 1645174684,
+"line": 22331
+},
+"WideCharToMultiByte": {
+"ea": 1645174684,
+"end": 1645174690,
+"line": 22339
+},
+"GetEnvironmentStrings": {
+"ea": 1645174690,
+"end": 1645174696,
+"line": 22363
+},
+"GetEnvironmentStringsW": {
+"ea": 1645174696,
+"end": 1645174702,
+"line": 22371
+},
+"WriteFile": {
+"ea": 1645174702,
+"end": 1645174708,
+"line": 22379
+},
+"InterlockedDecrement": {
+"ea": 1645174708,
+"end": 1645174714,
+"line": 22392
+},
+"InterlockedIncrement": {
+"ea": 1645174714,
+"end": 1645174720,
+"line": 22400
+},
+"SetUnhandledExceptionFilter": {
+"ea": 1645174720,
+"end": 1645174726,
+"line": 22408
+},
+"IsBadReadPtr": {
+"ea": 1645174726,
+"end": 1645174732,
+"line": 22416
+},
+"IsBadCodePtr": {
+"ea": 1645174732,
+"end": 1645174738,
+"line": 22424
+},
+"UnhandledExceptionFilter": {
+"ea": 1645174738,
+"end": 1645174744,
+"line": 22432
+},
+"SetFilePointer": {
+"ea": 1645174744,
+"end": 1645174750,
+"line": 22440
+},
+"GetCPInfo": {
+"ea": 1645174750,
+"end": 1645174756,
+"line": 22448
+},
+"GetACP": {
+"ea": 1645174756,
+"end": 1645174762,
+"line": 22456
+},
+"GetOEMCP": {
+"ea": 1645174762,
+"end": 1645174768,
+"line": 22464
+},
+"LoadLibraryA": {
+"ea": 1645174768,
+"end": 1645174774,
+"line": 22472
+},
+"SetConsoleCtrlHandler": {
+"ea": 1645174774,
+"end": 1645174780,
+"line": 22480
+},
+"MultiByteToWideChar": {
+"ea": 1645174780,
+"end": 1645174786,
+"line": 22488
+},
+"GetStringTypeA": {
+"ea": 1645174786,
+"end": 1645174792,
+"line": 22502
+},
+"GetStringTypeW": {
+"ea": 1645174792,
+"end": 1645174798,
+"line": 22510
+},
+"Sleep": {
+"ea": 1645174798,
+"end": 1645174804,
+"line": 22518
+},
+"LCMapStringA": {
+"ea": 1645174804,
+"end": 1645174810,
+"line": 22526
+},
+"LCMapStringW": {
+"ea": 1645174810,
+"end": 1645174816,
+"line": 22534
+},
+"SetStdHandle": {
+"ea": 1645174816,
+"end": 1645174822,
+"line": 22542
+},
+"IsValidLocale": {
+"ea": 1645174822,
+"end": 1645174828,
+"line": 22550
+},
+"IsValidCodePage": {
+"ea": 1645174828,
+"end": 1645174834,
+"line": 22558
+},
+"GetLocaleInfoA": {
+"ea": 1645174834,
+"end": 1645174840,
+"line": 22566
+},
+"EnumSystemLocalesA": {
+"ea": 1645174840,
+"end": 1645174846,
+"line": 22574
+},
+"GetUserDefaultLCID": {
+"ea": 1645174846,
+"end": 1645174852,
+"line": 22582
+},
+"FlushFileBuffers": {
+"ea": 1645174852,
+"end": 1645174858,
+"line": 22590
+},
+"CloseHandle": {
+"ea": 1645174858,
+"end": 1645174864,
+"line": 22598
+},
+"GetTimeZoneInformation": {
+"ea": 1645174864,
+"end": 1645174870,
+"line": 22606
+},
+"GetLocaleInfoW": {
+"ea": 1645174870,
+"end": 1645174876,
+"line": 22614
+},
+"CompareStringA": {
+"ea": 1645174876,
+"end": 1645174882,
+"line": 22622
+},
+"CompareStringW": {
+"ea": 1645174882,
+"end": 1645174888,
+"line": 22636
+},
+"SetEnvironmentVariableA": {
+"ea": 1645174888,
+"end": 1645174894,
+"line": 22650
+},
+"InterlockedExchange": {
+"ea": 1645174894,
+"end": 1645174900,
+"line": 22658
+}
+}
