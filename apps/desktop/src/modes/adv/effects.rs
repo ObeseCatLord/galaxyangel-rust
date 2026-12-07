@@ -1002,4 +1002,21 @@ mod tests {
         fx.tick(50.0);
         assert_eq!(fx.overlay(), None, "count=0 应在首个 50 ms 半拍结束");
     }
+
+    /// 实证核对 `sub_429880`（`GA_chs_window.c:31678-31680`）：
+    /// `v4 = *(this+61792) + 1; if (v4 >> 1 < v3)` —— `count = 1` 在 50 ms 时 `1 >> 1 == 0 < 1`
+    /// 仍继续淡回，在 100 ms（`2 >> 1 == 1`）才 `CloseGObj`，即 `2 * count` 个半拍。
+    #[test]
+    fn flash_count_1_lasts_100ms_matching_sub_429880() {
+        let mut fx = Effects::new();
+        fx.apply(Command::Flash {
+            color: 1,
+            count: 1,
+            arg2: None,
+        });
+        fx.tick(50.0);
+        assert!(fx.overlay().is_some(), "count=1 在 50ms 时 (1 >> 1) < 1，仍应处于淡回阶段");
+        fx.tick(50.0);
+        assert_eq!(fx.overlay(), None, "count=1 在 100ms 时 (2 >> 1) >= 1，应结束并清除遮罩");
+    }
 }

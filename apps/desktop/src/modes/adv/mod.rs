@@ -922,6 +922,44 @@ fn unpremultiply(mut pixels: Vec<u8>) -> Vec<u8> {
     pixels
 }
 
+trait TextTexBackend {
+    fn update_texture(&mut self, id: rt_gfx::TextureId, surf: &fmt_image::Surface) -> bool;
+    fn free_texture(&mut self, id: rt_gfx::TextureId);
+    fn upload(&mut self, surf: &fmt_image::Surface) -> rt_gfx::TextureId;
+}
+
+impl TextTexBackend for Renderer {
+    fn update_texture(&mut self, id: rt_gfx::TextureId, surf: &fmt_image::Surface) -> bool {
+        Renderer::update_texture(self, id, surf)
+    }
+
+    fn free_texture(&mut self, id: rt_gfx::TextureId) {
+        Renderer::free_texture(self, id);
+    }
+
+    fn upload(&mut self, surf: &fmt_image::Surface) -> rt_gfx::TextureId {
+        Renderer::upload(self, surf)
+    }
+}
+
+fn upload_or_reuse_text_tex(
+    text_tex: &mut Option<rt_gfx::TextureId>,
+    surf: &fmt_image::Surface,
+    backend: &mut impl TextTexBackend,
+) -> rt_gfx::TextureId {
+    match *text_tex {
+        Some(id) if backend.update_texture(id, surf) => id,
+        old => {
+            if let Some(old) = old {
+                backend.free_texture(old);
+            }
+            let id = backend.upload(surf);
+            *text_tex = Some(id);
+            id
+        }
+    }
+}
+
 /// 打字机在这一帧的**可比较快照**。
 ///
 /// # 为什么不能直接比较 `Typewriter`
@@ -2115,6 +2153,9 @@ impl AdvScene {
         if let InputEvent::PointerMove { x, y } = event {
             self.mouse_pos = Some((x, y));
         }
+        if matches!(event, InputEvent::PointerLeave) {
+            self.mouse_pos = None;
+        }
         if let InputEvent::SkipHeld(false) = event {
             self.skip_held = false;
         }
@@ -2289,6 +2330,10 @@ impl AdvScene {
                         self.cursor_state.art()
                     );
                 }
+            }
+            InputEvent::PointerLeave => {
+                self.mouse_pos = None;
+                self.cursor_state.set_hover(false);
             }
             // Esc = **原版是四级级联，每一级都 return，符号位上没有一级是「退出程序」**。
             //
@@ -3218,19 +3263,16 @@ impl AdvScene {
             self.ui_end = ui.len();
             sprites.extend(ui);
 
-            // 按钮栏（A/B 组或 Backlog C 组）。
-            self.push_buttons(&mut sprites, renderer);
-
-            // 小头像与场景名条仅在非 Backlog、非旁白时绘制。
-            if !self.in_backlog && !narration {
-                self.push_miniface(&mut sprites, renderer);
-            }
-
-            // 场景名条压在 `PLACE_WIN` 底框之上（同样是 priority 4368 > 4368 的同值
-            // 兜底顺序：后 push 的在上）。放在 UI 之后、文字层之前。
+            // 小头像 (FACE_WIN 4352) 与场景名条 (PLACE 4368) 必须压在按钮栏
+            // (A 组 4384/4386、B 组 6416/6418) 之下，仅在非 Backlog 时绘制。
+            // 原版小头像只看 `\Face` 号，与 `@0(` 旁白版式无关（`sub_411480`）。
             if !self.in_backlog {
+                self.push_miniface(&mut sprites, renderer);
                 self.push_place(&mut sprites, renderer);
             }
+
+            // 按钮栏（A/B 组或 Backlog C 组）。
+            self.push_buttons(&mut sprites, renderer);
         } else {
             // UI 关着时窗口精灵一个都不画，但 `ui_end` 必须归零 ——
             // 它被用作「文字层在 sprite 列表里的起始下标」，
@@ -3359,14 +3401,7 @@ impl AdvScene {
             height: canvas.height,
             pixels: unpremultiply(canvas.pixels),
         };
-        let tex = match self.text_tex {
-            Some(id) if renderer.update_texture(id, &surf) => id,
-            _ => {
-                let id = renderer.upload(&surf);
-                self.text_tex = Some(id);
-                id
-            }
-        };
+        let tex = upload_or_reuse_text_tex(&mut self.text_tex, &surf, renderer);
         sprites.push(SpriteDraw::new(tex, 0.0, 0.0));
 
         // `.rat` 第 5 档：>= 61440 = **文字之上**（实测 385 条里没有这一档，
@@ -3888,6 +3923,31 @@ impl AdvScene {
         }
     }
 
+    #[cfg(test)]
+    fn emit_button_sprites(&self, sprites: &mut Vec<SpriteDraw>) {
+        let visible = self.button_visibility();
+        let states = self.button_states(visible);
+        let Some(set) = self.buttons.as_ref() else {
+            return;
+        };
+        let plan =
+            ui_buttons::ButtonPlan::build_adv(set, &states, visible, self.show_page_cursor());
+        for s in &plan.sprites {
+            if let Some(&tex) = self.button_tex.get(s.resource) {
+                sprites.push(SpriteDraw::new(tex, s.x as f32, s.y as f32));
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn emit_ui_overlay_sprites(&self, sprites: &mut Vec<SpriteDraw>) {
+        if !self.in_backlog {
+            self.emit_miniface_sprite(sprites, (face::MINIFACE_WIDTH, face::MINIFACE_HEIGHT));
+            self.emit_place_sprite(sprites);
+        }
+        self.emit_button_sprites(sprites);
+    }
+
     /// 当前哪些屏幕矩形算「可交互目标」（指针悬停其上就切 `f` 图）。
     ///
     /// # ⚠ 这是**移植侧的推断**，不是逆向结论
@@ -4025,17 +4085,22 @@ impl AdvScene {
             face::FaceAction::Load(face_id) => self.render_miniface(face_id, renderer),
         }
 
+        let size = self
+            .face_tex
+            .and_then(|tex| renderer.texture_size(tex))
+            .unwrap_or((face::MINIFACE_WIDTH, face::MINIFACE_HEIGHT));
+        self.emit_miniface_sprite(sprites, size);
+    }
+
+    fn emit_miniface_sprite(&self, sprites: &mut Vec<SpriteDraw>, fallback_size: (u32, u32)) {
         // 「画不画」只看状态机的 `drawable()`，**不看 `face_tex` 非不非空**
         let Some(_) = self.face_layer.drawable() else {
             return;
         };
         let Some(tex) = self.face_tex else { return };
-        let pos = self.face_pos.or_else(|| {
-            let size = renderer
-                .texture_size(tex)
-                .unwrap_or((face::MINIFACE_WIDTH, face::MINIFACE_HEIGHT));
-            face::draw_position(size)
-        });
+        let pos = self
+            .face_pos
+            .or_else(|| face::draw_position(fallback_size));
         if let Some((x, y)) = pos {
             sprites.push(SpriteDraw::new(tex, x, y));
         }
@@ -6501,5 +6566,114 @@ mod tests {
         scene.handle(InputEvent::Cancel);
         assert!(!scene.in_backlog);
         assert!(scene.auto_mode, "Esc 第 ① 级关闭 Backlog 后不得穿透关闭 Auto");
+    }
+
+    #[test]
+    fn miniface_and_place_are_below_button_bar() {
+        let mut scene = make_scene("IDS0001:{\n\\Face(221)\n@1(\nHello\n@@)\n}/");
+        scene.face_layer.observe(Some(221));
+        scene.face_layer.loaded(221);
+        scene.face_tex = Some(rt_gfx::TextureId(100));
+        scene.place_tex = Some(rt_gfx::TextureId(200));
+        scene.place_pos = Some((12.0, 5.0));
+
+        let close_id = ui_buttons::slot_def(ui_buttons::Group::A, ui_buttons::Icon::Close)
+            .unwrap()
+            .id(ui_buttons::State::Normal)
+            .unwrap();
+        let mut set = ui_buttons::ButtonSet::default();
+        set.insert_for_test(close_id, "btn_close.t32", 600, 400, 4384);
+        scene.buttons = Some(set);
+        scene
+            .button_tex
+            .insert("btn_close.t32".to_owned(), rt_gfx::TextureId(300));
+
+        let mut sprites = Vec::new();
+        scene.emit_ui_overlay_sprites(&mut sprites);
+
+        let i_face = sprites
+            .iter()
+            .position(|s| s.texture == rt_gfx::TextureId(100))
+            .expect("miniface sprite should be emitted");
+        let i_place = sprites
+            .iter()
+            .position(|s| s.texture == rt_gfx::TextureId(200))
+            .expect("place sprite should be emitted");
+        let i_btn = sprites
+            .iter()
+            .position(|s| s.texture == rt_gfx::TextureId(300))
+            .expect("button sprite should be emitted");
+
+        assert!(
+            i_face < i_btn && i_place < i_btn,
+            "FACE_WIN (4352) and PLACE (4368) must be drawn before buttons (4384): face={i_face}, place={i_place}, btn={i_btn}"
+        );
+    }
+
+    #[test]
+    fn narration_page_with_face_still_draws_miniface() {
+        let mut scene = make_scene("IDS0001:{\n\\Face(221)\n@0(\n旁白台词\n@@)\n}/");
+        assert_eq!(scene.driver.state().dialogue_kind, "0");
+        scene.face_layer.observe(scene.driver.state().face_id);
+        scene.face_layer.loaded(221);
+        scene.face_tex = Some(rt_gfx::TextureId(100));
+
+        let mut sprites = Vec::new();
+        scene.emit_ui_overlay_sprites(&mut sprites);
+        assert!(
+            sprites.iter().any(|s| s.texture == rt_gfx::TextureId(100)),
+            "旁白页若带 \\Face(221) 仍应绘制小头像（sub_411480）"
+        );
+    }
+
+    #[test]
+    fn text_layer_frees_old_texture_on_size_mismatch() {
+        struct StubBackend {
+            freed: Vec<rt_gfx::TextureId>,
+        }
+        impl TextTexBackend for StubBackend {
+            fn update_texture(
+                &mut self,
+                _id: rt_gfx::TextureId,
+                _surf: &fmt_image::Surface,
+            ) -> bool {
+                false
+            }
+            fn free_texture(&mut self, id: rt_gfx::TextureId) {
+                self.freed.push(id);
+            }
+            fn upload(&mut self, _surf: &fmt_image::Surface) -> rt_gfx::TextureId {
+                rt_gfx::TextureId(22)
+            }
+        }
+
+        let surf = fmt_image::Surface {
+            width: 640,
+            height: 480,
+            pixels: vec![0; 640 * 480 * 4],
+        };
+        let mut text_tex = Some(rt_gfx::TextureId(11));
+        let mut backend = StubBackend { freed: Vec::new() };
+        let new_id = upload_or_reuse_text_tex(&mut text_tex, &surf, &mut backend);
+        assert_eq!(
+            backend.freed,
+            vec![rt_gfx::TextureId(11)],
+            "update_texture 失败时必须释放旧句柄"
+        );
+        assert_eq!(new_id, rt_gfx::TextureId(22));
+        assert_eq!(text_tex, Some(rt_gfx::TextureId(22)));
+    }
+
+    #[test]
+    fn cursor_is_not_drawn_after_pointer_leaves() {
+        let mut scene = make_scene("IDS0001:{\n@1(\nHello\n@@)\n}/");
+        scene.handle(InputEvent::PointerMove { x: 100.0, y: 100.0 });
+        assert_eq!(scene.mouse_pos, Some((100.0, 100.0)));
+
+        scene.handle(InputEvent::PointerLeave);
+        assert!(
+            scene.mouse_pos.is_none(),
+            "指针离开窗口后 mouse_pos 必须清零，不能残留在旧位置"
+        );
     }
 }

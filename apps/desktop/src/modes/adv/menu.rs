@@ -893,6 +893,7 @@ impl Menu {
                 self.handle_focus_change(change);
                 MenuEvent::Ignored
             }
+            InputEvent::PointerLeave => MenuEvent::Ignored,
             // 鼠标点击：**必须命中按钮**才执行，点空白处什么也不做。
             // `SetEffect(1)` 入场动画期间禁用鼠标点击（`docs/95` §1.3 `sub_62092F60(0)`）。
             InputEvent::Click { x, y } => {

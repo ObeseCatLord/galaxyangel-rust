@@ -575,6 +575,31 @@ impl ButtonSet {
         set
     }
 
+    #[cfg(test)]
+    pub fn insert_for_test(&mut self, id: u32, resource: &str, pos_x: i32, pos_y: i32, priority: u32) {
+        self.assets.insert(
+            id,
+            ButtonAsset {
+                id,
+                resource: resource.to_owned(),
+                header: fmt_image::Header {
+                    kind: fmt_image::ImageKind::T32,
+                    width: 16,
+                    height: 16,
+                    parts: 1,
+                    table_offset: 0x20,
+                    bytes_per_pixel: 4,
+                    color_bits: None,
+                    reserved: 0,
+                    status: 0,
+                    priority,
+                    pos_x,
+                    pos_y,
+                },
+            },
+        );
+    }
+
     /// 从资源层读 `Adv.tbl` 再 [`Self::load`]。表读不到/解析不了时返回 `Err`。
     pub fn load_default(assets: &Assets) -> Result<Self, String> {
         let bytes = assets.read_path(ADV_TABLE).map_err(|e| e.to_string())?;

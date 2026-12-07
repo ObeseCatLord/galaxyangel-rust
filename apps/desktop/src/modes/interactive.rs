@@ -245,6 +245,10 @@ impl DemoState {
                 }
                 self.last_hover = hover;
             }
+            InputEvent::PointerLeave => {
+                self.last_cell = None;
+                self.last_hover = None;
+            }
             InputEvent::Click { x, y } => match self.hit_test(x, y) {
                 Some(idx) => {
                     let key = self.layout.windows[idx].key.clone();

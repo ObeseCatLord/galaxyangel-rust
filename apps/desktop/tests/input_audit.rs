@@ -131,6 +131,10 @@ pub const INPUT_EVENT_COVERAGE: &[(&str, Status)] = &[
         Status::Handled,
     ),
     (
+        "PointerLeave",
+        Status::Handled,
+    ),
+    (
         "Click",
         Status::Handled,
     ),

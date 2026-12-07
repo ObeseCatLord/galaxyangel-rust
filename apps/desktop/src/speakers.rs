@@ -74,6 +74,13 @@ impl SpeakerNames {
         Ok(Self { names })
     }
 
+    #[cfg(test)]
+    pub fn from_pairs(pairs: &[(u32, &str)]) -> Self {
+        Self {
+            names: pairs.iter().map(|&(id, s)| (id, s.to_owned())).collect(),
+        }
+    }
+
     /// 查名字。查不到返回 `None`（调用方可决定显示 `#n` 还是留空）。
     pub fn get(&self, id: u32) -> Option<&str> {
         self.names.get(&id).map(|s| s.as_str())

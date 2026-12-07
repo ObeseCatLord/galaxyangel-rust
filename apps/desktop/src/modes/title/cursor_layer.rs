@@ -127,11 +127,6 @@ impl PointerCursor {
     }
 
     /// 指针离开窗口：之后不再画，直到下一次 `update`。
-    ///
-    /// `rt-gfx` 目前把 `CursorLeft` 只清自己的坐标缓存、不产出语义事件，
-    /// 所以生产路径走不到这里；留着是因为「不画」这条语义必须能被断言
-    /// （`without_a_mouse_position_nothing_is_placed` 用它钉住）。
-    #[cfg(test)]
     pub(crate) fn leave(&mut self) {
         self.mouse = None;
         self.state.set_hover(false);
@@ -388,6 +383,11 @@ impl CursorLayer {
                 state.group()
             );
         }
+    }
+
+    /// 指针离开窗口：清除鼠标位置，不再绘制自绘指针。
+    pub(crate) fn leave(&mut self) {
+        self.cursor.leave();
     }
 
     /// 把这一帧的指针追加到 `out` **末尾**。返回是否真的画了。

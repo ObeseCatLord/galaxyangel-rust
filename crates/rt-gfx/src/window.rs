@@ -1380,9 +1380,10 @@ impl ApplicationHandler for App {
             }
 
             WindowEvent::CursorLeft { .. } => {
-                // 光标离开窗口：清掉缓存，免得之后某个 Click 用上过期坐标
+                // 光标离开窗口：清掉缓存并通知场景清除自绘指针位置
                 self.cursor = None;
                 self.pointer_coalescer.clear_pending();
+                self.dispatch(InputEvent::PointerLeave);
             }
 
             WindowEvent::MouseInput { state, button, .. } => {
