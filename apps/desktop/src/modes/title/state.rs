@@ -1263,6 +1263,15 @@ impl SceneState {
         self.gpu_prepared = false;
     }
 
+    pub(super) fn release_gpu(&mut self, renderer: &mut Renderer) {
+        self.flush_stale_textures(renderer);
+        let mut ids = Vec::new();
+        self.collect_all_texture_ids(&mut ids);
+        for id in ids {
+            renderer.free_texture(id);
+        }
+    }
+
     /// 读档成功的数据包（宿主读一次就清位，与 [`Self::take_exit_request`] 同形）。
     pub(super) fn take_loaded_save(&mut self) -> Option<saveload::LoadedSaveGame> {
         self.loaded_save.take()
@@ -2374,9 +2383,8 @@ impl SceneState {
                             loaded.time.minute
                         );
                         self.loaded_save = Some(loaded);
-                        // 标题窗口还要关（真 ADV 窗口在本进程里开不出来，
-                        // 见 `main.rs` 的 `relaunch_as_adv`）。
-                        self.exit_requested = true;
+                        // 同窗切入 ADV（与 ConfirmAction::NewGame 一致），不能置 exit_requested，
+                        // 否则宿主会在切换到 GamePhase::Adv 的同一帧把窗口关掉。
                     }
                     Err(e) => {
                         eprintln!("             → 读档槽 {} 失败：{e}", slot + 1);

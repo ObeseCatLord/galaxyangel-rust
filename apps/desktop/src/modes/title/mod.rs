@@ -678,13 +678,17 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
                             if let Some(b) = bgm.take() {
                                 report_bgm(b.stop());
                             }
-                            Some((Some(loaded), state.take_sfx()))
+                            let sfx = state.take_sfx();
+                            state.release_gpu(renderer);
+                            Some((Some(loaded), sfx))
                         } else if state.take_new_game_request() {
                             println!("  [新游戏] 同窗无缝切入 ADV（0000.scn）");
                             if let Some(b) = bgm.take() {
                                 report_bgm(b.stop());
                             }
-                            Some((None, state.take_sfx()))
+                            let sfx = state.take_sfx();
+                            state.release_gpu(renderer);
+                            Some((None, sfx))
                         } else {
                             push_cursor(&input_cursor, &mut sprites, renderer);
                             return sprites;
@@ -749,12 +753,16 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
                             if let Some(b) = bgm.take() {
                                 report_bgm(b.stop());
                             }
-                            Some((Some(loaded), state.take_sfx()))
+                            let sfx = state.take_sfx();
+                            state.release_gpu(renderer);
+                            Some((Some(loaded), sfx))
                         } else if state.take_new_game_request() {
                             if let Some(b) = bgm.take() {
                                 report_bgm(b.stop());
                             }
-                            Some((None, state.take_sfx()))
+                            let sfx = state.take_sfx();
+                            state.release_gpu(renderer);
+                            Some((None, sfx))
                         } else {
                             if let Some(shot) = title_shot.as_mut() {
                                 shot.maybe_request(

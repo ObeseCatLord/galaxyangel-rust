@@ -2377,7 +2377,7 @@ fn saveload_load_mode_disables_empty_slots_and_loads_a_real_save() {
     assert_eq!(loaded.target_scene_id, Some(2));
     assert_eq!(loaded.flg_popcount, 4, "写进去 4 个 flag");
     assert_eq!(loaded.flg_set_ids(), vec![1usize, 5, 9, 300]);
-    assert!(state.take_exit_request(), "读档之后要请宿主关窗进 ADV");
+    assert!(!state.take_exit_request(), "读档同窗切入 ADV，不许置窗口退出位");
     assert!(state.take_loaded_save().is_none(), "读一次就该清位");
 
     let _ = std::fs::remove_dir_all(&dir);
