@@ -1189,6 +1189,11 @@ fn track_cursor_coords(shared: &SharedCursor, event: InputEvent) {
         InputEvent::PointerMove { x, y } | InputEvent::Click { x, y } => {
             track_cursor(shared, x, y);
         }
+        InputEvent::PointerLeave => {
+            if let Some(layer) = shared.borrow_mut().as_mut() {
+                layer.leave();
+            }
+        }
         _ => {}
     }
 }

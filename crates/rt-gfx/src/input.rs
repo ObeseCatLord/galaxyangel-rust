@@ -150,6 +150,8 @@ pub enum InputEvent {
         /// 游戏 Y，`0..480`
         y: f32,
     },
+    /// 鼠标指针离开窗口客户区（`WindowEvent::CursorLeft`）。
+    PointerLeave,
     /// 鼠标左键按下（**游戏坐标 640×480**）。
     ///
     /// # 为什么不额外再发一个 [`InputEvent::Confirm`]
@@ -235,6 +237,7 @@ impl InputEvent {
         "BacklogNext",
         "SkipHeld",
         "PointerMove",
+        "PointerLeave",
         "Click",
         "Wheel",
         "Quit",
@@ -257,6 +260,7 @@ impl InputEvent {
             Self::BacklogNext => "BacklogNext",
             Self::SkipHeld(_) => "SkipHeld",
             Self::PointerMove { .. } => "PointerMove",
+            Self::PointerLeave => "PointerLeave",
             Self::Click { .. } => "Click",
             Self::Wheel { .. } => "Wheel",
             Self::Quit => "Quit",
@@ -757,6 +761,7 @@ mod tests {
             InputEvent::BacklogNext,
             InputEvent::SkipHeld(true),
             InputEvent::PointerMove { x: 0.0, y: 0.0 },
+            InputEvent::PointerLeave,
             InputEvent::Click { x: 0.0, y: 0.0 },
             InputEvent::Wheel { delta: 0 },
             InputEvent::Quit,

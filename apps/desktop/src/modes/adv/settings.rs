@@ -32,7 +32,8 @@ impl AutoSpeed {
             0 => Self::Fast,
             1 => Self::Normal,
             2 => Self::Slow,
-            _ => Self::Normal,
+            // `sub_424970` (`GA_chs_window.c:28416-28427`): `1 -> 1500, 2 -> 2500, else -> 300`
+            _ => Self::Fast,
         }
     }
 
@@ -147,5 +148,18 @@ mod tests {
 
         g.unknown_00[0] = 99;
         assert_eq!(RuntimeConfig::from_gas(&g).text_speed, TypeSpeed::Fast);
+    }
+
+    #[test]
+    fn auto_timer_table_matches_sub_424970() {
+        for (raw, expected_ms) in [(0u32, 300.0), (1, 1500.0), (2, 2500.0), (3, 300.0), (99, 300.0)] {
+            let mut g = fmt_save::GasSettings::default();
+            g.unknown_00[1] = raw;
+            assert_eq!(
+                RuntimeConfig::from_gas(&g).auto_speed.delay_ms(),
+                expected_ms,
+                "raw unknown_00[1]={raw} must match sub_424970 v26[1] table"
+            );
+        }
     }
 }

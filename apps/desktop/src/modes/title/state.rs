@@ -3501,6 +3501,7 @@ impl SceneState {
                 modal.sync_selected_to_focus_if_any();
                 self.handle_focus_change_for_mgr(&modal.button_mgr, change);
             }
+            InputEvent::PointerLeave => {}
             InputEvent::Click { x, y } => {
                 let plan = plan_frame_dual(&modal.scene.rat, modal.tick, modal.loop_tick, &modal.scene.table);
                 if modal.button_mgr.on_lbutton_down(false) {
@@ -3618,6 +3619,7 @@ impl SceneState {
                 self.select(d);
             }
             InputEvent::PointerMove { x, y } => self.pointer_move(x, y),
+            InputEvent::PointerLeave => {}
             InputEvent::Click { x, y } => {
                 // 用户实测（2026-12）：「主菜单那些按钮也没有反应」——
                 // 之前这里只打一行「待实现」，等于主菜单不可用。

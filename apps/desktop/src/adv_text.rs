@@ -126,24 +126,30 @@ pub fn render_adv_layer_with(
         );
     }
 
-    // 说话人名字：原版在 (172, 349)。`@0(` 旁白没有名字条（见 `dl.name_bar`）。
+    // 说话人名字：原版在 (172, 349)，独立 ResetText（0x4245F9）单行绘制，不折行进正文区。
+    // `@0(` 旁白没有名字条（见 `dl.name_bar`）。
     if dl.name_bar {
         if let Some(n) = state.speaker {
             let name = speaker_name(n, speakers);
-            let name_lines = layout::wrap(&name, layout::LINE_BYTES);
-            render::draw_lines(
-                &mut canvas,
-                font,
-                &name_lines,
-                (layout::NAME_X as i32, layout::NAME_Y as i32),
-                layout::BODY_LINE_HEIGHT as i32,
-                SUPERSAMPLE,
-                DRAW_SCALE,
-            );
+            draw_speaker_name(&mut canvas, font, &name);
         }
     }
 
     canvas
+}
+
+fn draw_speaker_name(canvas: &mut Canvas, font: &SystemFont, name: &str) {
+    // 传 `width = 0` 使 `layout::wrap` 仅解析转义、不折行，保证单行渲染（D7）。
+    let name_lines = layout::wrap(name, 0);
+    render::draw_lines(
+        canvas,
+        font,
+        &name_lines,
+        (layout::NAME_X as i32, layout::NAME_Y as i32),
+        layout::BODY_LINE_HEIGHT as i32,
+        SUPERSAMPLE,
+        DRAW_SCALE,
+    );
 }
 
 /// 把当前对白**按原版规则**换成最多 `line_cap` 行。
@@ -238,16 +244,7 @@ pub fn render_adv_layer_typed(
     if dl.name_bar {
         if let Some(n) = state.speaker {
             let name = speaker_name(n, speakers);
-            let name_lines = layout::wrap(&name, layout::LINE_BYTES);
-            render::draw_lines(
-                &mut canvas,
-                font,
-                &name_lines,
-                (layout::NAME_X as i32, layout::NAME_Y as i32),
-                layout::BODY_LINE_HEIGHT as i32,
-                SUPERSAMPLE,
-                DRAW_SCALE,
-            );
+            draw_speaker_name(&mut canvas, font, &name);
         }
     }
 
@@ -873,5 +870,36 @@ mod tests {
         assert_eq!(lines[0].runs[1].color, 0);
         assert_eq!(lines[0].runs[1].text, "白字");
         assert_eq!(lines[0].text(), "红字白字");
+    }
+
+    #[test]
+    fn long_speaker_name_does_not_reach_body_rows() {
+        let Some(font) = font() else { return };
+        let long_name = "A".repeat(60);
+        let speakers = crate::speakers::SpeakerNames::from_pairs(&[(1, &long_name)]);
+
+        let state_with_speaker = AdvState {
+            lines: vec!["台词".into()],
+            speaker: Some(1),
+            dialogue_kind: "1".to_owned(),
+            ..Default::default()
+        };
+        let state_no_speaker = AdvState {
+            speaker: None,
+            ..state_with_speaker.clone()
+        };
+
+        let with_name = render_adv_layer_with(&font, &state_with_speaker, Some(&speakers));
+        let body_only = render_adv_layer_with(&font, &state_no_speaker, Some(&speakers));
+
+        for y in layout::BODY_Y..layout::BODY_Y + layout::BODY_LINE_HEIGHT {
+            for x in 0..SCREEN_WIDTH {
+                assert_eq!(
+                    with_name.get(x, y),
+                    body_only.get(x, y),
+                    "长说话人名不得折行侵入正文首行区域 ({x}, {y})"
+                );
+            }
+        }
     }
 }
