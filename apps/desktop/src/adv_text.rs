@@ -856,4 +856,22 @@ mod tests {
             "`@1(` 首行应当从 y=384 附近开始，实际最上面的墨迹在 y={talk}"
         );
     }
+
+    #[test]
+    fn font_color_prefix_survives_into_render_runs() {
+        let state = AdvState {
+            lines: vec!["\\c(3)红字\\c(0)白字".into()],
+            ..Default::default()
+        };
+        let lines = body_lines(&state);
+        assert_eq!(lines[0].runs.len(), 2);
+        assert_eq!(
+            lines[0].runs[0].color, 3,
+            "\\c(3) 必须留存到 runs，不能被 wrap_to_strings 剥掉"
+        );
+        assert_eq!(lines[0].runs[0].text, "红字");
+        assert_eq!(lines[0].runs[1].color, 0);
+        assert_eq!(lines[0].runs[1].text, "白字");
+        assert_eq!(lines[0].text(), "红字白字");
+    }
 }

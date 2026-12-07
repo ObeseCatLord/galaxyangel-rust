@@ -1092,6 +1092,7 @@ impl Vm {
             "SE" => Action::PlaySe {
                 slot: arg_int(args, 0).unwrap_or(0) as u8,
                 id: arg_int(args, 3).unwrap_or(0) as u32,
+                gate: arg_int(args, 2).unwrap_or(1) as i32,
             },
             // `\SeStateChg(slot)`：1 个参数，**只清「正在播」标志，不停止声波**。
             //
