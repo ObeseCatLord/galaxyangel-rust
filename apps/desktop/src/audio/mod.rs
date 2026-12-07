@@ -65,6 +65,78 @@ pub const STOP_FADE_OUT_MS: u32 = 100;
 /// 这里分开常量是为了别把「标题的 200」错套到「ADV 的 100」上。
 pub const TITLE_STOP_FADE_OUT_MS: u32 = 200;
 
+/// `CONFIG` 退场时 BGM 试听的停止淡出（`SetFadeOut(h, 0x1F4)` = 500ms）。
+pub const CONFIG_STOP_FADE_OUT_MS: u32 = 500;
+
+/// 运行期全局音频通道（对应 `Gas1` 中的 BGM / VOICE / SE 音量与静音标志）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioChannel {
+    Bgm,
+    Voice,
+    Se,
+}
+
+struct RuntimeAudioState {
+    bgm_gain: std::sync::atomic::AtomicI32,
+    voice_gain: std::sync::atomic::AtomicI32,
+    se_gain: std::sync::atomic::AtomicI32,
+    bgm_muted: std::sync::atomic::AtomicBool,
+    voice_muted: std::sync::atomic::AtomicBool,
+    se_muted: std::sync::atomic::AtomicBool,
+}
+
+static RUNTIME_AUDIO: RuntimeAudioState = RuntimeAudioState {
+    bgm_gain: std::sync::atomic::AtomicI32::new(gain::DEFAULT_BGM_GAIN),
+    voice_gain: std::sync::atomic::AtomicI32::new(gain::DEFAULT_VOICE_GAIN),
+    se_gain: std::sync::atomic::AtomicI32::new(gain::DEFAULT_SE_GAIN),
+    bgm_muted: std::sync::atomic::AtomicBool::new(false),
+    voice_muted: std::sync::atomic::AtomicBool::new(false),
+    se_muted: std::sync::atomic::AtomicBool::new(false),
+};
+
+#[cfg(test)]
+pub(crate) static TEST_AUDIO_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 将 `GasSettings` 的 BGM/VOICE/SE 音量与静音标志即时写入全局运行期状态。
+pub fn apply_gas_settings(s: &fmt_save::GasSettings) {
+    use std::sync::atomic::Ordering::Relaxed;
+    RUNTIME_AUDIO.bgm_gain.store(s.volume_a, Relaxed);
+    RUNTIME_AUDIO.voice_gain.store(s.volume_b, Relaxed);
+    RUNTIME_AUDIO.se_gain.store(s.volume_c, Relaxed);
+    RUNTIME_AUDIO.bgm_muted.store(s.unknown_18 != 0, Relaxed);
+    RUNTIME_AUDIO.voice_muted.store(s.unknown_20 != 0, Relaxed);
+    RUNTIME_AUDIO.se_muted.store(s.unknown_28 != 0, Relaxed);
+}
+
+/// 读取指定通道当前的运行期增益（`Gas1` 原始值）。
+pub fn runtime_gain(channel: AudioChannel) -> i32 {
+    use std::sync::atomic::Ordering::Relaxed;
+    match channel {
+        AudioChannel::Bgm => RUNTIME_AUDIO.bgm_gain.load(Relaxed),
+        AudioChannel::Voice => RUNTIME_AUDIO.voice_gain.load(Relaxed),
+        AudioChannel::Se => RUNTIME_AUDIO.se_gain.load(Relaxed),
+    }
+}
+
+/// 读取指定通道当前的运行期静音状态。
+pub fn is_channel_muted(channel: AudioChannel) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    match channel {
+        AudioChannel::Bgm => RUNTIME_AUDIO.bgm_muted.load(Relaxed),
+        AudioChannel::Voice => RUNTIME_AUDIO.voice_muted.load(Relaxed),
+        AudioChannel::Se => RUNTIME_AUDIO.se_muted.load(Relaxed),
+    }
+}
+
+/// 计算指定通道当前的线性振幅（静音时为 `0.0`）。
+pub fn runtime_amplitude(channel: AudioChannel) -> f32 {
+    if is_channel_muted(channel) {
+        0.0
+    } else {
+        gain::gain_to_amplitude(runtime_gain(channel))
+    }
+}
+
 /// 播放一个 wav 的一次请求。
 #[derive(Debug, Clone)]
 pub struct PlayRequest {
@@ -268,7 +340,13 @@ impl BackgroundBgm {
                 let wave = waveout::WaveOut::open(sample_rate).map_err(|e| e.to_string())?;
                 let pool_bytes = wave.pool_bytes();
                 let mut sink = meter::MeteredSink::new(wave);
-                let stats = player::run(&mut sink, &mut source, &opts).map_err(|e| e.to_string())?;
+                let stats = player::run_for_channel(
+                    &mut sink,
+                    &mut source,
+                    &opts,
+                    Some(AudioChannel::Bgm),
+                )
+                .map_err(|e| e.to_string())?;
                 let mem = sink.sample();
                 let mut wave = sink.into_inner();
                 wave.close();
@@ -372,6 +450,16 @@ pub fn play_with_stop(
     req: &PlayRequest,
     stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<PlayReport, Box<dyn std::error::Error>> {
+    play_with_stop_channel(lib, req, stop, None)
+}
+
+/// 同 [`play_with_stop`]，并可选绑定一个全局运行期通道（实时读取音量/静音）。
+pub fn play_with_stop_channel(
+    lib: &Library,
+    req: &PlayRequest,
+    stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    channel: Option<AudioChannel>,
+) -> Result<PlayReport, Box<dyn std::error::Error>> {
     // ① 找到能提供这个资源的那一层（只查索引，不开流）。
     let (src, key) = lib.locate(&req.key).ok_or_else(|| {
         format!(
@@ -416,7 +504,7 @@ pub fn play_with_stop(
         let pool_bytes = wave.pool_bytes();
         let mut sink = meter::MeteredSink::new(wave);
 
-        let stats: PlayStats = player::run(&mut sink, &mut source, &opts)?;
+        let stats: PlayStats = player::run_for_channel(&mut sink, &mut source, &opts, channel)?;
         let mem = sink.sample();
 
         // 显式 `close`（而不是靠 `Drop`）：只有显式调用才能拿到
@@ -537,5 +625,44 @@ mod tests {
         assert_eq!(once_play_marker(Some(3.0), 0), Some(0));
         // 负秒数钳到 0（而不是变成「播到天荒地老」）
         assert_eq!(once_play_marker(Some(-5.0), 44100), Some(0));
+    }
+
+    #[test]
+    fn runtime_audio_state_tracks_gas_settings_and_mutes() {
+        let _guard = TEST_AUDIO_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct RestoreGuard;
+        impl Drop for RestoreGuard {
+            fn drop(&mut self) {
+                apply_gas_settings(&fmt_save::GasSettings::default());
+            }
+        }
+        let _restore = RestoreGuard;
+
+        let s = fmt_save::GasSettings {
+            volume_a: 1510,
+            volume_b: 868,
+            volume_c: 1327,
+            unknown_18: 1,
+            unknown_20: 0,
+            unknown_28: 1,
+            ..fmt_save::GasSettings::default()
+        };
+        apply_gas_settings(&s);
+
+        assert_eq!(runtime_gain(AudioChannel::Bgm), 1510);
+        assert_eq!(runtime_gain(AudioChannel::Voice), 868);
+        assert_eq!(runtime_gain(AudioChannel::Se), 1327);
+        assert!(is_channel_muted(AudioChannel::Bgm));
+        assert!(!is_channel_muted(AudioChannel::Voice));
+        assert!(is_channel_muted(AudioChannel::Se));
+        assert_eq!(runtime_amplitude(AudioChannel::Bgm), 0.0);
+        assert_eq!(
+            runtime_amplitude(AudioChannel::Voice),
+            gain::gain_to_amplitude(868)
+        );
+        assert_eq!(runtime_amplitude(AudioChannel::Se), 0.0);
+        assert_eq!(CONFIG_STOP_FADE_OUT_MS, 500);
     }
 }

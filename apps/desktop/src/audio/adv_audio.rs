@@ -44,7 +44,7 @@ use std::sync::Arc;
 use fmt_tbl::Iidx;
 
 use super::library::Library;
-use super::{gain, play_with_stop, PlayReport, PlayRequest};
+use super::{gain, play_with_stop_channel, AudioChannel, PlayReport, PlayRequest};
 use asset_source::AssetKey;
 
 /// `adv_sound.tbl` 的容器位置：`gadat000.pak` 第 7 条（`docs/35` §6.2 实测）。
@@ -263,12 +263,13 @@ impl VoiceChannel {
     /// 所以每个通道各持一份 `Library`（12 个容器索引，每个 ≤152 KiB，
     /// 实测总计约 1.2 MB）。9 路并发最多 11 MB —— 相比 16 GB 内存可接受，
     /// 而且**这就是不写 mixer 的代价**，明写在这里而不是藏起来。
-    fn start(lib: Library, req: PlayRequest, label: String) -> Self {
+    fn start(lib: Library, req: PlayRequest, label: String, channel: AudioChannel) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_for_thread = Arc::clone(&stop);
 
         let handle = std::thread::spawn(move || -> Result<PlayReport, String> {
-            play_with_stop(&lib, &req, Some(stop_for_thread)).map_err(|e| e.to_string())
+            play_with_stop_channel(&lib, &req, Some(stop_for_thread), Some(channel))
+                .map_err(|e| e.to_string())
         });
 
         Self {
@@ -540,7 +541,7 @@ impl ChannelSet {
     /// `Library::open_default()` 在这里调用 —— **每路一份**，理由见
     /// [`VoiceChannel::start`] 的注释。失败只记进 `failures` 不 panic：
     /// 一次容器打不开不该让整个 ADV 卡死（画面还要继续）。
-    fn spawn(&mut self, req: PlayRequest, label: String) -> Option<VoiceChannel> {
+    fn spawn(&mut self, req: PlayRequest, label: String, channel: AudioChannel) -> Option<VoiceChannel> {
         let lib = match Library::open_dir(&self.lib_dir) {
             Ok(l) => l,
             Err(e) => {
@@ -549,7 +550,7 @@ impl ChannelSet {
             }
         };
         self.started += 1;
-        Some(VoiceChannel::start(lib, req, label))
+        Some(VoiceChannel::start(lib, req, label, channel))
     }
 
     /// 换 BGM。**旧的先淡出收掉，再起新的**（原版 `sub_4033B0` 是单槽覆盖，
@@ -624,7 +625,7 @@ impl ChannelSet {
                 let label = format!("BGM {file}");
                 // 先收旧的（若有），保证单槽语义。
                 self.reap_stopped_bgm();
-                if let Some(ch) = self.spawn(req, label) {
+                if let Some(ch) = self.spawn(req, label, AudioChannel::Bgm) {
                     self.bgm = Some(ch);
                 }
             }
@@ -717,7 +718,7 @@ impl ChannelSet {
                     fade_out_ms: super::STOP_FADE_OUT_MS,
                 };
                 let label = format!("SE[{slot}] {file}");
-                if let Some(ch) = self.spawn(req, label) {
+                if let Some(ch) = self.spawn(req, label, AudioChannel::Se) {
                     self.se[idx] = Some(ch);
                 }
             }
@@ -812,7 +813,7 @@ impl ChannelSet {
             fade_out_ms: super::STOP_FADE_OUT_MS,
         };
         let label = format!("VOICE {file}");
-        if let Some(ch) = self.spawn(req, label) {
+        if let Some(ch) = self.spawn(req, label, AudioChannel::Voice) {
             self.voice = Some(ch);
         }
     }

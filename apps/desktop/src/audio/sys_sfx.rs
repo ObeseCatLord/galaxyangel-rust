@@ -54,7 +54,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use super::library::Library;
-use super::{gain, PlayRequest};
+use super::PlayRequest;
 
 /// `ga_syssnd.idx` 在容器里的名字（`gadat000.pak`，`docs/11` §SYS_SND）。
 const SYS_SND_INDEX: &str = "ga_syssnd.idx";
@@ -142,7 +142,12 @@ impl SysSfxChannel {
         self.handle = Some(std::thread::spawn(move || {
             // 播完就好；失败静默（没有声卡的机器不该因为按了个按钮而报错）。
             // 停止标志在手，走 `play_with_stop` 才能真的被打断。
-            let _ = super::play_with_stop(&lib, &req, Some(stop));
+            let _ = super::play_with_stop_channel(
+                &lib,
+                &req,
+                Some(stop),
+                Some(super::AudioChannel::Se),
+            );
         }));
     }
 
@@ -331,6 +336,9 @@ impl SysSfx {
     /// 表里没有的编号静默忽略（原版 `0x00403840` 对越界 `se_id` 也是直接返回）。
     pub fn play(&mut self, se_id: u8) {
         self.requested += 1;
+        if super::is_channel_muted(super::AudioChannel::Se) {
+            return;
+        }
         let Some(name) = self.resolve_name(se_id) else {
             return;
         };
@@ -339,7 +347,7 @@ impl SysSfx {
         };
         let req = PlayRequest {
             key: asset_source::AssetKey::path(&name),
-            gain: gain::DEFAULT_SE_GAIN,
+            gain: super::runtime_gain(super::AudioChannel::Se),
             fade_in_ms: 0,
             // 系统音效是单次短音（`ses_0001.wav` 0.284 s）
             looping: false,
@@ -475,6 +483,9 @@ mod tests {
     /// 断言 200 ms 上界时留了足够余量（真正会卡住的实现是几百毫秒级）。
     #[test]
     fn play_returns_immediately_even_when_the_device_is_busy() {
+        let _guard = crate::audio::TEST_AUDIO_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let Ok(lib) = Library::open_default() else {
             eprintln!("跳过：资源目录不可用");
             return;

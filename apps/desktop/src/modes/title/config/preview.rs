@@ -91,15 +91,20 @@ impl PreviewKind {
     }
 
     /// 播放请求：只有 BGM 行循环 + 3000 ms 淡入（原版 `PlayWave(值槽, 1, 0xBB8)`），
-    /// VOICE / SE 只播一次（`PlayWave(值槽, 0, ...)`），停止走 100 ms 淡出。
-    fn request(self) -> PlayRequest {
+    /// BGM 停止走 500 ms 淡出（`SetFadeOut(..., 0x1F4)`）；VOICE / SE 只播一次，停止走 100 ms 淡出。
+    pub(crate) fn request(self) -> PlayRequest {
+        let is_bgm = matches!(self, Self::Bgm { .. });
         PlayRequest {
             key: asset_source::AssetKey::path(self.file_name()),
             gain: self.gain(),
             fade_in_ms: gain::DEFAULT_FADE_IN_MS,
-            looping: matches!(self, Self::Bgm { .. }),
+            looping: is_bgm,
             max_secs: None,
-            fade_out_ms: crate::audio::STOP_FADE_OUT_MS,
+            fade_out_ms: if is_bgm {
+                crate::audio::CONFIG_STOP_FADE_OUT_MS
+            } else {
+                crate::audio::STOP_FADE_OUT_MS
+            },
         }
     }
 }

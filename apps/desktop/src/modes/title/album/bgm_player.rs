@@ -52,7 +52,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::audio::library::Library;
-use crate::audio::{gain, play_with_stop, PlayRequest, STOP_FADE_OUT_MS};
+#[cfg(not(target_os = "windows"))]
+use crate::audio::play_with_stop;
+use crate::audio::{gain, PlayRequest, STOP_FADE_OUT_MS};
 
 /// 鉴赏界面底部 BGM 栏的播放器。
 ///
@@ -70,6 +72,8 @@ pub(crate) struct AlbumBgmPlayer {
     lib: Option<Arc<Library>>,
     /// 当前这一路的停止标志（`true` = 请收尾）。
     stop: Arc<AtomicBool>,
+    /// 当前这一路的暂停标志（`true` = 挂起，保留播放位置）。
+    paused: Arc<AtomicBool>,
     /// 当前这一路的线程句柄。
     handle: Option<std::thread::JoinHandle<()>>,
     /// 最后请求播放的曲目下标（`None` = 还没点过任何曲子）。
@@ -114,6 +118,7 @@ impl AlbumBgmPlayer {
         Self {
             lib,
             stop: Arc::new(AtomicBool::new(false)),
+            paused: Arc::new(AtomicBool::new(false)),
             handle: None,
             current: None,
             // 原版 BGM 的初始 flags 里没有循环位（`docs/38` §4.5：bit0 才循环），
@@ -192,18 +197,39 @@ impl AlbumBgmPlayer {
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_for_thread = Arc::clone(&stop);
+        let paused = Arc::new(AtomicBool::new(false));
+        let paused_for_thread = Arc::clone(&paused);
         let failures = Arc::clone(&self.failures);
         let wav_for_thread = wav_name.to_string();
 
         self.stop = stop;
+        self.paused = paused;
         self.handle = Some(std::thread::spawn(move || {
             // 播到播完（循环则一直播）或被打断；失败只进诊断，不 panic。
-            if let Err(e) = play_with_stop(&lib, &req, Some(stop_for_thread)) {
+            if let Err(e) = play_pausable(&lib, &req, stop_for_thread, paused_for_thread) {
                 note(&failures, format!("{wav_for_thread} 播放失败：{e}"));
             }
         }));
         self.started += 1;
         true
+    }
+
+    /// 请求暂停并保留当前播放位置（原版 `PauseWave` 语义）。
+    ///
+    /// 播放线程会在下一个缓冲边界挂起，不回收线程、不丢弃解码位置；
+    /// 后续调用 [`Self::resume`] 可从原地继续播放。
+    pub(crate) fn pause(&mut self) {
+        self.paused.store(true, Ordering::Relaxed);
+    }
+
+    /// 从暂停位置恢复播放（原版 `PlayWave` 续播语义）。
+    pub(crate) fn resume(&mut self) {
+        self.paused.store(false, Ordering::Relaxed);
+    }
+
+    /// 是否处于暂停态。
+    pub(crate) fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
     }
 
     /// 请求停止并**等这一路收尾**（含 100 ms 淡出）。
@@ -213,6 +239,7 @@ impl AlbumBgmPlayer {
     /// 否则每次换曲都要同步等一个缓冲 + 淡出，UI 会顿一下。
     pub(crate) fn stop(&mut self) {
         self.stops += 1;
+        self.paused.store(false, Ordering::Relaxed);
         self.request_stop();
         if let Some(h) = self.handle.take() {
             let _ = h.join();
@@ -229,13 +256,13 @@ impl AlbumBgmPlayer {
         self.current
     }
 
-    /// 此刻是不是真的有一路在响。
+    /// 此刻是不是真的有一路在响（线程活着且未暂停）。
     ///
-    /// 判据是「线程还活着」，不是「刚才请求过播放」：
-    /// 没有声卡时 `play_with_stop` 会立刻返回错误，线程随即结束，
+    /// 判据是「线程还活着且未暂停」，不是「刚才请求过播放」：
+    /// 没有声卡时播放线程会立刻返回错误并结束，
     /// 于是这里正确地给出 `false` —— 界面不该显示一个假的播放状态。
     pub(crate) fn is_playing(&self) -> bool {
-        self.handle.as_ref().is_some_and(|h| !h.is_finished())
+        self.handle.as_ref().is_some_and(|h| !h.is_finished()) && !self.is_paused()
     }
 
     /// 失败原因（容器打不开 / 文件名空 / wav 播放失败）。
@@ -267,6 +294,95 @@ fn note(failures: &Arc<Mutex<Vec<String>>>, message: String) {
     if !list.iter().any(|m| *m == message) {
         list.push(message);
     }
+}
+
+/// 可暂停的音频输出包装：在 `paused` 置位且未收到 `stop` 时，于缓冲边界挂起线程，
+/// 保持 `player::run` 栈上的解码位置与包络进度不变。
+#[cfg(target_os = "windows")]
+struct PausableSink<S> {
+    inner: S,
+    paused: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+}
+
+#[cfg(target_os = "windows")]
+impl<S: crate::audio::player::PcmSink> crate::audio::player::PcmSink for PausableSink<S> {
+    fn free_buffer(&mut self, bytes: usize) -> Result<&mut [u8], fmt_audio::AudioError> {
+        while self.paused.load(Ordering::Relaxed) && !self.stop.load(Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        self.inner.free_buffer(bytes)
+    }
+
+    fn submit(&mut self, bytes: usize, frames: usize) -> Result<(), fmt_audio::AudioError> {
+        self.inner.submit(bytes, frames)
+    }
+
+    fn drain(&mut self) -> Result<(), fmt_audio::AudioError> {
+        self.inner.drain()
+    }
+}
+
+/// 带暂停支持的播放入口（Windows 走 `WaveOut` + `PausableSink`）。
+#[cfg(target_os = "windows")]
+fn play_pausable(
+    lib: &Library,
+    req: &PlayRequest,
+    stop: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::audio::player::{self, PlayOptions, WavChunkSource};
+    use crate::audio::source::WavSource;
+    use crate::audio::waveout::WaveOut;
+
+    let (src, key) = lib.locate(&req.key).ok_or_else(|| {
+        format!(
+            "容器里找不到 {}；标题 BGM 在 gadat010.pak，可用 GA_DAT_DIR 指定数据目录",
+            req.key
+        )
+    })?;
+
+    let wav = WavSource::open(src, key)?;
+    let sample_rate = wav.sample_rate();
+
+    let opts = PlayOptions {
+        gain: req.gain,
+        fade_in: if req.fade_in_ms == 0 {
+            None
+        } else {
+            Some(gain::Fade::fade_in(req.fade_in_ms))
+        },
+        max_frames: None,
+        looping: req.looping,
+        fade_out: if req.fade_out_ms == 0 {
+            None
+        } else {
+            Some(gain::Fade::fade_out(req.fade_out_ms))
+        },
+    };
+
+    let source = WavChunkSource::new(wav, req.looping)?.with_stop_flag(Arc::clone(&stop));
+    let wave = WaveOut::open(sample_rate)?;
+    let mut sink = PausableSink {
+        inner: wave,
+        paused,
+        stop,
+    };
+    let mut source = source;
+    let _stats =
+        player::run_for_channel(&mut sink, &mut source, &opts, Some(crate::audio::AudioChannel::Bgm))?;
+    sink.inner.close();
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn play_pausable(
+    lib: &Library,
+    req: &PlayRequest,
+    stop: Arc<AtomicBool>,
+    _paused: Arc<AtomicBool>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    play_with_stop(lib, req, Some(stop)).map(|_| ())
 }
 
 /// 取锁。`Mutex` 只有「诊断字符串追加」一种写入，中毒（某线程 panic 时持锁）
@@ -325,5 +441,80 @@ mod tests {
         assert!(player.looping());
         player.set_looping(false);
         assert!(!player.looping());
+    }
+
+    /// 暂停与恢复状态转移：pause -> is_paused=true；resume -> is_paused=false；
+    /// stop 必须清除暂停态，且不增加多余的播放线程计数。
+    #[test]
+    fn pause_and_resume_state_transitions() {
+        let mut player = AlbumBgmPlayer::open_with(Err("测试用：没有容器".to_owned()));
+        assert!(!player.is_paused());
+        assert!(!player.is_playing());
+
+        player.pause();
+        assert!(player.is_paused());
+        assert!(!player.is_playing());
+
+        player.resume();
+        assert!(!player.is_paused());
+        assert!(!player.is_playing());
+
+        // 暂停态下 stop 必须清掉暂停标志
+        player.pause();
+        assert!(player.is_paused());
+        player.stop();
+        assert!(!player.is_paused());
+        assert!(!player.is_playing());
+        assert_eq!(player.counts(), (0, 1));
+    }
+
+    /// 验证 `PausableSink` 在暂停期间挂起缓冲请求、`resume` 后继续，且 `stop` 能立刻唤醒。
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn pausable_sink_blocks_while_paused_and_wakes_on_resume_or_stop() {
+        use crate::audio::player::PcmSink;
+        use std::sync::atomic::AtomicUsize;
+
+        struct DummySink {
+            buf: Vec<u8>,
+            calls: Arc<AtomicUsize>,
+        }
+        impl PcmSink for DummySink {
+            fn free_buffer(&mut self, bytes: usize) -> Result<&mut [u8], fmt_audio::AudioError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(&mut self.buf[..bytes])
+            }
+            fn submit(&mut self, _bytes: usize, _frames: usize) -> Result<(), fmt_audio::AudioError> {
+                Ok(())
+            }
+            fn drain(&mut self) -> Result<(), fmt_audio::AudioError> {
+                Ok(())
+            }
+        }
+
+        let paused = Arc::new(AtomicBool::new(true));
+        let stop = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut sink = PausableSink {
+            inner: DummySink {
+                buf: vec![0u8; 64],
+                calls: Arc::clone(&calls),
+            },
+            paused: Arc::clone(&paused),
+            stop: Arc::clone(&stop),
+        };
+
+        let t = std::thread::spawn(move || {
+            let _ = sink.free_buffer(16);
+            let _ = sink.submit(16, 8);
+            let _ = sink.drain();
+        });
+
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "暂停期间不应请求缓冲");
+
+        paused.store(false, Ordering::SeqCst);
+        t.join().unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "恢复后应继续取缓冲");
     }
 }

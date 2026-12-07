@@ -869,7 +869,7 @@ fn preview_rows_are_distinct_channels() {
 // ⑥ 场景识别
 // ---------------------------------------------------------------------------
 
-/// `poscr01..04.rat` 四种形态都认，其它界面不认。
+/// `poscr01..04.rat` 与 `TEX16` 的 `coscr01..04.rat` 四种形态都认，其它界面不认。
 #[test]
 fn is_config_scene_accepts_only_the_four_variants() {
     for rat in variant_rat_names() {
@@ -880,6 +880,14 @@ fn is_config_scene_accepts_only_the_four_variants() {
             "FN_BASE 拼好的成员路径也要认"
         );
     }
+    for rat in ["coscr01.rat", "coscr02.rat", "coscr03.rat", "coscr04.rat"] {
+        assert!(is_config_scene(rat), "{rat} (TEX16) 应当被认出");
+        assert!(is_config_scene(&rat.to_ascii_uppercase()), "大小写不敏感");
+        assert!(
+            is_config_scene(&format!(r"dat\gadat032.pak+{rat}")),
+            "TEX16 成员路径也要认"
+        );
+    }
     assert_eq!(
         variant_rat_names(),
         ["poscr01.rat", "poscr02.rat", "poscr03.rat", "poscr04.rat"]
@@ -888,6 +896,8 @@ fn is_config_scene_accepts_only_the_four_variants() {
         "",
         "poscr00.rat",
         "poscr05.rat",
+        "coscr00.rat",
+        "coscr05.rat",
         "poscr01.t32",
         "ptscr00.rat",
         "pdscr00.rat",
@@ -941,4 +951,20 @@ fn volume_button_levels_match_the_row_tables() {
             row.default_volume()
         );
     }
+}
+
+/// B3：`CONFIG` BGM 试听退场淡出时长为 500 ms（`SetFadeOut(..., 0x1F4)`），VOICE / SE 单次播放且 100 ms 淡出。
+#[test]
+fn preview_requests_match_original_looping_and_fade_out() {
+    let bgm = PreviewKind::Bgm { gain: 700 }.request();
+    assert!(bgm.looping);
+    assert_eq!(bgm.fade_out_ms, 500);
+
+    let voice = PreviewKind::Voice { gain: 179 }.request();
+    assert!(!voice.looping);
+    assert_eq!(voice.fade_out_ms, 100);
+
+    let se = PreviewKind::Se { gain: 658 }.request();
+    assert!(!se.looping);
+    assert_eq!(se.fade_out_ms, 100);
 }

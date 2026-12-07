@@ -264,7 +264,20 @@ where
     S: PcmSink,
     C: ChunkSource,
 {
-    let gain_amp = gain::gain_to_amplitude(opts.gain);
+    run_for_channel(sink, source, opts, None)
+}
+
+/// 同 [`run`]，当 `channel` 为 `Some` 时每个缓冲都会实时读取全局运行期音量与静音状态。
+pub fn run_for_channel<S, C>(
+    sink: &mut S,
+    source: &mut C,
+    opts: &PlayOptions,
+    channel: Option<super::AudioChannel>,
+) -> Result<PlayStats, AudioError>
+where
+    S: PcmSink,
+    C: ChunkSource,
+{
     let sample_rate = source.sample_rate();
 
     let mut stats = PlayStats::default();
@@ -347,6 +360,11 @@ where
                 Some(_) => break,
             }
         }
+
+        let gain_amp = match channel {
+            Some(ch) => super::runtime_amplitude(ch),
+            None => gain::gain_to_amplitude(opts.gain),
+        };
 
         // 借一个固定大小的缓冲。它的大小由设备决定（= [`BUFFER_BYTES`]），
         // 引擎没有任何途径让它变大 —— 内存上界在这里被钉死。

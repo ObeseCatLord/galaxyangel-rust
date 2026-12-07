@@ -37,6 +37,7 @@
 //! 不落盘、不解包。`Album.tbl` 解压后实测 16710 字节、`Bg.tbl` 17525 字节，
 //! 都是表而不是像素数据，整块读入是合理量级（贴图/音频才必须流式）。
 
+use fmt_save::Gas1;
 use fmt_tbl::Iidx;
 
 use crate::assets_source::Assets;
@@ -97,6 +98,12 @@ impl AlbumCategory {
     pub(crate) fn entry(&self, index: usize) -> Option<&AlbumEntry> {
         self.entries.get(index)
     }
+
+    /// 本分类已解锁的条目数（原版 `sub_4083B0` 的 `v21[4]` / `sub_407D10` `CG` 计数）。
+    #[allow(dead_code, reason = "待 title/state.rs 接线")]
+    pub(crate) fn unlocked_count(&self, gas1: &Gas1) -> usize {
+        self.entries.iter().filter(|e| e.is_unlocked(gas1)).count()
+    }
 }
 
 /// 一个鉴赏条目：一张 CG 或一段 Movie。
@@ -150,6 +157,59 @@ impl AlbumEntry {
             }
         }
         &self.thumb
+    }
+
+    /// 该条目是否已解锁（原版 `sub_4083B0` `0x004083B0` 的双位图判定）。
+    ///
+    /// * CG 位图：对 `cg_ids` 中每个 `id`，检查 `(id - 500)` 落在 `Gas1`
+    ///   `+0x50..=+0x8F`（`unknown_50` + `unknown_70`，共 16 个 u32 = 512 位）的对应位；
+    /// * Movie 位图：对 `movie_id`，检查 `(movie_id - 1)` 落在 `Gas1`
+    ///   `+0x40..=+0x4F`（`unknown_40` + `unknown_44`，共 4 个 u32 = 128 位）的对应位。
+    #[allow(dead_code, reason = "待 title/state.rs 接线")]
+    pub(crate) fn is_unlocked(&self, gas1: &Gas1) -> bool {
+        let cg_unlocked = self.cg_ids.iter().any(|&id| is_cg_unlocked(id, gas1));
+        let movie_unlocked = self
+            .movie_id
+            .is_some_and(|id| is_movie_unlocked(id, gas1));
+        cg_unlocked || movie_unlocked
+    }
+}
+
+/// 判定单张 CG（`id >= 500`）在 `Gas1` 位图中是否已解锁。
+///
+/// 依据 `GA_chs_window.c` `sub_4083B0`：`div(id - 500, 32)`，
+/// `quot >= 0x10u` 放行，否则测 `*(_DWORD *)(gas1 + 4 * quot + 80)` 的 `1 << rem` 位。
+pub(crate) fn is_cg_unlocked(cg_id: u32, gas1: &Gas1) -> bool {
+    let Some(bit_idx) = cg_id.checked_sub(500) else {
+        return true;
+    };
+    let dword_idx = (bit_idx / 32) as usize;
+    let bit = bit_idx % 32;
+    if dword_idx >= 16 {
+        true
+    } else if dword_idx < 8 {
+        (gas1.settings.unknown_50[dword_idx] & (1 << bit)) != 0
+    } else {
+        (gas1.settings.unknown_70[dword_idx - 8] & (1 << bit)) != 0
+    }
+}
+
+/// 判定单个 Movie（`movie_id >= 1`）在 `Gas1` 位图中是否已解锁。
+///
+/// 依据 `GA_chs_window.c` `sub_4083B0`：`div(movie_id - 1, 32)`，
+/// `quot >= 4u` 放行，否则测 `*(_DWORD *)(gas1 + 4 * quot + 64)` 的 `1 << rem` 位。
+pub(crate) fn is_movie_unlocked(movie_id: u32, gas1: &Gas1) -> bool {
+    let Some(bit_idx) = movie_id.checked_sub(1) else {
+        return false;
+    };
+    let dword_idx = (bit_idx / 32) as usize;
+    let bit = bit_idx % 32;
+    if dword_idx >= 4 {
+        true
+    } else if dword_idx == 0 {
+        (gas1.settings.unknown_40 & (1 << bit)) != 0
+    } else {
+        (gas1.settings.unknown_44[dword_idx - 1] & (1 << bit)) != 0
     }
 }
 

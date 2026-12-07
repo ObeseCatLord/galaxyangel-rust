@@ -170,6 +170,10 @@ pub(super) struct SceneState {
     settings_path: Option<PathBuf>,
     /// 三路试听（BGM / VOICE / SE）。`CONFIG` 界面 Drop 时自动停播。
     config_preview: Option<ConfigPreviewAudio>,
+    /// `CONFIG` 点 42（确定）后待写盘的设置（等退场动画播完再落盘，对应原版 `18501` + `IsShow==0`）。
+    pending_config_save: Option<(PathBuf, fmt_save::Gas1)>,
+    /// 是否已经把启动时的 `GAS1` 音量/静音配置灌入 `crate::audio`。
+    runtime_audio_initialized: bool,
 
     /// `ALBUM` 鉴赏界面（`pxscr00..09.rat`）的状态机。
     ///
@@ -575,6 +579,8 @@ impl SceneState {
             config: None,
             settings_path: None,
             config_preview: None,
+            pending_config_save: None,
+            runtime_audio_initialized: false,
             album: None,
             album_bar: None,
             album_bgm: None,
@@ -672,6 +678,14 @@ impl SceneState {
             }
         }
 
+        // ---- 启动时把硬盘里的 `GAS1` 音量/静音同步到运行期音频 ----
+        if !self.audio_silent && !self.runtime_audio_initialized {
+            let path = self.settings_file();
+            let gas1 = gas1_io::load_or_default(&path).unwrap_or_else(|_| fmt_save::Gas1::with_defaults());
+            crate::audio::apply_gas_settings(&gas1.settings);
+            self.runtime_audio_initialized = true;
+        }
+
         // ---- CONFIG：加载 `GAS1` 建编辑会话 ----
         if super::config::is_config_scene(&self.scene.name) && self.config.is_none() {
             use super::config::mapping;
@@ -683,6 +697,10 @@ impl SceneState {
                     fmt_save::Gas1::with_defaults()
                 }
             };
+            if !self.audio_silent {
+                crate::audio::apply_gas_settings(&gas1.settings);
+                self.runtime_audio_initialized = true;
+            }
             let session = ConfigSession::new(gas1.clone()).with_path(path.clone());
             // 立刻把当前选中档位的按钮刷成 `%sl`（`docs/97` §3.3）。
             //
@@ -2180,8 +2198,15 @@ impl SceneState {
         if super::config::is_config_scene(&self.scene.name) {
             println!("Esc → [CONFIG] 取消（不写盘）");
             if let Some(mut session) = self.config.take() {
-                let _ = session.on_button(43); // 还原内存设置（与按钮 43 同路，不重刷退场画面按钮）
+                if let super::config::state::ConfigOutcome::CancelAndRevert(gas1) =
+                    session.on_button(43)
+                {
+                    if !self.audio_silent {
+                        crate::audio::apply_gas_settings(&gas1.settings);
+                    }
+                }
             }
+            self.pending_config_save = None;
             let parent = self.history.last().cloned();
             self.close_config();
             return parent;
@@ -2543,6 +2568,9 @@ impl SceneState {
                 // 先刷画面上那批 `%sl`，再试听 —— 顺序反了的话
                 // 玩家会先听到声音、后看到高亮（体感上像卡了一帧）。
                 session.sync_button_locks(&mut self.button_mgr);
+                if !self.audio_silent {
+                    crate::audio::apply_gas_settings(&session.editing().settings);
+                }
                 let editing = session.editing();
                 println!(
                     "  [CONFIG] 按钮 {button_id} → 已改；{} 个按钮处于 %sl；音量 A/B/C = {}/{}/{}（{}）",
@@ -2577,22 +2605,26 @@ impl SceneState {
                     gas1.settings.volume_b,
                     gas1.settings.volume_c
                 );
-                let path = session.path().cloned().unwrap_or_else(|| self.settings_file());
-                match gas1_io::save_gas1(&path, &gas1) {
-                    Ok(()) => println!(
-                        "  [CONFIG] 确定：已写入 {}（{} 字节）",
-                        path.display(),
-                        std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0)
-                    ),
-                    Err(e) => eprintln!("  [CONFIG] 确定：写盘失败（设置未保存）：{e}"),
+                if !self.audio_silent {
+                    crate::audio::apply_gas_settings(&gas1.settings);
                 }
+                let path = session.path().cloned().unwrap_or_else(|| self.settings_file());
+                self.pending_config_save = Some((path, gas1));
                 self.close_config();
+                if !(self.play_anims && self.fade_out_target > self.rest_tick) || self.exit_requested
+                {
+                    self.flush_pending_config_save();
+                }
             }
             ConfigOutcome::CancelAndRevert(gas1) => {
                 println!(
                     "  [CONFIG] 取消：不写盘，恢复进入前的设置（音量 A/B/C = {}/{}/{}）",
                     gas1.settings.volume_a, gas1.settings.volume_b, gas1.settings.volume_c
                 );
+                if !self.audio_silent {
+                    crate::audio::apply_gas_settings(&gas1.settings);
+                }
+                self.pending_config_save = None;
                 // 与原版一致：不写盘直接退场，保留当前画面按钮态播完 fade_out，不在退出前视觉回跳。
                 self.close_config();
             }
@@ -2600,6 +2632,21 @@ impl SceneState {
                 println!("  [CONFIG] 按钮 {button_id} 不归设置界面管（原版是空返回），忽略");
                 self.config = Some(session);
             }
+        }
+    }
+
+    /// 退场动画播完后把点 42 提交的 `GAS1` 真正落盘。
+    fn flush_pending_config_save(&mut self) {
+        let Some((path, gas1)) = self.pending_config_save.take() else {
+            return;
+        };
+        match gas1_io::save_gas1(&path, &gas1) {
+            Ok(()) => println!(
+                "  [CONFIG] 确定：已写入 {}（{} 字节）",
+                path.display(),
+                std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0)
+            ),
+            Err(e) => eprintln!("  [CONFIG] 确定：写盘失败（设置未保存）：{e}"),
         }
     }
 
@@ -2746,12 +2793,20 @@ impl SceneState {
             return;
         };
         match event {
-            AlbumBgmEvent::Play { index, wav }
-            | AlbumBgmEvent::Prev { index, wav }
-            | AlbumBgmEvent::Next { index, wav } => {
+            AlbumBgmEvent::Play { index, ref wav }
+            | AlbumBgmEvent::Prev { index, ref wav }
+            | AlbumBgmEvent::Next { index, ref wav } => {
                 // `Prev` / `Next` 与 `Play` 对播放器是同一件事：
                 // 先收旧的、再起新的（`play_track` 内部已处理换曲）。
-                let started = player.play_track(index, &wav);
+                let started = if matches!(event, AlbumBgmEvent::Play { .. })
+                    && player.is_paused()
+                    && player.current_track() == Some(index)
+                {
+                    player.resume();
+                    true
+                } else {
+                    player.play_track(index, wav)
+                };
                 println!(
                     "  [ALBUM] BGM 曲目 {index}（{}）→ {wav}（{}；当前曲目 {:?}，在播 = {}）",
                     player
@@ -2775,11 +2830,11 @@ impl SceneState {
             AlbumBgmEvent::Pause => {
                 // `sub_40A0A0` (`0x40A0A0`): 暂停时 `EnableRatButton(196, 0)` 切到 `%sb`
                 // （`pxbtn01b.tan` 7 帧呼吸模糊动画），同时保持可点击以在下次点击时恢复播放。
-                player.stop();
+                player.pause();
                 if let Some(bar) = self.album_bar.as_mut() {
                     bar.buttons.enable_button(196, false);
                 }
-                println!("  [ALBUM] BGM 暂停（停这一路，淡出 100 ms）");
+                println!("  [ALBUM] BGM 暂停（挂起播放，保留位置）");
             }
             AlbumBgmEvent::Stop => {
                 // `sub_40A6C0` (`0x40A6C0`): 停止时 `LockRatButton(196, 0)` + `EnableRatButton(196, 1)` + `EnableRatButton(197, 0)`。
@@ -3012,6 +3067,7 @@ impl SceneState {
                 return false;
             }
             self.pending_exit = false;
+            self.flush_pending_config_save();
             self.exit_requested = true;
             let mut ids = Vec::new();
             self.collect_all_texture_ids(&mut ids);
@@ -3039,6 +3095,7 @@ impl SceneState {
         let Some(jump) = self.pending.take() else {
             return false;
         };
+        self.flush_pending_config_save();
         self.fading_out = false;
         let (entry, kind) = match jump {
             PendingJump::Push(e) => (e, JumpKind::Push),
@@ -3108,6 +3165,8 @@ impl SceneState {
         next.pending_dialog = self.pending_dialog.take();
         next.config = self.config.take();
         next.config_preview = self.config_preview.take();
+        next.pending_config_save = self.pending_config_save.take();
+        next.runtime_audio_initialized = self.runtime_audio_initialized;
         next.settings_path = self.settings_path.take();
         next.album = self.album.take();
         next.album_bar = self.album_bar.take();

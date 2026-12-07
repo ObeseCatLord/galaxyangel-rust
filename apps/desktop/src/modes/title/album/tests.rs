@@ -1009,3 +1009,74 @@ fn bgm_player_returns_immediately_with_a_real_container() {
         eprintln!("  [鉴赏 BGM] {why}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// `Gas1` CG / Movie 解锁位图判定（`sub_4083B0`）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gas1_unlock_bitmaps_filter_cg_and_movie_slots() {
+    use super::table::{is_cg_unlocked, is_movie_unlocked};
+    use fmt_save::Gas1;
+
+    let mut gas1 = Gas1::with_defaults();
+
+    // 默认全 0：500..1011 与 Movie 1..=128 均未解锁
+    assert!(!is_cg_unlocked(500, &gas1));
+    assert!(!is_cg_unlocked(756, &gas1));
+    assert!(!is_cg_unlocked(1011, &gas1));
+    assert!(is_cg_unlocked(1012, &gas1), "超出 512 位范围按原版 quot>=0x10 放行");
+    assert!(!is_movie_unlocked(1, &gas1));
+    assert!(!is_movie_unlocked(33, &gas1));
+    assert!(!is_movie_unlocked(128, &gas1));
+    assert!(is_movie_unlocked(129, &gas1), "超出 128 位范围按原版 quot>=4 放行");
+
+    // 合成表：给第 0 分类前 6 格分配不同的 CG / Movie 编号
+    let mut table = synthetic_table([7, 0, 0, 0, 0, 0], 1);
+    table.categories[0].entries[0].cg_ids = vec![500];
+    table.categories[0].entries[1].cg_ids = vec![501];
+    // 第 2 格改成只有 Movie 5
+    table.categories[0].entries[2].cg_ids.clear();
+    table.categories[0].entries[2].cg_assets.clear();
+    table.categories[0].entries[2].movie_id = Some(5);
+    // 第 3 格改成 CG 756（落在 unknown_70[0] bit 0）
+    table.categories[0].entries[3].cg_ids = vec![756];
+    table.categories[0].entries[4].cg_ids = vec![504];
+    table.categories[0].entries[5].cg_ids = vec![505];
+    table.categories[0].entries[5].movie_id = None;
+    table.categories[0].entries[6].cg_ids = vec![506];
+    table.categories[0].entries[6].movie_id = None;
+
+    let mut state = AlbumState::new(table);
+
+    // Select 视图下所有槽位一律 false
+    assert!(!state.is_slot_unlocked(0, &gas1));
+    assert_eq!(state.unlocked_count(&gas1), 0);
+
+    // 进入分类 0
+    state.on_button(CATEGORY_BUTTON_BASE);
+    assert_eq!(state.current_page_unlocked(&gas1), [false; 6]);
+    assert_eq!(state.unlocked_count(&gas1), 0);
+
+    // 解锁 CG 500（unknown_50[0] bit 0）、Movie 5（unknown_40 bit 4）、CG 756（unknown_70[0] bit 0）
+    gas1.settings.unknown_50[0] |= 1 << 0;
+    gas1.settings.unknown_40 |= 1 << 4;
+    gas1.settings.unknown_70[0] |= 1 << 0;
+
+    assert_eq!(
+        state.current_page_unlocked(&gas1),
+        [true, false, true, true, false, false]
+    );
+    assert!(state.is_slot_unlocked(0, &gas1));
+    assert!(!state.is_slot_unlocked(1, &gas1));
+    assert!(state.is_slot_unlocked(2, &gas1));
+    assert!(state.is_slot_unlocked(3, &gas1));
+    assert!(!state.is_slot_unlocked(6, &gas1), "越界槽位返回 false");
+    assert_eq!(state.unlocked_count(&gas1), 3);
+
+    // 放大视图下 is_slot_unlocked 返回 false，但 unlocked_count 仍反映当前分类
+    state.on_button(THUMB_BUTTON_BASE);
+    assert!(matches!(state.view(), AlbumView::CgZoom { .. }));
+    assert!(!state.is_slot_unlocked(0, &gas1));
+    assert_eq!(state.unlocked_count(&gas1), 3);
+}

@@ -71,6 +71,8 @@ const CONFIG_VARIANTS: [(&str, &str, Option<&str>); 4] = [
     ("DISABLE_AV", "poscr04.rat", Some("voice+restricted")),
 ];
 
+const TEX16_VARIANTS: [&str; 4] = ["coscr01.rat", "coscr02.rat", "coscr03.rat", "coscr04.rat"];
+
 /// 四张 `CONFIG` 变体的文件名（`poscr01..04.rat`）。
 pub(crate) fn variant_rat_names() -> [&'static str; 4] {
     [
@@ -81,18 +83,21 @@ pub(crate) fn variant_rat_names() -> [&'static str; 4] {
     ]
 }
 
-/// 这个 `.rat` 名是不是 `CONFIG` 界面（`poscr01..04.rat`，**大小写不敏感**）。
+/// 这个 `.rat` 名是不是 `CONFIG` 界面（`poscr01..04.rat` 与 `TEX16` 的 `coscr01..04.rat`，**大小写不敏感**）。
 ///
 /// 接受三种形态（与 `dialog::DialogKind::from_rat_name` 同一套宽容度）：
-/// `poscr01.rat` / `POSCR01.RAT` / `dat\gadat032.pak+poscr01.rat`。
+/// `poscr01.rat` / `COSCR01.RAT` / `dat\gadat032.pak+poscr01.rat`。
 ///
-/// 只认这四张：`poscr` 后面还有别的号（`poscr00`？）都不该被当成设置界面 ——
+/// 只认这八张：`poscr` / `coscr` 后面还有别的号（`poscr00`、`coscr00`？）都不该被当成设置界面 ——
 /// 认错的后果是把别的界面当成设置来画。
 pub(crate) fn is_config_scene(name: &str) -> bool {
     let leaf = super::dialog::rat_leaf(name);
     CONFIG_VARIANTS
         .iter()
         .any(|(_, rat, _)| rat.eq_ignore_ascii_case(leaf))
+        || TEX16_VARIANTS
+            .iter()
+            .any(|rat| rat.eq_ignore_ascii_case(leaf))
 }
 
 /// 某个键对应的 `.rat`（诊断/测试用；未知键返回 `None`）。

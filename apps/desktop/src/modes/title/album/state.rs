@@ -36,6 +36,8 @@
 //! 所以 [`AlbumState::on_button`] 把 195/198 的回绕分别按 `0x40A4A0` /
 //! `0x40A5B0` 的机器码实现，而不是「都回绕到 0」。
 
+use fmt_save::Gas1;
+
 use super::table::{AlbumCategory, AlbumEntry, AlbumTable, SLOTS_PER_PAGE};
 
 /// 底部 BGM 栏的第一个按钮（`pxbtn00`，`0x0040A250`）。
@@ -290,6 +292,42 @@ impl AlbumState {
                 .unwrap_or_default(),
             AlbumView::Select | AlbumView::CgZoom { .. } => Default::default(),
         }
+    }
+
+    /// 当前页第 `slot` 格（`0..6`，对应按钮 `186..191`）是否已解锁。
+    ///
+    /// * 不在 `Category` 视图、`slot >= 6` 或该格为空位 → `false`；
+    /// * 否则按 `Gas1` 的 CG / Movie 位图判定（原版 `sub_4083B0` / `sub_4087B0`）。
+    #[allow(dead_code, reason = "待 title/state.rs 接线")]
+    pub(crate) fn is_slot_unlocked(&self, slot: usize, gas1: &Gas1) -> bool {
+        if slot >= SLOTS_PER_PAGE {
+            return false;
+        }
+        let AlbumView::Category { category_idx, page } = self.view else {
+            return false;
+        };
+        let Some(category) = self.table.category(category_idx) else {
+            return false;
+        };
+        let entry_idx = page * SLOTS_PER_PAGE + slot;
+        let Some(entry) = category.entry(entry_idx) else {
+            return false;
+        };
+        entry.is_unlocked(gas1)
+    }
+
+    /// 当前页 6 格各自的解锁状态（对应按钮 `186..191`）。
+    #[allow(dead_code, reason = "待 title/state.rs 接线")]
+    pub(crate) fn current_page_unlocked(&self, gas1: &Gas1) -> [bool; SLOTS_PER_PAGE] {
+        std::array::from_fn(|slot| self.is_slot_unlocked(slot, gas1))
+    }
+
+    /// 当前分类已解锁的条目总数（原版 `CG` 计数器，`Select` 视图为 `0`）。
+    #[allow(dead_code, reason = "待 title/state.rs 接线")]
+    pub(crate) fn unlocked_count(&self, gas1: &Gas1) -> usize {
+        self.current_category()
+            .map(|c| c.unlocked_count(gas1))
+            .unwrap_or(0)
     }
 
     /// 放大看图时正在看的条目（不在放大态 / 编号越界时为 `None`）。
