@@ -990,7 +990,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/title/state.rs:468",
+        location: "apps/desktop/src/modes/title/state.rs:472",
         what: "标题：buttonID 1 → `ConfirmAction::NewGame`（切模式，不是换场）",
         // ── 证据为什么是 `Resource` 而不是 `MachineCode` ─────────────
         //
