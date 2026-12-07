@@ -30,6 +30,7 @@ assets_local/
 *.exe
 *.dll
 GA_chs*
+!reverse/ida_pseudo/GA_chs_window.*
 
 # ── 构建产物 ──
 target/
