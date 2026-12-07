@@ -981,12 +981,13 @@ for ch in path.chars() {
 `0x62007550` 的调用链：`mmioOpenA` → `mmioSendMessage` → `mmioSeek` →
 `mmioRead` → `mmioClose`，配合 `InstallIPFProc`（`0x62006880`）注册的自定义 IOProc。
 
-这意味着 `CIpfRead` **不是直接读 `.pak` 文件的字节**，而是通过 WINMM 的
-MMIO（RIFF 风格的 chunk 流）抽象，让 `Dat\gadat042.pak+cescr01.rat` 这种
-「包内路径」被 `mmioOpenA` 当成一个虚拟文件打开。
+WINMM 是 `LoadToCMem` 的虚拟文件入口，可把 `Dat\gadat042.pak+cescr01.rat`
+这种包内路径交给已注册的 IOProc。底层 `CIpfRead` 自己用 `CreateFileA` /
+`ReadFile` 读取索引，匹配条目后才直接打开相应分卷。三版证据和调用地址见
+[容器格式规格 §3.4](02-容器格式规格.md#34-原版按条目打开分卷)。
+Rust 的 `fmt_hub` 对应这一底层读取路径。
 
-我的 `fmt_hub` 是纯 `Read + Seek`，**语义正确且更简单**。这条 ❌ 不算缺失。
-但它解释了两件事：
+WINMM 包装层解释了两件事：
 1. 原版为什么需要 `?InstallIPFProc` —— 不是可选项，是 MMIO 的前提；
 2. 为什么有 5 次 `mmioClose` 调用点 —— 错误路径各自收尾（`0x620075D6/609/638/69A/6C5`）。
 
