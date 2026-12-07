@@ -3633,11 +3633,8 @@ impl AdvScene {
         self.emit_background_sprite(sprites, shake);
     }
 
-    /// 发出背景绘制指令（受 `ui_visible` 控制，对应 `sub_427480` 的 `a2`；不受 `\gCut` 影响）。
+    /// 发出背景绘制指令（不受 `ui_visible` 与 `\gCut` 影响：隐藏 UI 只藏对话框/按钮/头像/名条，保留背景）。
     fn emit_background_sprite(&self, sprites: &mut Vec<SpriteDraw>, shake: (i32, i32)) {
-        if !self.ui_visible {
-            return;
-        }
         // 有贴图就画，位置取 `\SceneChg` 的 arg3/arg4
         if let Some(tex) = self.bg_tex {
             let (x, y) = match self.bg_shown {
@@ -3720,11 +3717,8 @@ impl AdvScene {
         self.emit_portrait_sprites(sprites, shake);
     }
 
-    /// 发出立绘三槽绘制指令（受 `ui_visible` 控制，对应 `sub_427480` 的 `a2`；不受 `\gCut` 影响）。
+    /// 发出立绘三槽绘制指令（不受 `ui_visible` 与 `\gCut` 影响：隐藏 UI 只藏 UI 框，保留立绘）。
     fn emit_portrait_sprites(&self, sprites: &mut Vec<SpriteDraw>, shake: (i32, i32)) {
-        if !self.ui_visible {
-            return;
-        }
         // 2) 按 priority 顺序 push 实际画得出的槽。
         //
         // `drawables()` 已经按 priority `{3,1,5}` 升序排好（槽1 → 槽0 → 槽2），
@@ -6420,7 +6414,7 @@ mod tests {
     }
 
     #[test]
-    fn ui_hidden_hides_bg_and_portraits() {
+    fn ui_hidden_keeps_bg_and_portraits_hides_place() {
         let mut scene = make_scene("IDS0001:{\n@1(\nPage 1\n@@)\n}/");
         scene.bg_tex = Some(rt_gfx::TextureId(1));
         scene.portrait_tex[1] = Some(rt_gfx::TextureId(2));
@@ -6434,7 +6428,7 @@ mod tests {
         scene.emit_background_sprite(&mut sprites, (0, 0));
         scene.emit_portrait_sprites(&mut sprites, (0, 0));
         scene.emit_place_sprite(&mut sprites);
-        assert!(sprites.is_empty(), "ui_visible=false 时背景、立绘与名条均隐藏");
+        assert_eq!(sprites.len(), 2, "ui_visible=false 只隐藏 UI 框/名条，背景和立绘必须保留");
     }
 
     #[test]
