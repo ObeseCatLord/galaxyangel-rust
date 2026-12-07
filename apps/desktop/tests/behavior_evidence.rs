@@ -1021,7 +1021,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/title/state.rs:2364",
+        location: "apps/desktop/src/modes/title/state.rs:2397",
         what: "标题：选中「退出」按钮（buttonID 5）→ 跳入 `pdscr00.rat`（`PendingDialog::Exit`）问「是/否」；确认 `110` 才置 `exit_requested`",
         evidence: Evidence::MachineCode {
             doc: "97-2D界面虚表与音效高亮逆向.md",
