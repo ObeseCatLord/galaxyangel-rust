@@ -990,7 +990,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/title/state.rs:469",
+        location: "apps/desktop/src/modes/title/state.rs:468",
         what: "标题：buttonID 1 → `ConfirmAction::NewGame`（切模式，不是换场）",
         // ── 证据为什么是 `Resource` 而不是 `MachineCode` ─────────────
         //
@@ -1021,7 +1021,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/title/state.rs:2362",
+        location: "apps/desktop/src/modes/title/state.rs:2364",
         what: "标题：选中「退出」按钮（buttonID 5）→ 跳入 `pdscr00.rat`（`PendingDialog::Exit`）问「是/否」；确认 `110` 才置 `exit_requested`",
         evidence: Evidence::MachineCode {
             doc: "97-2D界面虚表与音效高亮逆向.md",
