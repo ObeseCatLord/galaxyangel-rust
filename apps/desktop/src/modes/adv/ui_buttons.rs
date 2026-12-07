@@ -851,6 +851,13 @@ impl ButtonStates {
         }
     }
 
+    /// 根据自动播页开关同步 A/B 组 `Auto` 按钮视觉态（`sub_426540` `LABEL_8`：开=`8`/`Focus`，关=`0`/`Normal`）。
+    pub fn apply_auto(&mut self, on: bool) {
+        let state = if on { State::Focus } else { State::Normal };
+        self.set(Group::A, Icon::Auto, state);
+        self.set(Group::B, Icon::Auto, state);
+    }
+
     /// 根据鼠标位置计算各槽悬停态（`ShowSlot` `0x00402130`）。
     ///
     /// 依据 `docs/93-BC组按钮显示条件逆向.md` §3.2：`0x00402130` 在未禁用槽位命中悬停
@@ -2853,5 +2860,24 @@ mod tests {
         // 4) 不可见组即使鼠标落在其坐标上也不得进入 Focus
         let hidden_hover = ButtonStates::with_hover(&set, Visible::NONE, Some((550.0, 368.0)));
         assert_eq!(hidden_hover.get(Group::A, Icon::Auto), State::Normal);
+    }
+
+    #[test]
+    fn auto_on_writes_button_state_8_and_off_writes_0() {
+        let mut states = ButtonStates::all_normal();
+        assert_eq!(states.get(Group::A, Icon::Auto), State::Normal);
+        assert_eq!(states.get(Group::B, Icon::Auto), State::Normal);
+
+        // sub_426540 LABEL_8: on -> 写 8 (Focus 态)
+        states.apply_auto(true);
+        assert_eq!(states.get(Group::A, Icon::Auto), State::Focus);
+        assert_eq!(states.get(Group::B, Icon::Auto), State::Focus);
+        assert_eq!(states.get(Group::A, Icon::Close), State::Normal);
+        assert_eq!(states.get(Group::A, Icon::Toggle), State::Normal);
+
+        // sub_426540 LABEL_8: off -> 写 0 (Normal 态)
+        states.apply_auto(false);
+        assert_eq!(states.get(Group::A, Icon::Auto), State::Normal);
+        assert_eq!(states.get(Group::B, Icon::Auto), State::Normal);
     }
 }

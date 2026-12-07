@@ -192,6 +192,17 @@ pub struct Vm {
     limits: Limits,
     /// 执行统计。
     stats: crate::VmStats,
+    /// 伪随机数状态（供 `\GetRand` / `\RandJump` 使用，xorshift64）。
+    rng_state: u64,
+    /// `\Exit(4)` 累积的结局旗标（原版 `game[776] + 0x3C`，位 1..=5 对应 `w004 = 1..=5`）。
+    ending_flags_3c: u32,
+    /// `\Exit(4)` 累积的附加结局旗标（原版 `game[776] + 0x38`，位 1 对应 `w005 != 0`）。
+    ending_flags_38: u32,
+    /// `\Exit` 闩锁（原版 `this + 946`）。
+    ///
+    /// 原版 `sub_420460` 无条件置 1，且 `sub_421FE0` 见此闩锁后会抑制后续常规对白推进；
+    /// 本移植在记录该闩锁的同时仍允许 `step()` 继续执行后续指令以待仲裁。
+    exit_latched: bool,
 }
 
 impl Vm {
@@ -219,6 +230,10 @@ impl Vm {
             state: RunState::Finished,
             limits: Limits::default(),
             stats: crate::VmStats::default(),
+            rng_state: default_rng_seed(),
+            ending_flags_3c: 0,
+            ending_flags_38: 0,
+            exit_latched: false,
         }
     }
 
@@ -313,6 +328,7 @@ impl Vm {
         self.pc = 0;
         self.call_stack.clear();
         self.speaker = None;
+        self.exit_latched = false;
         self.state = RunState::Running;
         Ok(())
     }
@@ -367,6 +383,39 @@ impl Vm {
     /// 取可变统计（上层可以清零）。
     pub const fn stats_mut(&mut self) -> &mut crate::VmStats {
         &mut self.stats
+    }
+
+    /// 设置随机数种子（用于 `\GetRand` / `\RandJump` 的确定性复现测试）。
+    pub fn set_rng_seed(&mut self, seed: u64) {
+        self.rng_state = if seed == 0 {
+            0x9E37_79B9_7F4A_7C15
+        } else {
+            seed
+        };
+    }
+
+    /// `\Exit(4)` 累积的结局旗标（原版 `game[776] + 0x3C`，位 1..=5 对应 `w004 = 1..=5`）。
+    pub const fn ending_flags_3c(&self) -> u32 {
+        self.ending_flags_3c
+    }
+
+    /// `\Exit(4)` 累积的附加结局旗标（原版 `game[776] + 0x38`，位 1 对应 `w005 != 0`）。
+    pub const fn ending_flags_38(&self) -> u32 {
+        self.ending_flags_38
+    }
+
+    /// 本场景是否已执行过 `\Exit`（原版 `this + 946` 闩锁）。
+    pub const fn is_exit_latched(&self) -> bool {
+        self.exit_latched
+    }
+
+    fn next_rand(&mut self) -> u64 {
+        let mut x = self.rng_state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng_state = x;
+        x
     }
 
     /// 读变量；未赋过值的返回 0（任务书：初值 0）。
@@ -632,7 +681,7 @@ impl Vm {
 
                 Instr::Cmd(cmd) => {
                     self.pc += 1;
-                    if let Some(action) = self.exec_command(&cmd) {
+                    if let Some(action) = self.exec_command(&cmd)? {
                         return Ok(action);
                     }
                 }
@@ -885,8 +934,8 @@ impl Vm {
     // 内部：执行 `\` 指令
     // ------------------------------------------------------------------
 
-    /// 执行一条 `\` 指令；返回 `Some(action)` 表示要中断本次 step。
-    fn exec_command(&mut self, cmd: &scn_parser::ast::Command) -> Option<Action> {
+    /// 执行一条 `\` 指令；返回 `Ok(Some(action))` 表示要中断本次 step。
+    fn exec_command(&mut self, cmd: &scn_parser::ast::Command) -> Result<Option<Action>> {
         self.stats.commands += 1;
         *self
             .stats
@@ -902,11 +951,94 @@ impl Vm {
             // ---- 纯状态更新（不产生动作）----
             "SPEAKER" => {
                 self.speaker = arg_int(args, 0).map(|v| v as u32);
-                return None;
+                return Ok(None);
             }
             // `\SelStart` 单看只是状态指令（置状态码 14，docs/08 §1.3），
             // 选项文本在紧随其后的 `@(ss` 块里，由 `Instr::Choice` 统一交出。
-            "SELSTART" => return None,
+            "SELSTART" => return Ok(None),
+
+            // `\GetRand(var, a, b)`（`sub_420060` @ `0x420060`）：
+            // 读取目标变量名 + 两个整数 `a`, `b`，生成 `v = rand() % b`；
+            // 若 `v < a` 则 `v += a`（保留原版怪癖），写入目标变量。
+            "GETRAND" => {
+                let var_name = arg_text(args, 0);
+                let var_name = var_name.trim();
+                if let (false, Some(a), Some(b)) =
+                    (var_name.is_empty(), arg_int(args, 1), arg_int(args, 2))
+                {
+                    if b > 0 {
+                        let mut v = (self.next_rand() % (b as u64)) as i64;
+                        if v < a {
+                            v += a;
+                        }
+                        self.set_var(var_name, v);
+                    }
+                }
+                return Ok(None);
+            }
+
+            // `\RandJump(base, flg_base, count)`（`sub_4200F0` @ `0x4200F0`）：
+            // 去掉 `base` 末尾 2 个字符作为前缀，从 `flg[flg_base .. flg_base + count]`
+            // 中随机挑一个未置位的分支并置位，跳到 `:<prefix><pick+1:02>`；
+            // 若全部已置位，则从 `1..=count` 中随机选一个跳转。
+            "RANDJUMP" => {
+                let base = arg_text(args, 0);
+                let base = base.trim();
+                let prefix = if base.len() >= 2 {
+                    &base[..base.len() - 2]
+                } else {
+                    base
+                };
+                let flg_arg = arg_text(args, 1);
+                let flg_arg = flg_arg.trim();
+                let flag_base: usize = flg_arg
+                    .strip_prefix("flg")
+                    .or_else(|| flg_arg.strip_prefix("FLG"))
+                    .or_else(|| flg_arg.get(3..))
+                    .and_then(|s| s.trim().parse().ok())
+                    .unwrap_or(0);
+                let count = arg_int(args, 2).unwrap_or(0);
+                if count <= 0 {
+                    return Ok(None);
+                }
+                let count = count as usize;
+                let unvisited: Vec<usize> = (0..count)
+                    .filter(|&i| self.var(&format!("flg{:04}", flag_base + i)) == 0)
+                    .collect();
+                let num = if !unvisited.is_empty() {
+                    let pick = unvisited[(self.next_rand() as usize) % unvisited.len()];
+                    self.set_var(&format!("flg{:04}", flag_base + pick), 1);
+                    pick + 1
+                } else {
+                    ((self.next_rand() as usize) % count) + 1
+                };
+                let target_label = format!("{prefix}{num:02}");
+                match self.resolve(&target_label, None) {
+                    Resolution::Local { scene, pc } => {
+                        self.current = Some(scene);
+                        self.pc = pc;
+                        return Ok(None);
+                    }
+                    Resolution::OtherFile { file, scene } => {
+                        self.state = RunState::AwaitingLoad;
+                        self.stats.scene_changes += 1;
+                        return Ok(Some(Action::SceneChange {
+                            file: Some(file),
+                            target: scene,
+                        }));
+                    }
+                    Resolution::Missing => {
+                        self.stats.unresolved_targets += 1;
+                        return Err(VmError::TargetNotFound {
+                            target: target_label,
+                            scene: self
+                                .current
+                                .as_ref()
+                                .map_or_else(String::new, SceneKey::qualified),
+                        });
+                    }
+                }
+            }
 
             // ---- 有专用动作 ----
             // `\Face(a,b,c,d)`：只有 a 是 MINIFACE 编号（docs/10 §6.1）
@@ -1065,11 +1197,63 @@ impl Vm {
             // 会把那一段**整块吞掉**，这是可感知的行为错误。
             //
             // 所以这里只产出动作，让脚本继续跑到 `}` 再走正常流程。
-            "EXIT" => Action::Exit {
-                // `arg_int` 对 Word/Raw 返回 `None` ⇒ 取 0。
-                // 0 正好是原版「未给参数」的表现（`[adv+0x214]` 初值 0，
-                // `dec` 后 -1 走默认分支），所以这个兜底与原版一致。
-                n: exit_arg_u8(args),
+            "EXIT" => {
+                let n = exit_arg_u8(args);
+                // 原版 `sub_420460` 无条件置本场景已 Exit 闩锁 `this+946 = 1`。
+                self.exit_latched = true;
+                // `docs/30` §2.4 / §7：仅 `n == 4` 时读取 `w004` / `w005` 写结局旗标。
+                if n == 4 {
+                    match self.var("w004") {
+                        1 => self.ending_flags_3c |= 0x02,
+                        2 => self.ending_flags_3c |= 0x04,
+                        3 => self.ending_flags_3c |= 0x08,
+                        4 => self.ending_flags_3c |= 0x10,
+                        5 => self.ending_flags_3c |= 0x20,
+                        _ => {}
+                    }
+                    if self.var("w005") != 0 {
+                        self.ending_flags_38 |= 0x02;
+                    }
+                }
+                Action::Exit { n }
+            }
+
+            // ---- 其余有专用动作的真实指令 ----
+            "BMOVE" => Action::BMove {
+                args: [
+                    arg_int(args, 0).unwrap_or(0) as i32,
+                    arg_int(args, 1).unwrap_or(0) as i32,
+                    arg_int(args, 2).unwrap_or(0) as i32,
+                ],
+            },
+            "FONTCOLOR" => Action::FontColor {
+                color: arg_int(args, 0).unwrap_or(0) as i32,
+            },
+            "FONTSIZE" => Action::FontSize {
+                size: arg_int(args, 0).unwrap_or(0) as i32,
+            },
+            "SAVELABEL" => Action::SaveLabel {
+                label: arg_text(args, 0),
+            },
+            "ITEMWIN" => Action::ItemWin {
+                value: arg_int(args, 0).unwrap_or(0) as i32,
+            },
+            "TIMESET" => Action::TimeSet {
+                time: arg_text(args, 0),
+            },
+            "TIMEADD" => Action::TimeAdd {
+                delta: arg_text(args, 0),
+            },
+            "PARAMWIN" => Action::ParamWin,
+            "TIMECHECK" => Action::TimeCheck {
+                time: arg_text(args, 0),
+                var: args.get(1).map(arg_raw),
+            },
+            "CHAPTER" => Action::Chapter {
+                chapter: arg_int(args, 0).unwrap_or(0) as i32,
+            },
+            "SAVEENABLE" => Action::SaveEnable {
+                value: arg_int(args, 0).unwrap_or(0) as i32,
             },
 
             // ---- 已知但无专用动作：记进 Other，信息一点不丢 ----
@@ -1090,7 +1274,7 @@ impl Vm {
                 }
             }
         };
-        Some(action)
+        Ok(Some(action))
     }
 }
 
@@ -1369,6 +1553,17 @@ fn compare(op: CmpOp, a: i64, b: i64) -> bool {
         CmpOp::Le => a <= b,
         CmpOp::Gt => a > b,
         CmpOp::Lt => a < b,
+    }
+}
+
+fn default_rng_seed() -> u64 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    if nanos == 0 {
+        0x9E37_79B9_7F4A_7C15
+    } else {
+        nanos ^ 0x9E37_79B9_7F4A_7C15
     }
 }
 

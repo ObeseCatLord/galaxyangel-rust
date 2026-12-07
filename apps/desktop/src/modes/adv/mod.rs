@@ -1079,6 +1079,8 @@ struct AdvScene {
     menu_request: Option<crate::modes::router::SceneRequest>,
     /// 自动播页翻页倒计时（毫秒）。`Some(ms)` 表示正在倒计时，`None` 表示未启动或已取消。
     auto_left_ms: Option<f32>,
+    /// Ctrl 快进按住状态（`0x424C5x` + `0x41F5E0`，无条件跳过，无已读判定）。
+    skip_held: bool,
     /// 上一次滚轮方向（`+1`/`-1`），只用于**节流日志**。
     ///
     /// 滚轮一格会连发好几条 `Wheel`，无条件打会把日志刷满。
@@ -1298,6 +1300,8 @@ struct AdvScene {
     /// 位置与 `pabtn03/02/01` 的 T32 头逐一吻合）。B/C 组何时显示**未确认**，
     /// 所以不画 —— 宁可少画也不猜。
     buttons: Option<ui_buttons::ButtonSet>,
+    /// A/B/C 按钮槽当前视觉态（含 `Auto` 开关态 `8/0`，见 `sub_426540`）。
+    button_states: ui_buttons::ButtonStates,
     /// 自绘鼠标指针的表（`SLGF_32.tbl:[Cursor]`，5 组 × 2 态共 10 张图）。
     ///
     /// `None` = 表读不到或一张图都读不到，指针层整体降级（不画，系统光标照旧）。
@@ -1618,6 +1622,7 @@ impl AdvScene {
             save_data: progress::SaveData::default(),
             menu_request: None,
             auto_left_ms: None,
+            skip_held: false,
             wheel_last_dir: None,
             menu_open: false,
             menu: menu::Menu::new(),
@@ -1656,6 +1661,7 @@ impl AdvScene {
             button_tex: std::collections::HashMap::new(),
             rat_layer,
             buttons,
+            button_states: ui_buttons::ButtonStates::all_normal(),
             effects: effects::Effects::new(),
             overlay_tex: [None; 8],
             transition_left: 0.0,
@@ -1727,15 +1733,19 @@ impl AdvScene {
         )
     }
 
-    /// 当前帧各按钮槽的视觉状态（`ShowSlot` `0x00402130` 悬停切 `f` 态）。
+    /// 当前帧各按钮槽的视觉状态（`ShowSlot` `0x00402130` 悬停切 `f` 态 + `Auto` 开态 `sub_426540`）。
     fn button_states(&self, visible: ui_buttons::Visible) -> ui_buttons::ButtonStates {
         if self.menu.is_open() {
             return ui_buttons::ButtonStates::all_normal();
         }
-        let Some(set) = self.buttons.as_ref() else {
-            return ui_buttons::ButtonStates::all_normal();
+        let mut states = match self.buttons.as_ref() {
+            Some(set) => ui_buttons::ButtonStates::with_hover(set, visible, self.mouse_pos),
+            None => self.button_states,
         };
-        ui_buttons::ButtonStates::with_hover(set, visible, self.mouse_pos)
+        if self.auto_mode {
+            states.apply_auto(true);
+        }
+        states
     }
     /// 台词换了：重新量一遍每行字数，并把打字机复位到这一页的第 0 行。
     ///
@@ -1913,6 +1923,14 @@ impl AdvScene {
         // "按一次键"而加速时间轴。
         self.effects.tick(dt * 1000.0);
 
+        // Ctrl 快进按住时无条件解除 `\Wait` 与阻塞性过渡（`0x41F5E0` / `0x424C5x`）。
+        if self.skip_held && self.choice.is_none() && !self.menu.is_open() && !self.state_ended {
+            self.auto_left_ms = None;
+            self.wait_left = 0.0;
+            self.transition_pending = false;
+            self.transition_left = 0.0;
+        }
+
         // 阻塞性过渡的等待。到点了才允许 `advance()` 继续 —— 这是
         // 原版 `\gFade` "脚本停住"的等价物（见 `transition_left` 的字段文档）。
         //
@@ -1940,8 +1958,17 @@ impl AdvScene {
             }
         }
 
-        // 自动播页计时器（`docs/95` §3.2）。
-        self.tick_auto_advance(dt);
+        if self.skip_held && self.choice.is_none() && !self.menu.is_open() && !self.state_ended {
+            if !self.typing.is_page_done() {
+                self.typing.skip_page();
+            }
+            if self.typing.is_page_done() {
+                self.advance();
+            }
+        } else {
+            // 自动播页计时器（`docs/95` §3.2）。
+            self.tick_auto_advance(dt);
+        }
     }
 
     /// 判断当前帧是否满足启动/递减自动播页倒计时的全部条件（`docs/95` §3.2）。
@@ -2023,6 +2050,9 @@ impl AdvScene {
         if let InputEvent::PointerMove { x, y } = event {
             self.mouse_pos = Some((x, y));
         }
+        if let InputEvent::SkipHeld(false) = event {
+            self.skip_held = false;
+        }
         if self.menu.is_open() {
             // 系统音效实例**借给**菜单（`PlaySysSE` 挂在主窗口上，
             // 不是挂在菜单场景上，见 [`menu::Menu`] 的 `sfx` 字段注释）。
@@ -2096,6 +2126,29 @@ impl AdvScene {
             }
             InputEvent::Confirm => {
                 self.advance_from_input();
+            }
+            // Ctrl 快进（`0x424C5x` + `0x41F5E0` + `docs/10` §3.6/§4.4）：
+            // 按住 Ctrl 无条件解除 `\Wait` 与阻塞性过渡并推进一屏（无已读判定）。
+            InputEvent::SkipHeld(held) => {
+                self.skip_held = held;
+                if held {
+                    self.auto_left_ms = None;
+                    if self.wait_left > 0.0 {
+                        println!("  [快进] Ctrl 解除 \\Wait（原剩余 {:.0} ms）", self.wait_left);
+                        self.wait_left = 0.0;
+                    }
+                    if self.transition_pending || self.transition_left > 0.0 {
+                        println!(
+                            "  [快进] Ctrl 解除阻塞性过渡（原剩余 {:.0} ms）",
+                            self.transition_left
+                        );
+                        self.transition_pending = false;
+                        self.transition_left = 0.0;
+                    }
+                    if self.choice.is_none() && !self.menu.is_open() {
+                        self.advance_from_input();
+                    }
+                }
             }
             // A = 自动播页开关（`docs/31` §3.1）。
             InputEvent::ToggleAuto => {
@@ -2247,6 +2300,7 @@ impl AdvScene {
         if self.auto_mode {
             self.auto_mode = false;
             self.auto_left_ms = None;
+            self.button_states.apply_auto(false);
             println!("  [Esc] 关闭自动播页（原版 `0x423C4A`）");
             return;
         }
@@ -2284,20 +2338,11 @@ impl AdvScene {
     fn advance_from_input(&mut self) {
         // `\Wait(t)` 停等期间**不吃回车**。
         //
-        // # 依据与「未确认」的部分
+        // # 依据（均已确认）
         //
-        // 原版 `\Wait` 的 handler 返回 0（不是 `\gFade` 那种
-        // 「handler 说本帧不取指」），停顿由引擎子状态机按 deadline
-        // 实现，所以玩家按键时**理论上**仍会进 `sub_423EF0`（推进）。
-        //
-        // ⚠ **未确认**：原版在 `\Wait` 期间按回车究竟会不会跳过停顿，
-        // 没有机器码证据。这里取**「不能跳过」**（保守），理由：
-        // 过早恢复会让停顿完全失效，而 771 次 `\Wait` 的行为会全变；
-        // 反之「跳过」若真是原版行为，代价只是玩家多等了一会儿。
-        // 两者不对称，所以选保守的那个。
-        //
-        // 追踪项：`sub_421D00` 的 `\Wait` 分支有没有把 deadline 写进
-        // 「可被按键清掉」的字段。
+        // - Enter 不解除 `\Wait`（`sub_4239D0` `default: LABEL_38` 不吃 VK 13）；
+        // - Ctrl 立即解除 `\Wait`（`0x41F5E0` / `0x41F601` 返回 2，`docs/10` §3.6/§4.4，
+        //   由 `InputEvent::SkipHeld(true)` 处理）。
         if self.wait_left > 0.0 {
             println!("  [停顿] 还剩 {:.0} ms，回车暂不推进", self.wait_left);
             return;
@@ -2324,6 +2369,7 @@ impl AdvScene {
         }
         self.auto_mode = !self.auto_mode;
         self.auto_left_ms = None;
+        self.button_states.apply_auto(self.auto_mode);
         println!(
             "  [自动播页] 自动模式{}（速度档 {}）",
             if self.auto_mode { "已开启" } else { "已关闭" },
@@ -2393,6 +2439,7 @@ impl AdvScene {
             // Auto 药丸（A/B 组 `slot 1`，`0x00424EB9`）→ 切换自动播页，与键盘 `A` 走同一条路径。
             (Group::A | Group::B, Icon::Auto) => {
                 self.toggle_auto();
+                self.button_states.apply_auto(self.auto_mode);
             }
             // ✕（A/B 组 `slot 3`，`0x00424E8B`）→ 切换 UI 显隐（与空格/右键同功能）。
             (Group::A | Group::B, Icon::Close) => {
@@ -2427,6 +2474,9 @@ impl AdvScene {
     /// 的直接证据；按下界处理（到顶再按上就回最后一个）是常见做法，但
     /// **未逆向确认** —— 见方法末尾的标记。
     fn handle_choice_key(&mut self, event: InputEvent) -> bool {
+        if !self.ui_visible {
+            return false;
+        }
         let Some(state) = self.choice.as_mut() else {
             return false;
         };
@@ -2579,6 +2629,8 @@ impl AdvScene {
             || self.shot_pending
             // 自动播页倒计时中（或等待语音播完以启动计时）必须保活帧循环。
             || self.auto_busy()
+            // Ctrl 按住快进时每帧推进一屏，必须保活帧循环。
+            || (self.skip_held && self.choice.is_none())
     }
 
     /// 问驱动要下一屏台词。
@@ -2616,6 +2668,11 @@ impl AdvScene {
         // 紧跟在 `\gFade` 后面的指令（典型是 `\SceneChg`）在同一帧
         // 生效，淡变被瞬间覆盖 —— 表现就是"淡入淡出完全看不到"。
         if let adv_driver::Advance::Transition { ms } = adv {
+            if self.runtime_config.skip_transitions {
+                println!("  [画面过渡] 跳过 {ms} ms（skip_transitions 开启，立即通过）");
+                self.advance();
+                return;
+            }
             self.transition_pending = true;
             self.transition_left = ms as f32;
             println!("  [画面过渡] 脚本暂停 {ms} ms（原版此处不取指）");
@@ -4462,10 +4519,11 @@ mod busy_tests {
             "menu.is_open()（菜单入场/退场动画）",
             "shot_pending（截图已请求、等待下一帧 flush_shot 落盘）",
             "auto_busy()（自动播页倒计时或等待语音结束）",
+            "skip_held（Ctrl 按住快进，每帧推进一屏）",
         ];
         assert_eq!(
             time_driven.len(),
-            8,
+            9,
             "时间驱动状态的清单变了？{}",
             "如果你新增了一项，请同时确认它被 busy() 覆盖，然后更新这个数"
         );
@@ -5889,5 +5947,130 @@ mod tests {
         menu_scene.tick(2.0);
         assert!(menu_scene.auto_left_ms.is_none());
         assert_eq!(menu_scene.pages_shown, 1);
+    }
+
+    #[test]
+    fn skip_held_clears_wait_and_transition() {
+        let mut scene = make_scene("IDS0001:{\n@1(\nPage 1\n@@)\n@1(\nPage 2\n@@)\n}/");
+        scene.handle(InputEvent::ToggleAuto);
+        scene.typing.skip_page();
+        scene.tick(0.5);
+        assert!(scene.auto_left_ms.is_some());
+
+        // 模拟正处于 \Wait 与阻塞性过渡期间
+        scene.wait_left = 1200.0;
+        scene.transition_pending = true;
+        scene.transition_left = 600.0;
+
+        // 按下 Ctrl（SkipHeld(true)）立即清掉 auto_left_ms / wait_left / transition 并推进一屏
+        scene.handle(InputEvent::SkipHeld(true));
+        assert!(scene.skip_held);
+        assert!(scene.auto_left_ms.is_none());
+        assert_eq!(scene.wait_left, 0.0);
+        assert!(!scene.transition_pending);
+        assert_eq!(scene.transition_left, 0.0);
+        assert_eq!(scene.pages_shown, 2);
+        assert_eq!(scene.driver.state().lines, vec!["Page 2".to_owned()]);
+    }
+
+    #[test]
+    fn skip_held_advances_one_page_per_frame() {
+        let mut scene = make_scene(
+            "IDS0001:{\n@1(\nPage 1\n@@)\n@1(\nPage 2\n@@)\n@1(\nPage 3\n@@)\n@1(\nPage 4\n@@)\n}/",
+        );
+        // 第 1 页尚未打完字：SkipHeld(true) 先跳过本页打字
+        scene.handle(InputEvent::SkipHeld(true));
+        assert_eq!(scene.pages_shown, 1);
+        assert!(scene.typing.is_page_done());
+        assert!(scene.busy(), "SkipHeld(true) 期间 busy() 必须保活帧循环");
+
+        // 之后每帧 tick(0.016) 推进一屏
+        scene.tick(0.016);
+        assert_eq!(scene.pages_shown, 2);
+        assert_eq!(scene.driver.state().lines, vec!["Page 2".to_owned()]);
+
+        scene.tick(0.016);
+        assert_eq!(scene.pages_shown, 3);
+        assert_eq!(scene.driver.state().lines, vec!["Page 3".to_owned()]);
+
+        scene.tick(0.016);
+        assert_eq!(scene.pages_shown, 4);
+        assert_eq!(scene.driver.state().lines, vec!["Page 4".to_owned()]);
+    }
+
+    #[test]
+    fn skip_released_stops() {
+        let mut scene = make_scene(
+            "IDS0001:{\n@1(\nPage 1\n@@)\n@1(\nPage 2\n@@)\n@1(\nPage 3\n@@)\n}/",
+        );
+        scene.typing.skip_page();
+        scene.handle(InputEvent::SkipHeld(true));
+        assert_eq!(scene.pages_shown, 2);
+
+        scene.handle(InputEvent::SkipHeld(false));
+        assert!(!scene.skip_held);
+
+        // 松开 Ctrl 后再 tick 不会继续自动翻页
+        scene.typing.skip_page();
+        scene.tick(0.016);
+        assert_eq!(scene.pages_shown, 2);
+        assert_eq!(scene.driver.state().lines, vec!["Page 2".to_owned()]);
+    }
+
+    #[test]
+    fn skip_transitions_setting_bypasses_blocking() {
+        let mut scene = make_scene("IDS0001:{\n@1(\nPage 1\n@@)\n@1(\nPage 2\n@@)\n}/");
+        scene.runtime_config.skip_transitions = true;
+        scene.apply_advance(adv_driver::Advance::Transition { ms: 800 });
+
+        assert!(!scene.transition_pending);
+        assert_eq!(scene.transition_left, 0.0);
+        assert_eq!(scene.pages_shown, 2);
+        assert_eq!(scene.driver.state().lines, vec!["Page 2".to_owned()]);
+    }
+
+    #[test]
+    fn choice_key_ignored_when_ui_hidden() {
+        let mut scene = make_scene(
+            "IDS0001:{\n@(ss\n\\SelStart(0)\nOptA\nOptB\n@)ss\n@1(\nAfter\n@@)\n}/",
+        );
+        assert!(scene.choice.is_some());
+
+        // UI 隐藏时方向键和回车均不得操作选项框
+        scene.ui_visible = false;
+        assert!(!scene.handle_choice_key(InputEvent::Down));
+        assert!(!scene.handle_choice_key(InputEvent::Up));
+        assert!(!scene.handle_choice_key(InputEvent::Confirm));
+        assert!(scene.choice.is_some());
+        assert_eq!(scene.choice.as_ref().unwrap().cursor, None);
+
+        // 恢复 UI 显示后恢复正常响应
+        scene.ui_visible = true;
+        assert!(scene.handle_choice_key(InputEvent::Down));
+        assert_eq!(scene.choice.as_ref().unwrap().cursor, Some(1));
+    }
+
+    #[test]
+    fn auto_toggle_and_cancel_update_button_states() {
+        let mut scene = make_scene("IDS0001:{\n@1(\nPage 1\n@@)\n}/");
+        let vis = ui_buttons::Visible::TALK_BAR;
+        assert_eq!(
+            scene.button_states(vis).get(ui_buttons::Group::A, ui_buttons::Icon::Auto),
+            ui_buttons::State::Normal
+        );
+
+        scene.handle(InputEvent::ToggleAuto);
+        assert!(scene.auto_mode);
+        assert_eq!(
+            scene.button_states(vis).get(ui_buttons::Group::A, ui_buttons::Icon::Auto),
+            ui_buttons::State::Focus
+        );
+
+        scene.handle(InputEvent::Cancel);
+        assert!(!scene.auto_mode);
+        assert_eq!(
+            scene.button_states(vis).get(ui_buttons::Group::A, ui_buttons::Icon::Auto),
+            ui_buttons::State::Normal
+        );
     }
 }

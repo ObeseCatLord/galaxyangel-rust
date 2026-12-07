@@ -319,6 +319,9 @@ fn run_script(name: &str, pak: u32, script: scn_parser::Script) -> Report {
                     report.outcome = Outcome::NeedsPrecedingState;
                     report.detail =
                         format!("当前状态无出口，疑似缺少前置剧情写入的全局 flag：{why}");
+                } else if why.contains("单步配额") {
+                    report.outcome = Outcome::Looped;
+                    report.detail = why;
                 } else {
                     report.outcome = Outcome::Stalled;
                     report.detail = why;

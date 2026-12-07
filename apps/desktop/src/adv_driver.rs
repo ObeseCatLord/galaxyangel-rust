@@ -868,6 +868,16 @@ impl AdvDriver {
         self.vm.scene_ids()
     }
 
+    /// `\Exit(4)` 累积的结局旗标（原版 `game[776] + 0x3C`，位 1..=5 对应 `w004 = 1..=5`）。
+    pub const fn ending_flags_3c(&self) -> u32 {
+        self.vm.ending_flags_3c()
+    }
+
+    /// `\Exit(4)` 累积的附加结局旗标（原版 `game[776] + 0x38`，位 1 对应 `w005 != 0`）。
+    pub const fn ending_flags_38(&self) -> u32 {
+        self.vm.ending_flags_38()
+    }
+
     /// 变量读取（调试用）。
     #[allow(dead_code, reason = "调试入口，暂未接 UI")]
     pub fn var(&self, name: &str) -> i64 {
@@ -1006,17 +1016,18 @@ impl AdvDriver {
             return Ok(Advance::End);
         }
         loop {
+            let conds_false_before = self.vm.stats().conds_false;
             let action = match self.vm.step() {
                 Ok(a) => a,
                 Err(e) => {
-                    // 把"数据层死点"和"实现 bug"分开报。
+                    // 把"数据层死点"和"VM 自旋死循环"分开报：
                     //
-                    // 单步配额用尽是**状态**问题不是**实现**问题：
-                    // 脚本在「所有前置 flag 为 0」时确实没有出口，
-                    // 而原版玩家走不到那个状态。所以要保留这个区分，
-                    // 不能像以前那样一律吞成「卡住」。
+                    // 单步配额用尽时，若期间至少有一次条件判假（例如 `7090.scn`
+                    // 依赖前置剧情写入的 flag 全 0），则属于「缺少前置状态」；
+                    // 若一次判假都没有（无条件死循环 `:L1 >L1`），则是「死循环」而非数据门控。
                     let needs_preceding_state =
-                        matches!(e, rt_vm::VmError::StepLimitExceeded { .. });
+                        matches!(e, rt_vm::VmError::StepLimitExceeded { .. })
+                            && self.vm.stats().conds_false > conds_false_before;
                     let msg = format!("{e}");
                     self.state.waiting = false;
                     return Ok(Advance::Stalled {
@@ -1148,17 +1159,25 @@ impl AdvDriver {
                     //
                     // `w101` 是**脚本自己写进去的**下一场景号，不是我们猜的。
                     //
-                    // # 为什么只在 n==5 时切
+                    // # `n` 的实际语义与移植折中（`docs/30-Exit参数.md` §0-§4）
                     //
-                    // | n | director | 该做什么 | 本实现 |
+                    // **`n` 不是 director 类型号**；`sub_420460` 内部分支仅检查
+                    // `n == 4`（写 `ending_flags_3c` / `ending_flags_38`），
+                    // `n ∈ {1, 2, 5}` 在 `sub_420460` 中无分支，差异在脚本预先写入的
+                    // `w010` / `w101` / `w098` / `w102`：
+                    //
+                    // | n | `sub_420460` 行为 | 脚本侧常见上下文 | 本移植折中 |
                     // |---|---|---|---|
-                    // | 1 | 5 map | 时间推进 | 不切（map 场景我们没有）|
-                    // | 2 | 2 slg | 跨场景移交 | 不切（slg 场景我们没有）|
-                    // | 4 | 8 title | 回标题 | 不切（要换 director，另立任务）|
-                    // | 5 | 6 eyecatch | **章节推进** | ✅ 切到 w101 |
+                    // | 1 | 仅快照 + 闩锁 | `w004=2`、`\TimeSet`、`w010` | 暂不切（继续跑完） |
+                    // | 2 | 仅快照 + 闩锁 | `<9998->IDS31xx`、`w101` | 暂不切（继续跑完） |
+                    // | 4 | 写 `+0x3C`/`+0x38` 结局旗标 | `w004` / `w005` | VM 已记录旗标；回标题由上层处理 |
+                    // | 5 | 仅快照 + 闩锁 | `w102`/`w098`/`w004`/`w101` | ✅ 切到 `w101`（防章末卡死） |
                     //
-                    // 只有 `n==5` 是「不切就卡死」的。其余几个不切也只是
-                    // 「效果缺失」，脚本仍会自然跑到 `End`。
+                    // ⚠ **已知偏离（`this+946` 闩锁）**：原版 `sub_420460` 无条件置
+                    // `this+946 = 1`，`sub_421FE0` 见此闩锁会抑制后续常规对白推进；
+                    // 本移植目前仍允许 `advance()` 继续推进后续对白（由
+                    // `exit_does_not_swallow_the_dialogue_after_it` /
+                    // `exit_5_does_not_swallow_the_ending_scene` 钉住）。
                     if n == 5 {
                         self.jump_to_next_chapter();
                     }
@@ -1366,6 +1385,19 @@ impl AdvDriver {
                         return Ok(Advance::Wait { ms });
                     }
                 }
+                Action::BMove { .. }
+                | Action::FontColor { .. }
+                | Action::FontSize { .. }
+                | Action::SaveLabel { .. }
+                | Action::ItemWin { .. }
+                | Action::TimeSet { .. }
+                | Action::TimeAdd { .. }
+                | Action::ParamWin
+                | Action::TimeCheck { .. }
+                | Action::Chapter { .. }
+                | Action::SaveEnable { .. } => {
+                    self.side_effects += 1;
+                }
                 Action::Other { .. } | Action::Unknown { .. } => {
                     // `\RatShow` / `\RatClear` / `\RatWait` 仍然走 `Action::Other`
                     // （`ratlayer` 用的就是这条路径，见 `rat_layer` 模块文档）。
@@ -1406,22 +1438,23 @@ impl AdvDriver {
                                 ),
                                 None => eprintln!("  \\movie 没有参数（不报 Movie 事件）"),
                             }
-                        }
-                        match RatCommand::from_other(name, args) {
-                            Ok(cmd) => self.state.rat_commands.push(cmd),
-                            Err(RatParseError::NotOurs) => {
-                                // 名字在 `rt-vm` 侧已经规范化成大写
-                                // （`vm.rs:898` 的 `to_ascii_uppercase`），
-                                // 这里再 `to_uppercase` 是纯防御：万一将来
-                                // 有别的入口给出小写名字，也不会在清单里
-                                // 分裂成两条。
-                                *self
-                                    .unimplemented
-                                    .entry(name.to_uppercase())
-                                    .or_default() += 1;
+                        } else {
+                            match RatCommand::from_other(name, args) {
+                                Ok(cmd) => self.state.rat_commands.push(cmd),
+                                Err(RatParseError::NotOurs) => {
+                                    // 名字在 `rt-vm` 侧已经规范化成大写
+                                    // （`vm.rs:898` 的 `to_ascii_uppercase`），
+                                    // 这里再 `to_uppercase` 是纯防御：万一将来
+                                    // 有别的入口给出小写名字，也不会在清单里
+                                    // 分裂成两条。
+                                    *self
+                                        .unimplemented
+                                        .entry(name.to_uppercase())
+                                        .or_default() += 1;
+                                }
+                                // 参数个数/类型不对：数据层问题，必须让人看见
+                                Err(e) => eprintln!("  \\{name} 参数解析失败：{e}"),
                             }
-                            // 参数个数/类型不对：数据层问题，必须让人看见
-                            Err(e) => eprintln!("  \\{name} 参数解析失败：{e}"),
                         }
                     }
                     self.side_effects += 1;
@@ -2869,15 +2902,15 @@ mod tests {
     ///    与所有基于它的比较全部失真。
     #[test]
     fn unimplemented_other_is_counted_without_changing_side_effects() {
-        let src = "IDS0001:{\n\\TimeAdd(1)\n@1(\n  台词\n@@)\n}/";
+        let src = "IDS0001:{\n\\ICatch(1)\n@1(\n  台词\n@@)\n}/";
         let script = scn_parser::parse(src).expect("应能解析");
         let mut d = AdvDriver::new(script);
         d.start_first().expect("应能启动");
         d.advance().expect("应能推进");
         assert_eq!(
-            d.unimplemented.get("TIMEADD").copied(),
+            d.unimplemented.get("ICATCH").copied(),
             Some(1),
-            "\\TimeAdd 没有专用动作，必须记进 unimplemented：{:?}",
+            "\\ICatch 没有专用动作，必须记进 unimplemented：{:?}",
             d.unimplemented
         );
         assert_eq!(
@@ -2914,14 +2947,41 @@ mod tests {
     /// 同一条未实现指令出现两次，要累加到 2（不是覆盖，也不是记成两条）。
     #[test]
     fn unimplemented_counts_accumulate() {
-        let src = "IDS0001:{\n\\TimeAdd(1)\n\\TimeAdd(2)\n@1(\n  台词\n@@)\n}/";
+        let src = "IDS0001:{\n\\ICatch(1)\n\\ICatch(2)\n@1(\n  台词\n@@)\n}/";
         let script = scn_parser::parse(src).expect("应能解析");
         let mut d = AdvDriver::new(script);
         d.start_first().expect("应能启动");
         d.advance().expect("应能推进");
-        assert_eq!(d.unimplemented.get("TIMEADD").copied(), Some(2));
+        assert_eq!(d.unimplemented.get("ICATCH").copied(), Some(2));
         assert_eq!(d.unimplemented.len(), 1, "同名指令只占一条");
         assert_eq!(d.side_effects, 2);
+    }
+
+    #[test]
+    fn movie_is_exempt_from_unimplemented_stats() {
+        let src = "IDS0001:{\n\\Movie(1)\n@1(\n  台词\n@@)\n}/";
+        let script = scn_parser::parse(src).expect("应能解析");
+        let mut d = AdvDriver::new(script);
+        d.start_first().expect("应能启动");
+        let adv = d.advance().expect("应能推进");
+        assert!(matches!(adv, Advance::Movie { n: 1 }), "got {adv:?}");
+        assert!(
+            d.unimplemented.is_empty(),
+            "\\Movie 已升级为 Advance::Movie，不应计入 unimplemented：{:?}",
+            d.unimplemented
+        );
+    }
+
+    #[test]
+    fn exit_4_exposes_ending_flags_on_driver() {
+        let src = "IDS0001:{\nw004 = 2\nw005 = 1\n\\Exit(4)\n}/";
+        let script = scn_parser::parse(src).expect("应能解析");
+        let mut d = AdvDriver::new(script);
+        d.start_first().expect("应能启动");
+        let adv = d.advance().expect("应能推进");
+        assert!(matches!(adv, Advance::Exit { n: 4 }), "got {adv:?}");
+        assert_eq!(d.ending_flags_3c(), 0x04);
+        assert_eq!(d.ending_flags_38(), 0x02);
     }
 
     /// **真接线**：`enable_audio` 之后，`\Bgm` 必须真的起一路播放。
