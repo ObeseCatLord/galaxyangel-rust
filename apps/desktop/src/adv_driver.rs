@@ -448,6 +448,12 @@ pub struct AdvState {
     /// 槽位顺序就是参数顺序：`[0] → x-160`、`[1] → x+0`、`[2] → x+160`
     /// （`sub_4266F0` 里 `a2 + 4*slot`，`a2 = &args[1]`）。
     pub portrait_slots: [Option<u32>; 3],
+    /// 立绘槽位本次更新是否需要淡入（D1：`true` = `\Face` 更新，100 ms 淡入；`false` = `\SceneChg` 重置/设置，直显）。
+    pub portrait_fade: bool,
+    /// 打开新 BLOCK 时的 `BLOCKNO`（P1：供 `push_place` 在无 `\SceneChg` 时兜底名条），`\SceneChg` 后清除。
+    pub block_open: Option<u32>,
+    /// 游戏内时间（分钟数，由 `\TimeSet` / `\TimeAdd` 维护，供 HUD / 存档使用）。
+    pub time_minutes: Option<i32>,
     /// 选择支；非空时游戏在等玩家选。
     pub choices: Vec<String>,
     /// 是否在等玩家点击/选择。
@@ -826,12 +832,16 @@ impl AdvDriver {
     /// 从某个场景开始。
     #[allow(dead_code, reason = "命令行目前只从第一个场景开始")]
     pub fn start(&mut self, scene_id: &str) -> rt_vm::Result<()> {
-        self.vm.start(scene_id)
+        self.vm.start(scene_id)?;
+        self.state.block_open = self.vm.current_scene().and_then(parse_block_no);
+        Ok(())
     }
 
     /// 从头开始（第一个场景）。
     pub fn start_first(&mut self) -> rt_vm::Result<()> {
-        self.vm.start_first()
+        self.vm.start_first()?;
+        self.state.block_open = self.vm.current_scene().and_then(parse_block_no);
+        Ok(())
     }
 
     /// 把 `GAP0` 进度档里的 2048 个 flag 位图写入 VM 变量表（`flg0000..flg2047`）。
@@ -1085,6 +1095,7 @@ impl AdvDriver {
                     // 要不要真的能显示，由 `modes/adv` 按 FACE 段决定 ——
                     // 驱动层**只做转写，不做渲染决定**（与 `Action` 的注释一致）。
                     self.state.portrait_slots = slots.map(|v| (v != 0).then_some(v));
+                    self.state.portrait_fade = true;
                     self.side_effects += 1;
                 }
                 Action::Exit { n } => {
@@ -1267,6 +1278,7 @@ impl AdvDriver {
                     // 顶替会画出一张莫名其妙的图。
                     if let Ok(bg_id) = u32::try_from(bg) {
                         self.state.scene_chg = Some(SceneChange { bg_id, x, y });
+                        self.state.block_open = None;
                     }
                     // 立绘三槽：`0` 折叠成 `None`（= 空槽），全 0 ⇒ 清空三槽。
                     //
@@ -1276,6 +1288,7 @@ impl AdvDriver {
                     // `slots` 是 VM 原样转写的 `i32`（脚本里写的可能是负数或超出 u32 的值），
                     // 负值/0 一律当空槽 —— `FACE` 段从 `001` 起，没有 0 号和负数号。
                     self.state.portrait_slots = [0, 1, 2].map(|i| u32::try_from(slots[i]).ok().filter(|v| *v != 0));
+                    self.state.portrait_fade = false;
                     // 过渡种类：留给表现层决定怎么换（黑场 600 ms / 白场 600 ms / 瞬切）。
                     self.state.transition = Some(transition);
                     // 过渡种类 1/2 会产生一段 600 ms 的淡变，**但它不阻塞脚本**：
@@ -1385,13 +1398,23 @@ impl AdvDriver {
                         return Ok(Advance::Wait { ms });
                     }
                 }
+                Action::TimeSet { time } => {
+                    if let Some(mins) = parse_time_minutes(&time) {
+                        self.state.time_minutes = Some(mins);
+                    }
+                    self.side_effects += 1;
+                }
+                Action::TimeAdd { delta } => {
+                    if let Some(d) = parse_time_minutes(&delta) {
+                        self.state.time_minutes = Some(self.state.time_minutes.unwrap_or(0) + d);
+                    }
+                    self.side_effects += 1;
+                }
                 Action::BMove { .. }
                 | Action::FontColor { .. }
                 | Action::FontSize { .. }
                 | Action::SaveLabel { .. }
                 | Action::ItemWin { .. }
-                | Action::TimeSet { .. }
-                | Action::TimeAdd { .. }
                 | Action::ParamWin
                 | Action::TimeCheck { .. }
                 | Action::Chapter { .. }
@@ -1596,6 +1619,7 @@ impl AdvDriver {
                 // 让 `advance()` 继续跑下去而不是把 `End` 当结束。
                 self.state.finished = false;
                 self.state.waiting = false;
+                self.state.block_open = self.vm.current_scene().and_then(parse_block_no);
                 println!("  [跳转] → {target}（{name}）");
             }
             Err(e) => {
@@ -1814,6 +1838,41 @@ impl AdvDriver {
         };
         gbk::decode_script_text(&bytes).0
     }
+}
+
+/// 从场景键（如 `IDS0001`）提取 `BLOCKNO` 数值。
+fn parse_block_no(scene_id: &str) -> Option<u32> {
+    let digits = scene_id
+        .strip_prefix("IDS")
+        .or_else(|| scene_id.strip_prefix("ids"))
+        .unwrap_or(scene_id);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u32>().ok()
+}
+
+/// 解析 `\TimeSet` / `\TimeAdd` 的时间字符串（如 `"12:30"`、`"+0:15"`、`"30"`）为分钟数。
+fn parse_time_minutes(raw: &str) -> Option<i32> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (sign, rest) = if let Some(r) = s.strip_prefix('-') {
+        (-1, r.trim())
+    } else if let Some(r) = s.strip_prefix('+') {
+        (1, r.trim())
+    } else {
+        (1, s)
+    };
+    let mins = if let Some((h, m)) = rest.split_once(':') {
+        let hours = h.trim().parse::<i32>().ok()?;
+        let minutes = m.trim().parse::<i32>().ok()?;
+        hours.checked_mul(60)?.checked_add(minutes)?
+    } else {
+        rest.parse::<i32>().ok()?
+    };
+    Some(sign * mins)
 }
 
 /// 把 `\Exit(n)` 的 `n` 翻成人话，**只用于调试输出**。
@@ -3791,5 +3850,33 @@ mod playability_e2e_tests {
         assert_eq!(applied, 8);
         let exported = driver.export_save_flags();
         assert_eq!(exported, record.flg);
+    }
+
+    #[test]
+    fn portrait_fade_distinguishes_face_from_scene_chg() {
+        let src = "IDS0001:{\n\\Face(0,141,0,0)\n@1(\n  台词1\n@@)\n\\SceneChg(3,530,0,0,223,0,0)\n@1(\n  台词2\n@@)\n}/";
+        let script = scn_parser::parse(src).expect("应能解析");
+        let mut d = AdvDriver::new(script);
+        d.start_first().expect("应能启动");
+        assert_eq!(d.state().block_open, Some(1));
+
+        d.advance().expect("第一句");
+        assert!(d.state().portrait_fade, "\\Face 更新立绘应开启淡入");
+        assert_eq!(d.state().portrait_slots, [Some(141), None, None]);
+
+        d.advance().expect("第二句");
+        assert!(!d.state().portrait_fade, "\\SceneChg 设置立绘不应淡入");
+        assert_eq!(d.state().portrait_slots, [Some(223), None, None]);
+        assert_eq!(d.state().block_open, None, "\\SceneChg 后应清除 block_open");
+    }
+
+    #[test]
+    fn time_set_and_add_preserve_time_minutes() {
+        let src = "IDS0001:{\n\\TimeSet(12:30)\n\\TimeAdd(0:45)\n@1(\n  台词\n@@)\n}/";
+        let script = scn_parser::parse(src).expect("应能解析");
+        let mut d = AdvDriver::new(script);
+        d.start_first().expect("应能启动");
+        d.advance().expect("推进");
+        assert_eq!(d.state().time_minutes, Some(12 * 60 + 30 + 45));
     }
 }

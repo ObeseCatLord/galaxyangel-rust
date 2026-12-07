@@ -128,9 +128,21 @@ impl BgMissing {
     /// 区分它是有意义的：`NoAsset` / `NoKey` 是数据现状，按原版语义
     /// 就该画不出背景；`NoTable` / `Decode` 是本实现的链路出了问题，
     /// 需要让人看见。
+    ///
+    /// 注：若 `bg_id == 0`，原版 `sub_424070`（`if (v8 && !v7) return 1090388481;`）
+    /// 连错误都不算；调用方可用 [`is_silent_skip`] 跳过缺失日志。
     pub fn is_expected_absence(&self) -> bool {
         matches!(self, Self::NoAsset { .. } | Self::NoKey(_))
     }
+}
+
+/// F3：`bg_id == 0` 且为预期缺失时静默跳过，不打缺失日志。
+///
+/// 原版 `sub_424070`（`GA_chs_window.c:27905`）：`if (v8 && !v7) return 1090388481;`
+/// —— 只有 `bg_id != 0` 且打不开资源时才算错；`bg_id == 0` 直接静默跳过。
+#[allow(dead_code, reason = "Step 3 Batch 2 F3 接线前预留")]
+pub fn is_silent_skip(bg_id: u32, err: &BgMissing) -> bool {
+    bg_id == 0 && err.is_expected_absence()
 }
 
 impl std::fmt::Display for BgMissing {

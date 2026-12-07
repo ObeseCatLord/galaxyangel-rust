@@ -213,11 +213,19 @@ impl Portrait {
     pub fn blit_into(&self, dst: &mut [u8], dst_w: u32, dst_h: u32) -> bool {
         let (w, h) = self.size();
         if w == 0 || h == 0 || w > dst_w || h > dst_h {
+            eprintln!(
+                "  ⚠ 立绘 blit_into 尺寸不合法或超出画布：src={w}×{h}, dst={dst_w}×{dst_h}"
+            );
             return false;
         }
         let need = (dst_w as usize) * (dst_h as usize) * 4;
         let src_need = (w as usize) * (h as usize) * 4;
         if dst.len() < need || self.surface.pixels.len() < src_need {
+            eprintln!(
+                "  ⚠ 立绘 blit_into 缓冲区不足：src_bytes={} (need {src_need}), dst_bytes={} (need {need})",
+                self.surface.pixels.len(),
+                dst.len()
+            );
             return false;
         }
         dst.fill(0);
@@ -228,6 +236,27 @@ impl Portrait {
             dst[d..d + row_bytes].copy_from_slice(&self.surface.pixels[s..s + row_bytes]);
         }
         true
+    }
+
+    /// 按需扩容画布后把立绘 blit 到左上角（D4b：不因固定 480×480 硬拒绝大尺寸 T32）。
+    #[allow(dead_code, reason = "Step 3 Batch 2 D4b 接线前预留")]
+    pub fn blit_into_resized(&self, dst: &mut Vec<u8>, dst_w: &mut u32, dst_h: &mut u32) -> bool {
+        let (w, h) = self.size();
+        if w == 0 || h == 0 {
+            eprintln!("  ⚠ 立绘 blit_into_resized 失败：空尺寸 {w}×{h}");
+            return false;
+        }
+        let new_w = (*dst_w).max(w);
+        let new_h = (*dst_h).max(h);
+        if new_w != *dst_w || new_h != *dst_h {
+            *dst_w = new_w;
+            *dst_h = new_h;
+        }
+        let need = (*dst_w as usize) * (*dst_h as usize) * 4;
+        if dst.len() < need {
+            dst.resize(need, 0);
+        }
+        self.blit_into(dst, *dst_w, *dst_h)
     }
 }
 
@@ -474,7 +503,7 @@ pub enum SlotAction {
 /// # 为什么不用「双缓冲槽位翻转」（`docs/33` §4.3 的 `this+61596`）
 ///
 /// 那是**换装时不闪烁**的优化（新旧两组对象同时存在、旧的淡出）。
-/// 本任务明确不做，而且 `rt-gfx` 没有「同时持有两组」的必要：
+/// 原版 `61596` 双缓冲在单缓冲实现里退化为贴图复用：
 /// 每槽一张固定画布 + `update_texture` 原地覆盖，画面本来就是连续的一张图，
 /// 不存在「旧图先消失再出现新图」的空档。
 #[derive(Debug, Clone)]
@@ -485,6 +514,10 @@ pub struct PortraitLayer {
     showing: [Option<u32>; SLOT_COUNT],
     /// 每槽剩余的淡入时间（ms），0 = 已完全显示
     fade_ms: [f32; SLOT_COUNT],
+    /// 每槽本轮淡入的总时长（ms）
+    fade_total_ms: [f32; SLOT_COUNT],
+    /// `observe_with_fade` 记录的下一轮加载淡入时长（ms）
+    next_fade_ms: [f32; SLOT_COUNT],
 }
 
 impl Default for PortraitLayer {
@@ -500,13 +533,26 @@ impl PortraitLayer {
             requested: [None; SLOT_COUNT],
             showing: [None; SLOT_COUNT],
             fade_ms: [0.0; SLOT_COUNT],
+            fade_total_ms: [FADE_MS; SLOT_COUNT],
+            next_fade_ms: [FADE_MS; SLOT_COUNT],
         }
     }
 
-    /// 喂进驱动这一帧给的三槽号，返回每槽该做什么。
+    /// 喂进驱动这一帧给的三槽号，返回每槽该做什么（默认换图时淡入）。
     ///
     /// `0` 与 `None` 在这里折成同一个值：两者语义都是「这一槽空着」。
     pub fn observe(&mut self, want: [Option<u32>; SLOT_COUNT]) -> [SlotAction; SLOT_COUNT] {
+        self.observe_with_fade(want, true)
+    }
+
+    /// 喂进驱动这一帧给的三槽号，并显式指定换图时是否淡入（D1）。
+    ///
+    /// `\Face` 传 `true`（`a3 != 0` ⇒ 100 ms 淡入）；`\SceneChg` 传 `false`（`a3 == 0` ⇒ 直显）。
+    pub fn observe_with_fade(
+        &mut self,
+        want: [Option<u32>; SLOT_COUNT],
+        fade_on_change: bool,
+    ) -> [SlotAction; SLOT_COUNT] {
         let mut actions = [SlotAction::Idle; SLOT_COUNT];
         for slot in 0..SLOT_COUNT {
             let target = want[slot].filter(|id| is_visible_id(*id));
@@ -518,6 +564,7 @@ impl PortraitLayer {
             // **无论后面走哪条分支，这一步都必须先做**（就是模块文档说的那个 bug）。
             self.showing[slot] = None;
             self.fade_ms[slot] = 0.0;
+            self.next_fade_ms[slot] = if fade_on_change { FADE_MS } else { 0.0 };
             actions[slot] = match target {
                 None => SlotAction::Hide,
                 Some(id) => SlotAction::Load(id),
@@ -526,16 +573,24 @@ impl PortraitLayer {
         actions
     }
 
-    /// 该槽加载（并上传）成功：从现在起画这一张，并开始淡入。
+    /// 该槽加载（并上传）成功：从现在起画这一张，并按 `observe_with_fade` 记录的时长淡入。
     ///
     /// 只由**成功**路径调用。失败时不调用，`showing` 保持 `None`，
     /// 于是这一槽是空的、上一个人的立绘不会残留。
     pub fn loaded(&mut self, slot: usize, id: u32) {
+        let fade_ms = self.next_fade_ms.get(slot).copied().unwrap_or(FADE_MS);
+        self.loaded_with_fade(slot, id, fade_ms);
+    }
+
+    /// 该槽加载（并上传）成功，并显式指定淡入时长（`0.0` = 直显不淡入）。
+    pub fn loaded_with_fade(&mut self, slot: usize, id: u32, fade_ms: f32) {
         if slot >= SLOT_COUNT {
             return;
         }
+        let fade_ms = fade_ms.max(0.0);
         self.showing[slot] = Some(id);
-        self.fade_ms[slot] = FADE_MS;
+        self.fade_ms[slot] = fade_ms;
+        self.fade_total_ms[slot] = fade_ms;
     }
 
     /// 该槽当前是否该画；`Some(id)` = 画这一张。
@@ -572,10 +627,11 @@ impl PortraitLayer {
         let Some(&left) = self.fade_ms.get(slot) else {
             return u8::MAX;
         };
-        if left <= 0.0 {
+        let total = self.fade_total_ms.get(slot).copied().unwrap_or(FADE_MS);
+        if left <= 0.0 || total <= 0.0 {
             return u8::MAX;
         }
-        let done = 1.0 - left / FADE_MS;
+        let done = 1.0 - left / total;
         (done.clamp(0.0, 1.0) * 255.0).round() as u8
     }
 
@@ -1209,6 +1265,21 @@ mod tests {
             cache.get_or_load(&assets, &t, id);
         }
         assert!(cache.len() <= CACHE_LIMIT, "缓存不应超过 {CACHE_LIMIT}");
+    }
+
+    /// D1：`loaded_with_fade(slot, id, 0.0)` 与 `observe_with_fade(..., false)` 必须当帧完全不透明。
+    #[test]
+    fn slot_loaded_with_fade_ms_zero_is_immediately_opaque() {
+        let mut layer = PortraitLayer::new();
+        assert_eq!(
+            layer.observe_with_fade([Some(221), None, None], false),
+            [SlotAction::Load(221), SlotAction::Idle, SlotAction::Idle]
+        );
+        layer.loaded(0, 221);
+        assert_eq!(layer.alpha(0), u8::MAX, "SceneChg 路径（fade_on_change=false）当帧即 255");
+
+        layer.loaded_with_fade(1, 271, 0.0);
+        assert_eq!(layer.alpha(1), u8::MAX, "loaded_with_fade(..., 0.0) 当帧即 255");
     }
 
     // ------------------------------------------------------------ 辅助

@@ -134,6 +134,14 @@
 //! （`docs/34` 已确认 exe 在 `0x4235D5` 传 `(__int64)(dt*1000.0)`），
 //! 本模块照做（[`RatSlot::advance`]），否则 60 fps 下的速度会随帧率漂。
 //!
+//! # 已知缺口：`0x429F4C..0x429F80` 帧表注册段未实现
+//!
+//! `sub_429F20` 在 `0x429F4C..0x429F80`（`GA_chs_window.c:32035–32041`）会查询
+//! `.rat` 管理器并调用 `sub_42A360`（检查空槽）与 `sub_42B210(this, 1)`，
+//! 往帧表写 `4` 或 `0`（决定是否参与本帧 `GOBJ_EFFECT` 混合档）。
+//! 该段（含 `sub_42A360`/`sub_42B210`）尚未逆向，当前不跑 `SetEffect`，
+//! 留作后续补全 R2/R3 淡出效果时的对照入口。
+//!
 //! # 与 VM 的边界
 //!
 //! 本模块**不依赖 `rt-vm` 的 `Action` 变体**：它有自己的 [`Command`] 枚举和
@@ -876,6 +884,15 @@ impl RatLayer {
         self.anim_flag
     }
 
+    /// 是否有阻塞脚本推进的 `.rat` 动画正在等待到点（`anim_flag != 0`）。
+    ///
+    /// 对应原版 `sub_429F20`/`sub_42A140` 调 `sub_423FF0(this, 18)` 阻塞脚本、
+    /// `sub_42A250` 到点时调 `sub_423FD0(this)` 解除等待的闸门。
+    #[allow(dead_code, reason = "Step 3 Batch 2 R2 接线前预留")]
+    pub(super) fn waiting(&self) -> bool {
+        self.anim_flag != 0
+    }
+
     /// 执行一条指令。
     ///
     /// 槽号越界时**静默返回** —— 原版 `sub_429F20`/`sub_42A140`/`sub_42A1E0`
@@ -904,17 +921,13 @@ impl RatLayer {
     /// 4. **开新对象**：`OpenGObj`。失败时若 `ceiling != 0` 则立刻
     ///    `sub_423FD0`（放行脚本）并把 ceiling 清 0 —— 机器码 `0x429Fxx` 尾段就是这样，
     ///    否则脚本会**永远等一个打不开的资源**。
-    pub fn show(
-        &mut self,
-        slot: u8,
-        animate: bool,
-        rat_id: u16,
-        assets: Option<&Assets>,
-        renderer: &mut Renderer,
-    ) {
+    /// `\RatShow` 的无 GPU 状态准备（`0x429F42` + `0x429F4C..0x429F80` 标志部分）。
+    ///
+    /// 单独拆出以便无窗口单元测试能直接验证 `counter` 归零与 `ceiling`/`anim_flag` 写入。
+    fn begin_show(&mut self, slot: u8, animate: bool) -> Option<usize> {
         let idx = usize::from(slot);
         if idx >= SLOT_COUNT {
-            return; // 原版：>= 0x10 直接返回错误码，不做事
+            return None; // 原版：>= 0x10 直接返回错误码，不做事
         }
 
         // ---- ① 标志位（机器码 0x429F4C..0x429F80）----
@@ -925,6 +938,23 @@ impl RatLayer {
             self.anim_flag = ANIM_FLAG_OFF;
             self.slots[idx].ceiling = 0;
         }
+        // R1 (`0x429F42` / `GA_chs_window.c:32042`)：无论是否复用旧图，counter 均清零。
+        self.slots[idx].counter = 0;
+        self.slots[idx].clearing = false;
+        Some(idx)
+    }
+
+    pub fn show(
+        &mut self,
+        slot: u8,
+        animate: bool,
+        rat_id: u16,
+        assets: Option<&Assets>,
+        renderer: &mut Renderer,
+    ) {
+        let Some(idx) = self.begin_show(slot, animate) else {
+            return;
+        };
 
         // ---- ② 关掉该槽旧对象 ----
         //
@@ -1121,6 +1151,8 @@ impl RatLayer {
             // （它不是「放行脚本」——放行是 sub_423FD0）。所以只记在注释里，不实现。
         } else {
             self.slots[idx].ceiling = 0;
+            // R4：与 fade 分支对齐，由 tick() 在 counter 到达 3 时丢弃 scene。
+            self.slots[idx].clearing = true;
             // 机器码明确：这一支**不**修改 0xF264
         }
 
@@ -1129,15 +1161,8 @@ impl RatLayer {
         // 伪 C 与机器码在此一致 —— 早期文档曾误称「伪 C 写反了」，已撤回（`docs/60` H1）。
         //
         // ⚠ `effect == 2` 的具体含义**未确认**（`CGMan::SetEffect` 未逆，
-        // `docs/48d` §11 #10）。本渲染器没有对应能力，所以：
-        // * `fade == true`：靠 counter 从 2 爬到 3 的这 1 tick 让画面**其实不变**
-        //   —— 我们不伪造淡出效果，见下面 `tick` 里的注释；
-        // * `fade == false`：立刻丢弃 scene（等价于 `SetEffect` 直接收掉）。
-        if !fade {
-            self.slots[idx].scene = None;
-            self.slots[idx].rat_id = 0;
-            self.slots[idx].clearing = false;
-        }
+        // `docs/48d` §11 #10）。本渲染器没有对应能力，所以统一在下一 tick
+        // `counter` 爬到 3 时丢弃 scene（保留 1 tick 延迟，不伪造淡出效果）。
     }
 
     /// `\RatWait(槽, N)` —— `sub_42A1E0`。
@@ -1210,13 +1235,20 @@ impl RatLayer {
             // 只有**已加载**的槽才推进。原版 `sub_42A250` 是按 GObj 指针找槽
             // （`for (i = this+61800; *i != a2; i += 4)`），没对象的槽根本不进循环。
             let Some(scene) = slot.scene.as_mut() else {
+                if slot.clearing {
+                    slot.counter = slot.counter.wrapping_add(1);
+                    if slot.counter == COUNTER_CLEAR_RAT {
+                        slot.clearing = false;
+                        slot.rat_id = 0;
+                    }
+                }
                 continue;
             };
             scene.advance(delta_ms);
 
             // ---- counter++ + 到点判定（0x42A27F..0x42A2C1）----
             //
-            // ⚠ **只在 anim_flag 非 0 时才 ++**。
+            // ⚠ **只在 anim_flag 非 0 或正在 clearing 时才 ++**。
             //
             // 这里与机器码有一处**刻意的差异**，必须说清：机器码是无条件
             // `inc dl`（先 ++ 再看 flag），所以 counter 会一直涨。
@@ -1224,8 +1256,8 @@ impl RatLayer {
             // 而前者的门控是 `test cl,cl / je`（flag 为 0 就跳过整个判定）。
             // 我们若照抄无条件 ++，counter 会在 flag=0 期间涨过 3 并**永久卡住**
             // 在 u8 溢出边界，导致随后 `\RatClear(fade)` 设的 counter=2→3 失去意义。
-            // 所以实现成「flag 非 0 才推进」，语义等价且不引入那个隐患。
-            // 这是**已知偏离**，不是等价；若将来移植原版完整状态机需要回来对齐。
+            // （注：R1 已让 `show()` 归零 counter，但保留此门控作为双重保险；
+            // `!fade` 的 `\RatClear` 靠 `slot.clearing` 推进 2→3，不改 `anim_flag`。）
             if self.anim_flag != 0 {
                 slot.counter = slot.counter.wrapping_add(1);
                 if slot.ceiling <= u32::from(slot.counter) {
@@ -1233,7 +1265,7 @@ impl RatLayer {
                     slot.ceiling = 0;
                     self.anim_flag = ANIM_FLAG_OFF;
                     advanced = true;
-                    // 若是 `\RatClear(_,1)` 打上的淡出标记：到点就把这一层丢掉。
+                    // 若是 `\RatClear` 打上的清除标记：到点就把这一层丢掉。
                     // （原版靠 `SetEffect` 收掉；我们没有那个效果，见上面的说明。）
                     if slot.clearing {
                         slot.clearing = false;
@@ -1241,6 +1273,14 @@ impl RatLayer {
                         slot.rat_id = 0;
                         continue;
                     }
+                }
+            } else if slot.clearing {
+                slot.counter = slot.counter.wrapping_add(1);
+                if slot.counter == COUNTER_CLEAR_RAT {
+                    slot.clearing = false;
+                    slot.scene = None;
+                    slot.rat_id = 0;
+                    continue;
                 }
             }
             // 跳表唯一非空的 case 3：清 RAT 号（`0x42A2D7`）
@@ -2094,16 +2134,44 @@ mod tests {
         })
     }
 
-    /// 非淡出的 `\RatClear(槽,0)` 立刻丢内容，不需要等 tick。
+    /// 非淡出的 `\RatClear(槽,0)` 置 `ceiling=0` 并等 `tick()` 在 `counter==3` 时丢内容。
     #[test]
-    fn clear_without_fade_drops_scene_immediately_regression() {
+    fn clear_without_fade_drops_scene_on_counter_three() {
         let mut layer = RatLayer::new();
         layer.slots[5].clearing = false;
         layer.slots[5].rat_id = 9;
         layer.clear(5, false);
+        assert_eq!(layer.counter(5), 2);
+        assert_eq!(layer.ceiling(5), 0);
+        assert!(layer.slots[5].clearing, "应打上清除标记由 tick 到点丢弃");
+        assert!(!layer.waiting(), "fade=false 不应置 anim_flag");
+
+        assert!(!layer.tick(16), "fade=false 不触发脚本放行");
+        assert_eq!(layer.counter(5), 3);
         assert!(layer.slots[5].scene.is_none());
-        assert_eq!(layer.slots[5].rat_id, 0, "rat_id 要清");
-        assert!(!layer.slots[5].clearing, "不该打淡出标记");
+        assert_eq!(layer.slots[5].rat_id, 0, "counter==3 时 rat_id 要清");
+        assert!(!layer.slots[5].clearing, "到点后清除标记必须清掉");
+    }
+
+    /// R1：`clear(s, true)` 后再 `show(s, true, id)` 必须把 `counter` 重置为 0。
+    #[test]
+    fn rat_show_resets_counter_after_fade_clear() {
+        let mut layer = RatLayer::new();
+        layer.clear(1, true);
+        assert_eq!(layer.counter(1), 2);
+        assert!(layer.waiting());
+
+        layer.begin_show(1, true);
+        assert_eq!(layer.counter(1), 0, "show() 必须将 counter 清零");
+        assert_eq!(layer.ceiling(1), 1);
+        assert!(!layer.slots[1].clearing);
+
+        // 非动画分支也必须清零 counter
+        layer.clear(1, true);
+        assert_eq!(layer.counter(1), 2);
+        layer.begin_show(1, false);
+        assert_eq!(layer.counter(1), 0);
+        assert!(!layer.waiting());
     }
 
     /// **两个空档确实是空的** —— 钉住「实测 0 条，不是漏实现」这件事。

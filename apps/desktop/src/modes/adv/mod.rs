@@ -671,8 +671,14 @@ pub(crate) fn windowed_adv(script: Option<&str>, mode: GameMode) -> ExitCode {
             let rat_layer = {
                 let layer = match assets.as_ref() {
                     Some(a) => rat_layer::RatLayer::with_assets(a),
-                    None => rat_layer::RatLayer::new(),
+                    None => {
+                        eprintln!("  ⚠ 未能打开资源容器，ADV_RAT 表缺失，.rat 叠加层降级为空（RatLayer::new）");
+                        rat_layer::RatLayer::new()
+                    }
                 };
+                if !layer.has_table() {
+                    eprintln!("  ⚠ .rat 叠加层：ADV_RAT 表不可用，\\RatShow 全部跳过");
+                }
                 println!(
                     "  .rat 叠加层：ADV_RAT 表 {} 条（{}）",
                     layer.table_len(),
@@ -1184,6 +1190,8 @@ struct AdvScene {
     ///
     /// 语义是「有没有可复用的贴图」，**不是**「现在该不该画」。
     face_tex: Option<rt_gfx::TextureId>,
+    /// 小头像在屏幕上的位置（优先 T32 头内 `pos`，缺失时退回 `FACE_WIN` 内居中）。
+    face_pos: Option<(f32, f32)>,
     /// 显示状态机：请求谁 / 实际画谁。
     ///
     /// 之所以单独一个类型而不是两个 `Option` 字段摆在这里：那段逻辑
@@ -1646,6 +1654,7 @@ impl AdvScene {
             face_table,
             faces: face::MinifaceCache::new(),
             face_tex: None,
+            face_pos: None,
             face_layer: face::FaceLayer::new(),
             place_table,
             place_tex: None,
@@ -1921,6 +1930,7 @@ impl AdvScene {
         // 与立绘淡入/`.rat` 同理放 `tick` 而不是 `sprites()`：`sprites()` 会被
         // 输入事件额外调用一次（`on_input` 也调它），在那边推进会因为
         // "按一次键"而加速时间轴。
+        self.effects.set_time_scale_clamp(self.skip_held || self.runtime_config.skip_transitions);
         self.effects.tick(dt * 1000.0);
 
         // Ctrl 快进按住时无条件解除 `\Wait` 与阻塞性过渡（`0x41F5E0` / `0x424C5x`）。
@@ -2981,6 +2991,7 @@ impl AdvScene {
         // **必须在 `push_background` 之前**：`\gCut` 会改"名条该不该显示"，
         // 而 `push_place` 在很后面读它；`\gFade` 的遮罩要压在**所有**东西
         // 之上（最后 push），但它的状态在这里就更新好。
+        self.effects.set_time_scale_clamp(self.skip_held || self.runtime_config.skip_transitions);
         for cmd in self.driver.drain_effects() {
             self.effects.apply(cmd);
         }
@@ -3428,6 +3439,7 @@ impl AdvScene {
                     );
                     self.bg_tex = Some(tex);
                 }
+                Err(e) if bg::is_silent_skip(sc.bg_id, &e) => {}
                 // 「表里有、容器里没有」（`docs/33` §1.3 那 14 个悬空条目，
                 // 含 000）是**数据现状**，安静降级：不画背景，这一屏照旧出字。
                 Err(e) if e.is_expected_absence() => {
@@ -3440,6 +3452,14 @@ impl AdvScene {
             }
         }
 
+        self.emit_background_sprite(sprites, shake);
+    }
+
+    /// 发出背景绘制指令（受 `\gCut` 叠加层可见性控制：`sub_427000`）。
+    fn emit_background_sprite(&self, sprites: &mut Vec<SpriteDraw>, shake: (i32, i32)) {
+        if !self.effects.adv_overlay_visible() {
+            return;
+        }
         // 有贴图就画，位置取 `\SceneChg` 的 arg3/arg4
         if let Some(tex) = self.bg_tex {
             let (x, y) = match self.bg_shown {
@@ -3501,7 +3521,10 @@ impl AdvScene {
         // `0` 的折叠在 `observe` 里做（`AdvState::portrait_slots` 在驱动层
         // 已经把 `0` 折成 `None`，这里再折一次是无害的幂等操作 ——
         // 「0 = 空槽」这条语义的**唯一实现**在 `portrait::is_visible_id`）。
-        let actions = self.portrait_layer.observe(self.driver.state().portrait_slots);
+        let state = self.driver.state();
+        let actions = self
+            .portrait_layer
+            .observe_with_fade(state.portrait_slots, state.portrait_fade);
         for (slot, action) in actions.iter().enumerate() {
             match *action {
                 // 请求没变：沿用上一帧的贴图
@@ -3516,6 +3539,14 @@ impl AdvScene {
             }
         }
 
+        self.emit_portrait_sprites(sprites, shake);
+    }
+
+    /// 发出立绘三槽绘制指令（受 `\gCut` 叠加层可见性控制：`sub_427000`）。
+    fn emit_portrait_sprites(&self, sprites: &mut Vec<SpriteDraw>, shake: (i32, i32)) {
+        if !self.effects.adv_overlay_visible() {
+            return;
+        }
         // 2) 按 priority 顺序 push 实际画得出的槽。
         //
         // `drawables()` 已经按 priority `{3,1,5}` 升序排好（槽1 → 槽0 → 槽2），
@@ -3561,27 +3592,22 @@ impl AdvScene {
         let loaded = self.portraits.get_or_load(assets, table, face_id).clone();
         match loaded {
             Ok(img) => {
-                // blit 到固定画布左上角：`update_texture` 因此永远尺寸匹配。
-                //
-                // 先复用已有贴图，再考虑新建：`rt-gfx` 没有回收 API，
-                // 每槽一生只该 `upload` 一次（3 张 × 900 KB 已计入常驻）。
-                let mut canvas = vec![0u8; (portrait::CANVAS_WIDTH * portrait::CANVAS_HEIGHT * 4) as usize];
-                if !img.blit_into(&mut canvas, portrait::CANVAS_WIDTH, portrait::CANVAS_HEIGHT) {
-                    // 放不下（实测最大 475×480 ≤ 480×480，理论上不该发生）。
-                    // 不画错位的图。
+                // blit 到画布左上角（D4b：支持按需扩容，不因固定 480×480 硬拒绝大尺寸立绘）。
+                let mut canvas_w = portrait::CANVAS_WIDTH;
+                let mut canvas_h = portrait::CANVAS_HEIGHT;
+                let mut canvas = vec![0u8; (canvas_w * canvas_h * 4) as usize];
+                if !img.blit_into_resized(&mut canvas, &mut canvas_w, &mut canvas_h) {
                     eprintln!(
-                        "  立绘 FACE {face_id:03}：{}×{} 装不进 {}×{} 画布 → 不画",
+                        "  立绘 FACE {face_id:03}：{}×{} blit_into_resized 失败 → 不画",
                         img.surface.width,
                         img.surface.height,
-                        portrait::CANVAS_WIDTH,
-                        portrait::CANVAS_HEIGHT
                     );
                     return;
                 }
 
                 let surf = fmt_image::Surface {
-                    width: portrait::CANVAS_WIDTH,
-                    height: portrait::CANVAS_HEIGHT,
+                    width: canvas_w,
+                    height: canvas_h,
                     pixels: canvas,
                 };
                 // 立绘是直通 alpha（T32，alpha 是独立第 4 字节，见 portrait.rs 模块文档），
@@ -3859,10 +3885,13 @@ impl AdvScene {
             return;
         };
         let Some(tex) = self.face_tex else { return };
-        let size = renderer
-            .texture_size(tex)
-            .unwrap_or((face::MINIFACE_WIDTH, face::MINIFACE_HEIGHT));
-        if let Some((x, y)) = face::draw_position(size) {
+        let pos = self.face_pos.or_else(|| {
+            let size = renderer
+                .texture_size(tex)
+                .unwrap_or((face::MINIFACE_WIDTH, face::MINIFACE_HEIGHT));
+            face::draw_position(size)
+        });
+        if let Some((x, y)) = pos {
             sprites.push(SpriteDraw::new(tex, x, y));
         }
     }
@@ -3874,10 +3903,8 @@ impl AdvScene {
     /// - `Keep`（命中 `PLACE_NO_CHANGE`）→ **原版是 `CopyGObj` 复制旧对象**，
     ///   也就是「这次不换名条」。所以这里什么都不做：`place_tex` 和
     ///   `place_pos` 保持原值，画面继续显示上一条。
-    /// - `NoKey` / `NoAsset` → 原版这时 `OpenGObj` 就失败，名条不换（可能
-    ///   还是旧的那条，也可能没有）。我们取「清空不画」——这是**取舍**，
-    ///   见 `place.rs` 模块文档的未确认项；好处是状态明确、不会挂着一条
-    ///   与当前场景无关的旧名条。
+    /// - `NoKey` / `NoAsset` → 原版这时 `OpenGObj` 失败，并把 `this+61576`
+    ///   无条件赋为 `0`（没有名条，不保留旧名条）。我们「清空不画」与原版一致。
     /// - `NoTable` / 解码失败 → 链路问题，要让人看见（`eprintln`），但不打断游戏。
     ///
     /// # 为什么按 `bg_id` 判变化而不是整个 `SceneChange`
@@ -3886,7 +3913,8 @@ impl AdvScene {
     /// 只跟 BG 号走。背景本身同一张图换坐标也是合法 `\SceneChg`，但那时
     /// 名条不该重取 —— 两者判据本来就不同。
     fn push_place(&mut self, sprites: &mut Vec<SpriteDraw>, renderer: &mut Renderer) {
-        let bg_id = self.driver.state().scene_chg.map(|sc| sc.bg_id);
+        let state = self.driver.state();
+        let bg_id = state.scene_chg.map(|sc| sc.bg_id).or(state.block_open);
         if bg_id != self.place_shown {
             self.place_shown = bg_id;
             let Some(bg_id) = bg_id else { return };
@@ -3941,23 +3969,20 @@ impl AdvScene {
             }
         }
 
+        self.emit_place_sprite(sprites);
+    }
+
+    /// 发出名条绘制指令（受 `\gCut` 与 `ui_visible` 双重控制：`sub_427000` / `sub_427480`）。
+    fn emit_place_sprite(&self, sprites: &mut Vec<SpriteDraw>) {
         if let (Some(tex), Some((x, y))) = (self.place_tex, self.place_pos) {
             // `\gCut` 控的是**名条显不显示**（`adv+61772`，见
             // `crates/rt-vm/src/action.rs` 里 `Action::GCut` 的文档）。
             //
-            // 原版这个档位作用在 `adv+61572/61576` **两个对象**上：
-            // `PLACE_WIN` 底框 + 名条本体（`sub_427480` 里
-            // `if (v22 == 1) v12 = a2; else v12 = 0;` 同时控这两个）。
-            // 我们这边底框属于 `ui_layout` 的 UI 层、名条是这张独立贴图，
-            // 所以这里只能控名条 —— 底框会留着。
-            //
-            // ⚠ **已知差异**：原版 `\gCut(2)` 会把 `PLACE_WIN` 的**空框**
-            // 也一起隐藏，我们只隐藏框里的图。要完全一致得让 `layout`
-            // 支持按名隐藏 `PLACE_WIN`（`ui_layout` 在别的任务写作用域里）。
-            //
+            // 原版在 `sub_427000` / `sub_427480` 中同时检查 `adv+61772`（`\gCut`）
+            // 与 `adv+61768`（`ui_visible`）：任意一个为 0 都隐藏名条。
             // 贴图仍然保留（`place_tex` 不移除）：`\gCut(1)` 要能立刻显示回来，
             // 而重新加载要解压 + 上传一次。
-            if self.effects.place_visible() {
+            if self.effects.adv_overlay_visible() && self.ui_visible {
                 sprites.push(SpriteDraw::new(tex, x, y));
             }
         }
@@ -4071,10 +4096,8 @@ impl AdvScene {
         let loaded = self.faces.get_or_load(assets, table, face_id).clone();
         match loaded {
             Ok(img) => {
-                // 位置按**真实解码尺寸**在 FACE_WIN 内居中算（102×120 → (+3,+2)），
-                // 不用 T32 头里的 pos：那个字段只用来做交叉验证（见 face.rs），
-                // 万一有坏头，按它画会跑到框外面去。
-                let Some((x, y)) = face::draw_position((img.surface.width, img.surface.height))
+                // F1：优先使用 T32 头内 `pos`，缺失时回退到 FACE_WIN 内居中计算。
+                let Some((x, y)) = img.resolved_position()
                 else {
                     // FACE_WIN 不在 EXPECTED_RECTS 里 ⇒ 没有可信的框位置。
                     // 不画，也不要按 (0,0) 画到左上角去。
@@ -4108,6 +4131,7 @@ impl AdvScene {
                     }
                 );
                 self.face_tex = Some(tex);
+                self.face_pos = Some((x, y));
                 // 只有走到这里才算「框里真的有一张与请求匹配的图」
                 self.face_layer.loaded(face_id);
             }
@@ -4187,8 +4211,14 @@ impl AdvSession {
 
         let rat_layer = match assets.as_ref() {
             Some(a) => rat_layer::RatLayer::with_assets(a),
-            None => rat_layer::RatLayer::new(),
+            None => {
+                eprintln!("  ⚠ 未能打开资源容器，ADV_RAT 表缺失，.rat 叠加层降级为空（RatLayer::new）");
+                rat_layer::RatLayer::new()
+            }
         };
+        if !rat_layer.has_table() {
+            eprintln!("  ⚠ .rat 叠加层：ADV_RAT 表不可用，\\RatShow 全部跳过");
+        }
         let buttons = assets
             .as_ref()
             .and_then(|a| ui_buttons::ButtonSet::load_default(a).ok());
@@ -6072,5 +6102,48 @@ mod tests {
             scene.button_states(vis).get(ui_buttons::Group::A, ui_buttons::Icon::Auto),
             ui_buttons::State::Normal
         );
+    }
+
+    #[test]
+    fn cut_mode_zero_hides_bg_and_portrait() {
+        let mut scene = make_scene("IDS0001:{\n@1(\nPage 1\n@@)\n}/");
+        scene.bg_tex = Some(rt_gfx::TextureId(1));
+        scene.portrait_tex[1] = Some(rt_gfx::TextureId(2));
+        scene.portrait_pos[1] = Some((100.0, 50.0));
+        scene.portrait_layer.loaded_with_fade(1, 221, 0.0);
+        scene.place_tex = Some(rt_gfx::TextureId(3));
+        scene.place_pos = Some((12.0, 5.0));
+
+        // 默认 cut_mode == 1：背景、立绘、名条均可见
+        let mut sprites = Vec::new();
+        scene.emit_background_sprite(&mut sprites, (0, 0));
+        scene.emit_portrait_sprites(&mut sprites, (0, 0));
+        scene.emit_place_sprite(&mut sprites);
+        assert_eq!(sprites.len(), 3);
+
+        // \gCut(0)：隐藏背景、立绘与名条叠加层
+        scene.effects.apply(effects::Command::Cut { mode: 0 });
+        sprites.clear();
+        scene.emit_background_sprite(&mut sprites, (0, 0));
+        scene.emit_portrait_sprites(&mut sprites, (0, 0));
+        scene.emit_place_sprite(&mut sprites);
+        assert!(sprites.is_empty(), "\\gCut(0) 必须隐藏背景、立绘与名条");
+
+        // \gCut(2)：同样隐藏
+        scene.effects.apply(effects::Command::Cut { mode: 2 });
+        sprites.clear();
+        scene.emit_background_sprite(&mut sprites, (0, 0));
+        scene.emit_portrait_sprites(&mut sprites, (0, 0));
+        scene.emit_place_sprite(&mut sprites);
+        assert!(sprites.is_empty(), "\\gCut(2) 必须隐藏背景、立绘与名条");
+
+        // \gCut(1) 恢复可见；ui_visible == false 时仅名条隐藏
+        scene.effects.apply(effects::Command::Cut { mode: 1 });
+        scene.ui_visible = false;
+        sprites.clear();
+        scene.emit_background_sprite(&mut sprites, (0, 0));
+        scene.emit_portrait_sprites(&mut sprites, (0, 0));
+        scene.emit_place_sprite(&mut sprites);
+        assert_eq!(sprites.len(), 2, "ui_visible=false 时背景与立绘仍可见、名条隐藏");
     }
 }

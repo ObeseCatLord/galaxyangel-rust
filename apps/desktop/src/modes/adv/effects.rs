@@ -8,7 +8,7 @@
 //!
 //! * 每个效果的推进都是**纯函数** `tick(dt)` → 状态变化，能单元测试；
 //! * `mod.rs` 只在 `sprites()` 里问三句话：遮罩是什么颜色/多不透明、
-//!   抖动偏移是多少、名条该不该显示。
+//!   抖动偏移是多少、名条与叠加层该不该显示。
 //!
 //! # 与原版的对应
 //!
@@ -16,7 +16,7 @@
 //! |---|---|
 //! | 全屏矩形对象 `adv+61780`（`sub_429C40` / `sub_429660` 各建一次） | [`Effects::overlay`] |
 //! | `adv+61776` 颜色（只有淡出时查表写） | [`Effects::fade_color`] |
-//! | `adv+61772` 名条档位（`sub_429930` 写） | [`Effects::place_visible`] |
+//! | `adv+61772` 叠加层/名条档位（`sub_429930` 写） | [`Effects::place_visible`] / [`Effects::adv_overlay_visible`] |
 //! | `adv+61748/61752` 振幅、`adv+61764` 周期 | [`Shake`] |
 //! | 定时器回调 `sub_429880` / `sub_4294E0` | [`Effects::tick`] |
 //!
@@ -84,10 +84,10 @@ pub enum Command {
         /// 时长（毫秒）。
         ms: u32,
     },
-    /// `\gCut(档位)`：名条显隐。**不阻塞**。
+    /// `\gCut(档位)`：画面叠加层与名条显隐（`sub_427480` + `sub_427000`）。**不阻塞**。
     ///
-    /// `1` = 显示，其余（`0` / `2` / …）= 隐藏。原版没有过渡
-    /// （`sub_427480` 只调 `Show`，不调 `SetEffect`）。
+    /// `1` = 显示，其余（`0` / `2` / …）= 隐藏。原版 `sub_427480` 只调 `Show`，
+    /// `sub_427000` 同时控制两个叠加层 GObj（`adv+61572/61576`）的显隐。
     Cut { mode: i32 },
     /// `\gFlash(颜色, 次数, arg2)`：闪屏。**不阻塞**。
     Flash {
@@ -143,8 +143,10 @@ enum Overlay {
         color: usize,
         /// 总闪烁次数（`adv+536`）。
         count: i32,
-        /// 已走完的 50 ms 半拍数（原版 `adv+61792`，从 0 开始累加）。
+        /// 已走完的半拍数（原版 `adv+61792`，从 0 开始累加）。
         half_ticks: i32,
+        /// 每个半拍的时长（毫秒；通常 50 ms，`time_scale_clamp` 时为 1 ms）。
+        half_ms: f32,
         /// 当前半拍已播（毫秒）。
         elapsed: f32,
     },
@@ -195,6 +197,8 @@ pub struct Effects {
     /// 而我们没有那份实现。抖动是纯视觉噪声，逐帧数值不同不影响观感，
     /// 所以不为此去复刻 MSVC 的 `rand()`；如实标在这里而不是假装一致。
     rng: u32,
+    /// `sub_427AA0` 时长钳制（Ctrl 快进或关闭动画时，非零淡变/闪屏时长折为 1 ms）。
+    time_scale_clamp: bool,
 }
 
 impl Default for Effects {
@@ -218,7 +222,14 @@ impl Effects {
             cut_mode: 1,
             shake: None,
             rng: seed | 1,
+            time_scale_clamp: false,
         }
+    }
+
+    /// 设置 `sub_427AA0` 时长钳制（`true` 时所有非零淡变与闪屏半拍时长折为 1 ms）。
+    #[allow(dead_code, reason = "Step 3 Batch 2 D6 接线前预留")]
+    pub(super) fn set_time_scale_clamp(&mut self, clamp: bool) {
+        self.time_scale_clamp = clamp;
     }
 
     /// 推进一步效果指令。
@@ -234,9 +245,13 @@ impl Effects {
                     self.fade_color = color;
                 }
                 let idx = color_index(self.fade_color);
-                // `sub_429C40` 开头 `if (!a3) a3 = 1` —— 时长 0 被抬到 1 ms。
-                // 不抬的话淡出会"瞬间全黑又瞬间消失"，与原文不符。
-                let total = ms.max(1) as f32;
+                // `sub_429C40` 开头 `if (!a3) a3 = 1` —— 时长 0 被抬到 1 ms；
+                // `sub_427AA0` 在 `time_scale_clamp` 时也把时长钳到 1 ms。
+                let total = if self.time_scale_clamp {
+                    1.0
+                } else {
+                    ms.max(1) as f32
+                };
                 self.overlay = Some(Overlay::Fade {
                     color: idx,
                     from: if fade_in { 255.0 } else { 0.0 },
@@ -251,15 +266,19 @@ impl Effects {
                 self.cut_mode = mode;
             }
             Command::Flash { color, count, .. } => {
-                // 次数 <= 0 时原版仍会建对象并 `SetEffect(1,50)` 一次
-                // （`sub_429660` 无条件做开头那一步），回调里 `v4>>1 < 0` 立即
-                // 不成立 ⇒ 只闪"半下"就关掉。这里按"至少一次淡出"实现，
-                // 与那条无条件 `SetEffect` 对齐。
-                let count = count.max(1);
+                // D8：原版 `sub_429880` 判断 `(v4 >> 1) < count`；
+                // `count <= 0` 时 `count.max(0)` 让第 1 个半拍结束即关闭遮罩。
+                let count = count.max(0);
+                let half_ms = if self.time_scale_clamp {
+                    1.0
+                } else {
+                    FLASH_HALF_MS
+                };
                 self.overlay = Some(Overlay::Flash {
                     color: color_index(color),
                     count,
                     half_ticks: 0,
+                    half_ms,
                     elapsed: 0.0,
                 });
             }
@@ -299,11 +318,16 @@ impl Effects {
                 // （`sub_427AA0(600)`），不是猜的；但"关动画/Ctrl 时缩到 1 ms"
                 // 的钳制（`sub_427AA0` 的另外两个分支）这里没做 ——
                 // 那需要读配置与按键状态，属于表现层的后续工作。
+                let total = if self.time_scale_clamp {
+                    1.0
+                } else {
+                    SCENE_FADE_MS
+                };
                 self.overlay = Some(Overlay::Fade {
                     color: color_index(color),
                     from: 255.0,
                     to: 0.0,
-                    total: SCENE_FADE_MS,
+                    total,
                     elapsed: 0.0,
                 });
             }
@@ -365,17 +389,16 @@ impl Effects {
                     color,
                     count,
                     half_ticks,
+                    half_ms,
                     elapsed,
                 } => {
                     let mut elapsed = elapsed + dt_ms;
                     let mut half_ticks = half_ticks;
                     let mut alive = true;
-                    // 每半拍 50 ms（`sub_429660` / `sub_429880` 的 `SetEffect(…,50,…)`）。
-                    //
-                    // `while` 而不是 `if`：掉帧时一帧可能跨过多个半拍，
-                    // 原版的定时器消息会补发，单次 `if` 会让闪烁"变慢"。
-                    while elapsed >= FLASH_HALF_MS {
-                        elapsed -= FLASH_HALF_MS;
+                    // 每半拍 50 ms（`sub_429660` / `sub_429880` 的 `SetEffect(…,50,…)`），
+                    // 若开启 `time_scale_clamp` 则为 1 ms。
+                    while elapsed >= half_ms {
+                        elapsed -= half_ms;
                         half_ticks += 1;
                         // 回调 `sub_429880`：`if ((*adv+61792 >> 1) < count)` 才继续。
                         // 即每个"整闪"占 2 个半拍，共 `2 * count` 个半拍。
@@ -388,6 +411,7 @@ impl Effects {
                         color,
                         count,
                         half_ticks,
+                        half_ms,
                         elapsed,
                     })
                 }
@@ -454,21 +478,21 @@ impl Effects {
             }
             Overlay::Flash {
                 color,
-                count,
                 half_ticks,
+                half_ms,
                 elapsed,
+                ..
             } => {
                 // 当前半拍内的相位。`half_ticks` 为偶数 → 这一段是"淡出"
                 // （`(v4 & 1) + 1`，`v4` 从 1 起算，所以 tick 1 = 淡入 2、
                 // tick 2 = 淡出 1；这里按"第 0 个半拍是淡出"对齐
                 // `sub_429660` 开头那次无条件的 `SetEffect(obj, 1, 50)`）。
-                let phase = (elapsed / FLASH_HALF_MS).clamp(0.0, 1.0);
+                let phase = (elapsed / half_ms).clamp(0.0, 1.0);
                 let a = if half_ticks % 2 == 0 {
                     phase * 255.0
                 } else {
                     (1.0 - phase) * 255.0
                 };
-                let _ = count;
                 Some((COLOR_TABLE[*color], a.round().clamp(0.0, 255.0) as u8, *color))
             }
         }
@@ -513,6 +537,12 @@ impl Effects {
     /// 用途不同，但**代码里没有任何区别** —— 所以这里仍按「非 1 即隐藏」判，
     /// 不为 `2` 编一个没人验证过的额外行为。
     pub fn place_visible(&self) -> bool {
+        self.cut_mode == 1
+    }
+
+    /// 画面叠加层（背景/立绘/PLACE 叠加层）是否可见（`\gCut(1)` 为真，其余隐藏）。
+    #[allow(dead_code, reason = "Step 3 Batch 2 F1 接线前预留")]
+    pub(super) fn adv_overlay_visible(&self) -> bool {
         self.cut_mode == 1
     }
 
@@ -928,5 +958,49 @@ mod tests {
         fx.tick(-16.0);
         fx.tick(f32::NAN);
         assert_eq!(fx.overlay().map(|(_, a, _)| a), Some(0), "非法 dt 不该推进时间");
+    }
+
+    /// D6：`set_time_scale_clamp(true)` 把非零淡变与闪屏时长钳制为 1 ms。
+    #[test]
+    fn time_scale_clamp_forces_1ms() {
+        let mut fx = Effects::new();
+        fx.set_time_scale_clamp(true);
+        fx.apply(Command::Fade {
+            fade_in: true,
+            color: 0,
+            ms: 600,
+        });
+        assert!(fx.fade_running());
+        fx.tick(1.0);
+        assert!(!fx.fade_running(), "钳制到 1 ms 后，1 ms 即结束");
+        assert_eq!(fx.overlay(), None);
+
+        fx.apply(Command::SceneFade { color: 1 });
+        assert!(fx.overlay().is_some());
+        fx.tick(1.0);
+        assert_eq!(fx.overlay(), None, "SceneFade 钳制后 1 ms 即结束");
+
+        fx.apply(Command::Flash {
+            color: 1,
+            count: 1,
+            arg2: None,
+        });
+        assert!(fx.overlay().is_some());
+        fx.tick(2.0);
+        assert_eq!(fx.overlay(), None, "Flash 钳制后 2 个 1 ms 半拍即结束");
+    }
+
+    /// D8：`count == 0` 的闪屏在第 1 个半拍结束时即收掉遮罩。
+    #[test]
+    fn flash_count_zero_finishes_on_first_half_tick() {
+        let mut fx = Effects::new();
+        fx.apply(Command::Flash {
+            color: 1,
+            count: 0,
+            arg2: None,
+        });
+        assert!(fx.overlay().is_some());
+        fx.tick(50.0);
+        assert_eq!(fx.overlay(), None, "count=0 应在首个 50 ms 半拍结束");
     }
 }
