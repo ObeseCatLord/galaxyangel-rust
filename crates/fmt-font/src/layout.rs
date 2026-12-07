@@ -6,7 +6,7 @@
 //! |---|---|---|
 //! | `0x40EE0D` | `CreateFontA(-20, charset=0x86, "黑体")` | [`crate::font::BODY_CELL_HEIGHT`] |
 //! | `0x421AC0` | 换行唯一实现（字节计数 + 双闸门） | [`wrap`] |
-//! | `0x421580` | 45 项禁则 `strncmp(ptr, entry, 2)` | [`is_kinsoku`] / [`KINSOKU`] |
+//! | `0x421580` | 44 项禁则 `strncmp(ptr, entry, 2)`（`0x4E30D8..0x4E3188`；`docs/10` §2 误记为 45） | [`is_kinsoku`] / [`KINSOKU`] |
 //! | `0x41F650` | `\c(n)` 追加进行缓冲、**不计入**行宽 | [`parse_runs`] |
 //! | `0x422C56` | 正文 `x=144`、`y=384/408/432`、行距 24 | [`BODY_LINES`] 等常量 |
 //!
@@ -272,7 +272,14 @@ fn take_escape(chars: &[char]) -> Option<(Escape, usize)> {
             Ok(n) => Escape::Color(n.clamp(0, 7) as u8),
             Err(_) => Escape::Other(format!("\\{name}({arg})")),
         }
+    } else if lower == "fontcolor" {
+        // 原版 sub_41F650 在文本流里把 \FontColor(n) 改写为 \c(n)（docs/10 §3.3 / docs/12 §3.1）
+        match arg.trim().parse::<i32>() {
+            Ok(n) => Escape::Color(n.clamp(0, 7) as u8),
+            Err(_) => Escape::Other(format!("\\{name}({arg})")),
+        }
     } else if lower == "fontsize" {
+        // 刻意保持空转：0x41F726 写入 CGMan+12544，但渲染 DLL 侧无读取者（docs/12 §3.2 / docs/10 §3.4）
         Escape::FontSize(arg.trim().parse::<i32>().unwrap_or(0))
     } else {
         Escape::Other(format!("\\{name}({arg})"))
@@ -716,6 +723,20 @@ mod tests {
         let (esc, len) = take_escape(&chars).expect("应识别");
         assert_eq!(esc, Escape::FontSize(2));
         assert_eq!(len, 12);
+    }
+
+    #[test]
+    fn fontcolor_is_rewritten_to_color_index() {
+        let chars: Vec<char> = "\\FontColor(3)abc".chars().collect();
+        let (esc, len) = take_escape(&chars).expect("应识别");
+        assert_eq!(esc, Escape::Color(3));
+        assert_eq!(len, 13);
+
+        let line = &wrap("\\FontColor(3)重点\\FontColor(99)尾", LINE_BYTES)[0];
+        assert_eq!(line.runs[0].color, 3);
+        assert_eq!(line.runs[0].text, "重点");
+        assert_eq!(line.runs[1].color, 7);
+        assert_eq!(line.runs[1].text, "尾");
     }
 
     #[test]

@@ -53,9 +53,10 @@ impl AutoSpeed {
     }
 }
 
-/// ADV 运行期可见的非音量配置项（来自 `0x004055D0 ApplyConfig` 的 `GameData+0x04..+0x10`）。
+/// ADV 运行期可见的非音量配置项（来自 `0x004055D0 ApplyConfig` 的 `GameData+0x00..+0x10`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RuntimeConfig {
+    pub text_speed: crate::adv_text::typewriter::TypeSpeed,
     pub auto_speed: AutoSpeed,
     pub skip_transitions: bool,
     pub tex_depth: u32,
@@ -65,6 +66,7 @@ pub(crate) struct RuntimeConfig {
 impl Default for RuntimeConfig {
     fn default() -> Self {
         Self {
+            text_speed: crate::adv_text::typewriter::TypeSpeed::Normal,
             auto_speed: AutoSpeed::Normal,
             skip_transitions: false,
             tex_depth: 32,
@@ -77,12 +79,14 @@ impl RuntimeConfig {
     /// 从 `fmt_save::GasSettings` 提取 ADV 运行期设置。
     ///
     /// 字段映射对应 `0x004055D0` 与 `0x004D39F8`：
+    /// - `unknown_00[0]` (`+0x00`) → `text_speed`（`TypeSpeed::from_setting`：`1→Normal, 2→Slow, 其他→Fast`）
     /// - `unknown_00[1]` (`+0x04`) → `auto_speed`（`13→2(Slow), 14→1(Normal), 15→0(Fast)`）
     /// - `unknown_00[2]` (`+0x08`) → `skip_transitions`（`!= 0` 为开启）
     /// - `tex_depth` (`+0x0C`) → `tex_depth`（`16` / `32`）
     /// - `unknown_10` (`+0x10`) → `effect_level`（`2` / `1` / `0`）
     pub(crate) fn from_gas(g: &fmt_save::GasSettings) -> Self {
         Self {
+            text_speed: crate::adv_text::typewriter::TypeSpeed::from_setting(g.unknown_00[0]),
             auto_speed: AutoSpeed::from_config(g.unknown_00[1]),
             skip_transitions: g.unknown_00[2] != 0,
             tex_depth: g.tex_depth,
@@ -125,5 +129,23 @@ mod tests {
         let cfg = RuntimeConfig::from_gas(&g);
         assert_eq!(cfg.auto_speed, AutoSpeed::Fast);
         assert_eq!(cfg.auto_speed.delay_ms(), 300.0);
+    }
+
+    #[test]
+    fn runtime_config_text_speed_from_gamedata_00() {
+        use crate::adv_text::typewriter::TypeSpeed;
+
+        let mut g = fmt_save::GasSettings::default();
+        g.unknown_00[0] = 0;
+        assert_eq!(RuntimeConfig::from_gas(&g).text_speed, TypeSpeed::Fast);
+
+        g.unknown_00[0] = 1;
+        assert_eq!(RuntimeConfig::from_gas(&g).text_speed, TypeSpeed::Normal);
+
+        g.unknown_00[0] = 2;
+        assert_eq!(RuntimeConfig::from_gas(&g).text_speed, TypeSpeed::Slow);
+
+        g.unknown_00[0] = 99;
+        assert_eq!(RuntimeConfig::from_gas(&g).text_speed, TypeSpeed::Fast);
     }
 }
