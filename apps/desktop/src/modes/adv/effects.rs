@@ -540,8 +540,7 @@ impl Effects {
         self.cut_mode == 1
     }
 
-    /// 画面叠加层（背景/立绘/PLACE 叠加层）是否可见（`\gCut(1)` 为真，其余隐藏）。
-    #[allow(dead_code, reason = "Step 3 Batch 2 F1 接线前预留")]
+    /// 名条与 `PLACE_WIN` 底框叠加层是否可见（`\gCut(1)` 为真，其余隐藏；不影响背景与立绘）。
     pub(super) fn adv_overlay_visible(&self) -> bool {
         self.cut_mode == 1
     }

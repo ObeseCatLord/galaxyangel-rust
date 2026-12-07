@@ -1977,7 +1977,12 @@ impl AdvScene {
         self.effects.tick(dt * 1000.0);
 
         // Ctrl 快进按住时无条件解除 `\Wait` 与阻塞性过渡（`0x41F5E0` / `0x424C5x`）。
-        if self.skip_held && self.choice.is_none() && !self.menu.is_open() && !self.state_ended {
+        if self.skip_held
+            && !self.in_backlog
+            && self.choice.is_none()
+            && !self.menu.is_open()
+            && !self.state_ended
+        {
             self.auto_left_ms = None;
             self.wait_left = 0.0;
             self.transition_pending = false;
@@ -1991,7 +1996,7 @@ impl AdvScene {
         // 后者对 `\SceneChg` 的 600 ms 淡变也返回 `true`，而那段**不该**
         // 阻塞脚本（`\SceneChg` 只排队不置 `pending_blocking`，见 `advance()`）。
         // 两者都到点才算完：`&&` 保证掉帧时不会出现"脚本走了、画面还在淡"。
-        if self.transition_pending {
+        if self.transition_pending && !self.in_backlog {
             self.transition_left -= dt * 1000.0;
             if self.transition_left <= 0.0 && !self.effects.fade_running() {
                 self.transition_pending = false;
@@ -2002,7 +2007,7 @@ impl AdvScene {
         }
 
         // `\Wait(t)` 的纯停顿倒计时。
-        if self.wait_left > 0.0 {
+        if self.wait_left > 0.0 && !self.in_backlog {
             let (left, done) = tick_countdown(self.wait_left, dt);
             self.wait_left = left;
             if done {
@@ -2011,7 +2016,12 @@ impl AdvScene {
             }
         }
 
-        if self.skip_held && self.choice.is_none() && !self.menu.is_open() && !self.state_ended {
+        if self.skip_held
+            && !self.in_backlog
+            && self.choice.is_none()
+            && !self.menu.is_open()
+            && !self.state_ended
+        {
             if !self.typing.is_page_done() {
                 self.typing.skip_page();
             }
@@ -2343,6 +2353,9 @@ impl AdvScene {
         if self.backlog.open() {
             self.in_backlog = true;
             self.auto_left_ms = None;
+            self.wait_left = 0.0;
+            self.transition_pending = false;
+            self.transition_left = 0.0;
         }
     }
 
@@ -2355,11 +2368,12 @@ impl AdvScene {
 
     /// 切换 UI 显隐（对应原版 `sub_42B010` @ `0x42B010`）。
     ///
-    /// * 若有 `.rat`/`.tan` 动画在跑（`self.rat_busy()`，对应 `sub_42A360(0x10)`）或处于 Backlog，跳过；
+    /// * 若有 `.rat`/`.tan` 动画在跑（`self.rat_busy()`，对应 `sub_42A360(0x10)`），跳过；
     /// * 更新 `self.ui_visible = want` 并清零 `self.auto_left_ms`（`sub_4266C0`）；
-    /// * 若正在隐藏 UI（`!want`），且处于 Story 常规对白等待翻页状态（`typing.is_page_done()`），推进一页。
+    /// * 若正在隐藏 UI（`!want`），且处于 Story 常规对白**逐字中**（`!typing.is_page_done()`），
+    ///   仅补全本页剩余文字（`skip_page`，对应 `sub_424F40(this, 0)`），绝不推进脚本。
     fn set_ui_visible(&mut self, want: bool) {
-        if self.rat_busy() || self.in_backlog {
+        if self.rat_busy() {
             return;
         }
         self.ui_visible = want;
@@ -2370,8 +2384,8 @@ impl AdvScene {
             && !st.finished
             && !st.lines.is_empty()
             && self.choice.is_none();
-        if !want && is_dialogue && self.typing.is_page_done() {
-            self.advance();
+        if !want && !self.in_backlog && is_dialogue && !self.typing.is_page_done() {
+            self.typing.skip_page();
         }
     }
 
@@ -2432,7 +2446,7 @@ impl AdvScene {
     /// `match` 分支里天然一致，现在 `Click` 要先过按钮命中测试、分成两条路，
     /// 就得把这段单独提取，否则必然复制粘贴出两份会走样的代码。
     fn advance_from_input(&mut self) {
-        if self.in_backlog {
+        if self.in_backlog || self.choice.is_some() {
             return;
         }
         // `\Wait(t)` 停等期间**不吃回车**。
@@ -2628,27 +2642,49 @@ impl AdvScene {
                         self.choice_dirty = true;
                     }
                     Some(k) => {
-                        // 真选了：交给 VM 回填 `flg0000+k`（`docs/08` §6.4）。
-                        let options = std::mem::take(&mut state.options);
-                        self.choice = None;
-                        self.choice_dirty = true;
-                        match self.driver.choose(k) {
-                            Ok(()) => println!(
-                                "  选择第 {} 项：{}",
-                                k + 1,
-                                options.get(k).map_or("?", String::as_str)
-                            ),
-                            // 回填失败不该静默：否则「点了没反应」会变成查不出的 bug。
-                            Err(e) => eprintln!("选项回填失败（第 {} 项）：{e}", k + 1),
-                        }
-                        // 选完要立刻推进到下一屏，否则画面停在选项框上。
-                        self.advance();
+                        self.confirm_choice(k);
                     }
+                }
+                true
+            }
+            InputEvent::Click { x, y } => {
+                let hit = state.layout.rows().iter().take(count).find_map(|row| {
+                    let (rx, ry) = row.background_pos();
+                    let (rw, rh) = choice::SEL_BAR1_SIZE;
+                    (x >= rx as f32
+                        && x < (rx + rw as i32) as f32
+                        && y >= ry as f32
+                        && y < (ry + rh as i32) as f32)
+                        .then_some(row.index)
+                });
+                if let Some(k) = hit {
+                    state.cursor = Some(k);
+                    self.confirm_choice(k);
                 }
                 true
             }
             _ => false,
         }
+    }
+
+    /// 确认选中第 `k` 项选项：回填 `flg0000+k` 并推进脚本。
+    fn confirm_choice(&mut self, k: usize) {
+        let Some(mut state) = self.choice.take() else {
+            return;
+        };
+        let options = std::mem::take(&mut state.options);
+        self.choice_dirty = true;
+        match self.driver.choose(k) {
+            Ok(()) => println!(
+                "  选择第 {} 项：{}",
+                k + 1,
+                options.get(k).map_or("?", String::as_str)
+            ),
+            // 回填失败不该静默：否则「点了没反应」会变成查不出的 bug。
+            Err(e) => eprintln!("选项回填失败（第 {} 项）：{e}", k + 1),
+        }
+        // 选完要立刻推进到下一屏，否则画面停在选项框上。
+        self.advance();
     }
 
     /// 每帧末尾算一次「下一轮还要不要逐帧跑」（`rt-gfx` 的 `AnimateHandle`）。
@@ -2837,7 +2873,8 @@ impl AdvScene {
                 cursor: None,
             });
             self.choice_dirty = true;
-            self.pending_page = true;
+            // 选项框不重置对白页（`sub_4203B0` 不清正文），不能设 `pending_page = true`，
+            // 否则下一帧 `begin_page()` 会把上一句重新打字并重复推入 Backlog。
             return;
         }
         // ★ `\Exit(n)`：脚本要求「换一套画面层重建」。
@@ -3165,11 +3202,16 @@ impl AdvScene {
                 for (key, _) in narration_window_visibility(narration) {
                     self.layout.set_visible(key, false);
                 }
+                self.layout.set_visible("PLACE_WIN", false);
             } else {
                 self.layout.set_visible("BS_WIN", false);
                 for (key, visible) in narration_window_visibility(narration) {
                     self.layout.set_visible(key, visible);
                 }
+                self.layout.set_visible(
+                    "PLACE_WIN",
+                    self.game_mode.shows("PLACE_WIN") && self.effects.adv_overlay_visible(),
+                );
             }
 
             let ui = self.layout.sprites();
@@ -3556,9 +3598,9 @@ impl AdvScene {
         self.emit_background_sprite(sprites, shake);
     }
 
-    /// 发出背景绘制指令（受 `\gCut` 叠加层可见性控制：`sub_427000`）。
+    /// 发出背景绘制指令（受 `ui_visible` 控制，对应 `sub_427480` 的 `a2`；不受 `\gCut` 影响）。
     fn emit_background_sprite(&self, sprites: &mut Vec<SpriteDraw>, shake: (i32, i32)) {
-        if !self.effects.adv_overlay_visible() {
+        if !self.ui_visible {
             return;
         }
         // 有贴图就画，位置取 `\SceneChg` 的 arg3/arg4
@@ -3643,9 +3685,9 @@ impl AdvScene {
         self.emit_portrait_sprites(sprites, shake);
     }
 
-    /// 发出立绘三槽绘制指令（受 `\gCut` 叠加层可见性控制：`sub_427000`）。
+    /// 发出立绘三槽绘制指令（受 `ui_visible` 控制，对应 `sub_427480` 的 `a2`；不受 `\gCut` 影响）。
     fn emit_portrait_sprites(&self, sprites: &mut Vec<SpriteDraw>, shake: (i32, i32)) {
-        if !self.effects.adv_overlay_visible() {
+        if !self.ui_visible {
             return;
         }
         // 2) 按 priority 顺序 push 实际画得出的槽。
@@ -4249,6 +4291,51 @@ impl AdvScene {
             }
         }
     }
+
+    fn release_gpu(&mut self, renderer: &mut Renderer) {
+        if let Some(id) = self.bg_tex.take() {
+            renderer.free_texture(id);
+        }
+        for slot in &mut self.portrait_tex {
+            if let Some(id) = slot.take() {
+                renderer.free_texture(id);
+            }
+        }
+        if let Some(id) = self.place_tex.take() {
+            renderer.free_texture(id);
+        }
+        if let Some(id) = self.face_tex.take() {
+            renderer.free_texture(id);
+        }
+        if let Some(id) = self.text_tex.take() {
+            renderer.free_texture(id);
+        }
+        for (_, id) in self.choice_tex.drain() {
+            renderer.free_texture(id);
+        }
+        for (_, id) in self.button_tex.drain() {
+            renderer.free_texture(id);
+        }
+        for (_, id) in self.cursor_tex.drain() {
+            renderer.free_texture(id);
+        }
+        for slot in &mut self.overlay_tex {
+            if let Some(id) = slot.take() {
+                renderer.free_texture(id);
+            }
+        }
+        for w in self.layout.windows.drain(..) {
+            renderer.free_texture(w.texture);
+        }
+        for (_, tier_sprites) in self.rat_layer.sprites_by_tier() {
+            for s in tier_sprites {
+                renderer.free_texture(s.texture);
+            }
+        }
+        for s in self.menu.sprites() {
+            renderer.free_texture(s.texture);
+        }
+    }
 }
 
 /// 供单窗口宿主持有的 ADV 运行时会话（Title → ADV 同窗无缝切换）。
@@ -4398,6 +4485,10 @@ impl AdvSession {
 
     pub(crate) fn snapshot_progress(&self, now: fmt_save::SaveTime) -> fmt_save::ProgressSave {
         self.0.snapshot_progress(now)
+    }
+
+    pub(crate) fn release_gpu(&mut self, renderer: &mut Renderer) {
+        self.0.release_gpu(renderer);
     }
 }
 
@@ -6048,13 +6139,13 @@ mod tests {
         scene.tick(0.5);
         assert_eq!(scene.auto_left_ms, Some(1000.0));
 
-        // sub_42B010：隐藏 UI 时若当前对白已打完（is_page_done），先推进一页并清零倒计时
+        // sub_42B010：隐藏 UI 时不推进脚本，仅清零自动翻页倒计时
         scene.handle(InputEvent::ToggleUi);
         assert!(!scene.ui_visible);
-        assert_eq!(scene.pages_shown, 2);
+        assert_eq!(scene.pages_shown, 1);
         assert!(scene.auto_left_ms.is_none(), "隐藏 UI 必须清零倒计时");
 
-        // 切回 UI 显示后，打完字重新开始完整计时
+        // 切回 UI 显示后，重新开始完整计时
         scene.handle(InputEvent::ToggleUi);
         assert!(scene.ui_visible);
         scene.typing.skip_page();
@@ -6071,7 +6162,7 @@ mod tests {
         scene.tick(0.6);
         assert_eq!(scene.auto_left_ms, Some(900.0));
         scene.handle(InputEvent::Confirm);
-        assert_eq!(scene.pages_shown, 3);
+        assert_eq!(scene.pages_shown, 2);
         assert!(scene.auto_left_ms.is_none());
 
         // 2. 选项框与菜单打开时不推进自动播页
@@ -6222,7 +6313,7 @@ mod tests {
     }
 
     #[test]
-    fn cut_mode_zero_hides_bg_and_portrait() {
+    fn gcut_zero_keeps_bg_and_portraits() {
         let mut scene = make_scene("IDS0001:{\n@1(\nPage 1\n@@)\n}/");
         scene.bg_tex = Some(rt_gfx::TextureId(1));
         scene.portrait_tex[1] = Some(rt_gfx::TextureId(2));
@@ -6238,30 +6329,130 @@ mod tests {
         scene.emit_place_sprite(&mut sprites);
         assert_eq!(sprites.len(), 3);
 
-        // \gCut(0)：隐藏背景、立绘与名条叠加层
+        // \gCut(0)：仅隐藏名条叠加层，背景与立绘必须保留
         scene.effects.apply(effects::Command::Cut { mode: 0 });
         sprites.clear();
         scene.emit_background_sprite(&mut sprites, (0, 0));
         scene.emit_portrait_sprites(&mut sprites, (0, 0));
         scene.emit_place_sprite(&mut sprites);
-        assert!(sprites.is_empty(), "\\gCut(0) 必须隐藏背景、立绘与名条");
+        assert_eq!(sprites.len(), 2, "\\gCut(0) 必须保留背景与立绘，仅隐藏名条");
 
-        // \gCut(2)：同样隐藏
+        // \gCut(2)：同样仅隐藏名条
         scene.effects.apply(effects::Command::Cut { mode: 2 });
         sprites.clear();
         scene.emit_background_sprite(&mut sprites, (0, 0));
         scene.emit_portrait_sprites(&mut sprites, (0, 0));
         scene.emit_place_sprite(&mut sprites);
-        assert!(sprites.is_empty(), "\\gCut(2) 必须隐藏背景、立绘与名条");
+        assert_eq!(sprites.len(), 2, "\\gCut(2) 必须保留背景与立绘，仅隐藏名条");
 
-        // \gCut(1) 恢复可见；ui_visible == false 时仅名条隐藏
+        // \gCut(1) 恢复名条可见
         scene.effects.apply(effects::Command::Cut { mode: 1 });
-        scene.ui_visible = false;
         sprites.clear();
         scene.emit_background_sprite(&mut sprites, (0, 0));
         scene.emit_portrait_sprites(&mut sprites, (0, 0));
         scene.emit_place_sprite(&mut sprites);
-        assert_eq!(sprites.len(), 2, "ui_visible=false 时背景与立绘仍可见、名条隐藏");
+        assert_eq!(sprites.len(), 3);
+    }
+
+    #[test]
+    fn ui_hidden_hides_bg_and_portraits() {
+        let mut scene = make_scene("IDS0001:{\n@1(\nPage 1\n@@)\n}/");
+        scene.bg_tex = Some(rt_gfx::TextureId(1));
+        scene.portrait_tex[1] = Some(rt_gfx::TextureId(2));
+        scene.portrait_pos[1] = Some((100.0, 50.0));
+        scene.portrait_layer.loaded_with_fade(1, 221, 0.0);
+        scene.place_tex = Some(rt_gfx::TextureId(3));
+        scene.place_pos = Some((12.0, 5.0));
+
+        scene.ui_visible = false;
+        let mut sprites = Vec::new();
+        scene.emit_background_sprite(&mut sprites, (0, 0));
+        scene.emit_portrait_sprites(&mut sprites, (0, 0));
+        scene.emit_place_sprite(&mut sprites);
+        assert!(sprites.is_empty(), "ui_visible=false 时背景、立绘与名条均隐藏");
+    }
+
+    #[test]
+    fn choice_click_selects_instead_of_skipping() {
+        let mut scene = make_scene(
+            "IDS0001:{\r\n@(ss\r\n\\SelStart(0)\r\n第一个\r\n第二个\r\n@)ss\r\n[\r\nflg0000 == 1\r\n]{\r\nw010 = 1\r\n}\r\n@1(\r\nA\r\n@@)\r\n}/\r\n",
+        );
+        assert!(scene.choice.is_some(), "首屏应进入选项框");
+        // 点在选项框之外：不得跳过选项框或推进脚本
+        scene.handle(InputEvent::Click { x: 10.0, y: 10.0 });
+        assert!(scene.choice.is_some(), "点在选项行外时选项框必须保持打开");
+        assert_eq!(scene.driver.var("flg0000"), 0);
+        assert_eq!(scene.driver.var("w010"), 0, "分支脚本不得提前执行");
+
+        // 点在第 0 行矩形内：选中并确认第 0 项
+        let (rx, ry) = scene.choice.as_ref().unwrap().layout.rows()[0].background_pos();
+        scene.handle(InputEvent::Click {
+            x: rx as f32 + 10.0,
+            y: ry as f32 + 10.0,
+        });
+        assert!(scene.choice.is_none(), "点中选项行后选项框应关闭");
+        assert_eq!(scene.driver.var("flg0000"), 1);
+        assert_eq!(scene.driver.var("w010"), 1, "应走 flg0000 == 1 分支");
+    }
+
+    #[test]
+    fn choice_does_not_restart_the_previous_page() {
+        let mut scene = make_scene("IDS0001:{\n@1(\n第一句\n@@)\n@1(\n第二句\n@@)\n}/");
+        while !scene.typing.is_page_done() {
+            scene.tick(0.05);
+        }
+        let backlog_before = scene.backlog.cursors();
+        scene.apply_advance(adv_driver::Advance::Choices(vec![
+            "甲".to_owned(),
+            "乙".to_owned(),
+        ]));
+        assert!(!scene.pending_page, "选项框不得置位 pending_page");
+        scene.tick(0.016);
+        assert_eq!(scene.backlog.cursors(), backlog_before, "不得重复推入 Backlog");
+        assert!(scene.typing.is_page_done(), "打字机不得在选项框打开时重新打字");
+    }
+
+    #[test]
+    fn hiding_ui_never_advances_the_script() {
+        let mut scene = make_scene("IDS0001:{\n@1(\n第一句\n@@)\n@1(\n第二句\n@@)\n}/");
+        while !scene.typing.is_page_done() {
+            scene.tick(0.05);
+        }
+        let before = scene.driver.state().lines.clone();
+        scene.set_ui_visible(false);
+        assert_eq!(scene.driver.state().lines, before, "隐藏 UI 绝不能推进脚本");
+        assert!(!scene.ui_visible);
+    }
+
+    #[test]
+    fn hiding_ui_mid_typing_finishes_page_not_script() {
+        let mut scene = make_scene("IDS0001:{\n@1(\n这是一句足够长的对白用于测试打字机。\n@@)\n@1(\n第二句\n@@)\n}/");
+        scene.tick(0.016);
+        assert!(!scene.typing.is_page_done(), "打字机应处于逐字中");
+        let before = scene.driver.state().lines.clone();
+        scene.set_ui_visible(false);
+        assert!(scene.typing.is_page_done(), "隐藏 UI 时应补全本页剩余文字");
+        assert_eq!(scene.driver.state().lines, before, "仍在同一屏，绝不推进脚本");
+    }
+
+    #[test]
+    fn backlog_open_freezes_wait_and_transition_timers() {
+        let mut scene = make_scene("IDS0001:{\n@1(\n第一句。\n@@)\n\\Wait(500)\n@1(\n第二句。\n@@)\n}/");
+        while !scene.typing.is_page_done() {
+            scene.tick(0.05);
+        }
+        scene.advance(); // -> Wait(500)
+        assert!(scene.wait_left > 0.0);
+        scene.open_backlog();
+        assert!(scene.in_backlog);
+        assert_eq!(scene.wait_left, 0.0, "打开 Backlog 时应清零 wait_left");
+        let cursors_before = scene.backlog.cursors();
+        let lines_before = scene.driver.state().lines.clone();
+        for _ in 0..60 {
+            scene.tick(1.0 / 60.0);
+        }
+        assert_eq!(scene.backlog.cursors(), cursors_before, "Backlog 打开期间不得推进脚本");
+        assert_eq!(scene.driver.state().lines, lines_before);
     }
 
     #[test]

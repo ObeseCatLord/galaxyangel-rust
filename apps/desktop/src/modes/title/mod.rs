@@ -574,6 +574,29 @@ pub(crate) fn windowed_title(
     }
 }
 
+/// 游戏内叠层类型：整屏子模式（Load/Save/Config）vs 模态弹窗叠加（Dialog）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum OverlayKind {
+    SubScene,
+    Dialog,
+}
+
+/// 合成游戏内叠层的最终精灵列表：
+/// - `Dialog` 垫上冻结的 ADV 帧作为底图，再叠上弹窗精灵；
+/// - `SubScene`（Load / Save / Config）保持整屏替换，不垫底图。
+fn compose_overlay_sprites(
+    kind: OverlayKind,
+    mut adv_sprites: Vec<SpriteDraw>,
+    mut overlay_sprites: Vec<SpriteDraw>,
+) -> Vec<SpriteDraw> {
+    if kind == OverlayKind::Dialog {
+        adv_sprites.append(&mut overlay_sprites);
+        adv_sprites
+    } else {
+        overlay_sprites
+    }
+}
+
 /// 单窗口完整游戏入口：在同一 `EventLoop` / `Window` 内运行标题与子界面，
 /// 点「新游戏」或「读档确认」后直接在原窗口内无缝切入 ADV（不再关闭重启新窗口）。
 pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
@@ -590,6 +613,7 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
         Adv(crate::modes::adv::AdvSession),
         Overlay {
             parent: OverlayParent,
+            kind: OverlayKind,
             suspended_adv: Option<crate::modes::adv::AdvSession>,
             state: SceneState,
             bgm: Option<crate::audio::BackgroundBgm>,
@@ -734,10 +758,12 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
             }
             GamePhase::Overlay {
                 parent: OverlayParent::Adv,
+                kind,
+                suspended_adv,
                 state,
                 ..
             } => {
-                let mut sprites = match drive {
+                let over = match drive {
                     PhaseDrive::Input(event) => {
                         track_cursor_coords(cursor, event);
                         state.handle(event, renderer)
@@ -747,6 +773,14 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
                         state.frame_sprites(dt.min(0.05), renderer)
                     }
                 };
+                // Dialog 叠层必须垫上冻结的 ADV 底图（不 tick / 不 handle），SubScene 整屏替换。
+                let adv_sprites = match (*kind, suspended_adv.as_mut()) {
+                    (OverlayKind::Dialog, Some(adv)) => adv.sprites(renderer),
+                    _ => Vec::new(),
+                };
+                let mut sprites = compose_overlay_sprites(*kind, adv_sprites, over);
+                push_cursor(cursor, &mut sprites, renderer);
+                sprites_out = sprites;
                 if let Some(loaded) = state.take_loaded_save() {
                     println!(
                         "  [读档] 游戏内读档槽 {} · {}（替换当前 ADV 会话）",
@@ -774,8 +808,6 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
                     if matches!(drive, PhaseDrive::Frame(_)) {
                         anim.set(true);
                     }
-                    push_cursor(cursor, &mut sprites, renderer);
-                    sprites_out = sprites;
                     PhaseTransition::None
                 }
             }
@@ -808,6 +840,7 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
             }
             PhaseTransition::OpenAdvOverlay { request } => {
                 let GamePhase::Adv(mut adv) = std::mem::replace(slot, GamePhase::Empty) else {
+                    exiter.request_exit();
                     return Vec::new();
                 };
                 let resolved = match router::resolve(request, None) {
@@ -835,6 +868,14 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
                     }
                 };
                 report_scene(&loaded, None, false);
+                let kind = if request.kind == router::SceneKind::Dialog {
+                    OverlayKind::Dialog
+                } else {
+                    OverlayKind::SubScene
+                };
+                if kind == OverlayKind::SubScene {
+                    crate::audio::fade_out_all_ms(crate::audio::STOP_FADE_OUT_MS);
+                }
                 let mut state = SceneState::new(loaded, None, true);
                 state.set_overlay_mode(true);
                 if let Some(sfx) = adv.take_sfx() {
@@ -854,9 +895,10 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
                             state.set_pending_dialog(
                                 dialog::DialogKind::GoTitle,
                                 dialog::DialogAction::ReturnToTitle,
-                                "",
+                                DEFAULT_TITLE_SCENE,
                             );
                         }
+                        state.set_overlay_exit_kind(Some(state::OverlayExit::BackToParent));
                     }
                     _ => {}
                 }
@@ -864,11 +906,17 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
                 state.started = Some(Instant::now());
                 state.prepare_gpu(renderer);
                 sync_cursor_scene(cursor, state.scene_name());
-                let mut sprites = state.sprites();
+                let adv_sprites = if kind == OverlayKind::Dialog {
+                    adv.sprites(renderer)
+                } else {
+                    Vec::new()
+                };
+                let mut sprites = compose_overlay_sprites(kind, adv_sprites, state.sprites());
                 push_cursor(cursor, &mut sprites, renderer);
                 anim.set(true);
                 *slot = GamePhase::Overlay {
                     parent: OverlayParent::Adv,
+                    kind,
                     suspended_adv: Some(adv),
                     state,
                     bgm: None,
@@ -885,6 +933,7 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
                     ..
                 } = std::mem::replace(slot, GamePhase::Empty)
                 else {
+                    exiter.request_exit();
                     return Vec::new();
                 };
                 if let Some(b) = bgm.take() {
@@ -906,6 +955,7 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
                     sprites
                 } else {
                     report_sys_sfx(sfx);
+                    exiter.request_exit();
                     Vec::new()
                 }
             }
@@ -918,12 +968,15 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
                 } = std::mem::replace(slot, GamePhase::Empty)
                 else {
                     report_sys_sfx(sfx);
+                    exiter.request_exit();
                     return Vec::new();
                 };
                 if let Some(b) = bgm.take() {
                     report_bgm(b.stop());
                 }
-                drop(suspended_adv);
+                if let Some(mut adv) = suspended_adv {
+                    adv.release_gpu(renderer);
+                }
                 state.release_gpu(renderer);
                 match crate::modes::adv::AdvSession::start(
                     None,
@@ -955,12 +1008,15 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
                 } = std::mem::replace(slot, GamePhase::Empty)
                 else {
                     report_sys_sfx(sfx);
+                    exiter.request_exit();
                     return Vec::new();
                 };
                 if let Some(b) = bgm.take() {
                     report_bgm(b.stop());
                 }
-                drop(suspended_adv);
+                if let Some(mut adv) = suspended_adv {
+                    adv.release_gpu(renderer);
+                }
                 state.release_gpu(renderer);
                 match load_scene(DEFAULT_TITLE_SCENE, renderer) {
                     Ok(loaded) => {

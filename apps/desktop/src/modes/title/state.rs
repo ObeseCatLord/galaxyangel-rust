@@ -47,6 +47,17 @@ pub(super) enum OverlayExit {
     /// 退出窗口。
     Quit,
 }
+
+/// [`SceneState::apply_pending`] 的执行结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PendingResult {
+    /// 无换场，也未释放当前场景贴图（继续正常推进与绘制）。
+    Nothing,
+    /// 已切换到新场景或新弹窗（贴图已就绪，应按 `sprites_after_jump()` 绘制）。
+    Switched,
+    /// 退场完成并已释放当前场景贴图（调用方不得再执行 `prepare_gpu` / `sprites()`）。
+    Freed,
+}
 use super::label::label_for;
 use super::load::{load_scene, LoadedScene};
 use super::report::JumpReport;
@@ -1504,6 +1515,7 @@ impl SceneState {
     /// 逐帧推进已经交给 [`Self::advance_by`]（由 `rt-gfx` 的 `on_frame` 驱动，
     /// 见模块文档）。这里保留是因为输入事件仍会调它 —— 两者取 `max`，
     /// 谁算出来更靠后就用谁，永不倒退。
+    #[allow(dead_code)]
     pub(super) fn resample_tick(&mut self) {
         if !self.playing || self.fading_out {
             return;
@@ -1672,8 +1684,10 @@ impl SceneState {
     /// 先处理排队的换场，**再**推进时间轴：换场那一帧不该同时吃掉一个 `dt`，
     /// 否则新场景一出现就已经走了 1/60 秒（淡入会「跳」一下）。
     pub(super) fn frame_sprites(&mut self, dt: f32, renderer: &mut Renderer) -> Vec<SpriteDraw> {
-        if self.apply_pending(renderer) {
-            return self.sprites_after_jump();
+        match self.apply_pending(renderer) {
+            PendingResult::Switched => return self.sprites_after_jump(),
+            PendingResult::Freed => return Vec::new(),
+            PendingResult::Nothing => {}
         }
         self.advance_by(dt);
         // GPU 侧的懒加载（底部栏 / 槽位文字层 / 放大图）。
@@ -2465,6 +2479,9 @@ impl SceneState {
                 println!("             → 取消，返回 {return_scene}");
                 self.pending_dialog = None;
                 if self.overlay_mode && self.history.is_empty() {
+                    if self.overlay_exit_kind.is_none() {
+                        self.overlay_exit_kind = Some(OverlayExit::BackToParent);
+                    }
                     self.request_exit_with_fade();
                 } else {
                     self.leave_via_history_or(return_scene);
@@ -3091,6 +3108,11 @@ impl SceneState {
         self.overlay_mode = overlay;
     }
 
+    /// 预设游戏内叠层退出时的目标去向（例如 `Dialog` 预设 `BackToParent`）。
+    pub(super) fn set_overlay_exit_kind(&mut self, kind: Option<OverlayExit>) {
+        self.overlay_exit_kind = kind;
+    }
+
     /// 注入来自 `ADV` 的实时进度快照，供游戏内 `SAVELOAD` 写盘。
     pub(super) fn set_save_snapshot(&mut self, snapshot: fmt_save::ProgressSave) {
         self.pending_save_snapshot = Some(Box::new(snapshot));
@@ -3153,7 +3175,7 @@ impl SceneState {
     ///
     /// 失败时**保持当前场景不动**，并打印原因。半截换场（新场景没加载完
     /// 就把旧的丢掉）会留下一个空画面，比不换更糟。
-    pub(super) fn apply_pending(&mut self, renderer: &mut Renderer) -> bool {
+    pub(super) fn apply_pending(&mut self, renderer: &mut Renderer) -> PendingResult {
         self.flush_stale_textures(renderer);
         if let Some(modal) = self.modal.as_ref() {
             if modal.fading_out && modal.tick >= modal.fade_out_target {
@@ -3167,7 +3189,7 @@ impl SceneState {
                 if let Some(res) = self.modal_resolution.take() {
                     self.apply_dialog_resolution_modal(res);
                 }
-                return true;
+                return PendingResult::Switched;
             }
         }
         if let Some(rat_name) = self.pending_modal.take() {
@@ -3178,7 +3200,7 @@ impl SceneState {
                     m.started = Some(Instant::now());
                     m.cached_assets = self.cached_assets.clone();
                     self.modal = Some(Box::new(m));
-                    return true;
+                    return PendingResult::Switched;
                 }
                 Err(e) => {
                     eprintln!("加载弹窗 {rat_name} 失败：{e}");
@@ -3191,9 +3213,10 @@ impl SceneState {
                 && self.fade_out_target > self.rest_tick
                 && self.tick < self.fade_out_target
             {
-                return false;
+                return PendingResult::Nothing;
             }
             self.pending_exit = false;
+            self.pending = None;
             self.flush_pending_config_save();
             self.flush_pending_config_revert();
             self.exit_requested = true;
@@ -3202,10 +3225,10 @@ impl SceneState {
             for id in ids {
                 renderer.free_texture(id);
             }
-            return false;
+            return PendingResult::Freed;
         }
         let Some(ref _jump_ref) = self.pending else {
-            return false;
+            return PendingResult::Nothing;
         };
         // `CGRatObj::SetEffect(2)` (`0x620947B0`): 退场从 `fade_in` 跳起，播至 `fade_out`
         if self.play_anims && self.fade_out_target > self.rest_tick {
@@ -3217,11 +3240,11 @@ impl SceneState {
                 self.elapsed_secs = (self.tick as f32) * (ms_per_frame as f32) / 1000.0;
             }
             if self.tick < self.fade_out_target {
-                return false;
+                return PendingResult::Nothing;
             }
         }
         let Some(jump) = self.pending.take() else {
-            return false;
+            return PendingResult::Nothing;
         };
         self.flush_pending_config_save();
         self.flush_pending_config_revert();
@@ -3238,12 +3261,12 @@ impl SceneState {
                 // 新场景可能要加载底部栏 / 槽位文字层（GPU 部分在这里做，
                 // 因为 `enter_submode` 拿不到 `Renderer`）。
                 self.prepare_gpu(renderer);
-                true
+                PendingResult::Switched
             }
             Err(e) => {
                 eprintln!("换到 {entry} 失败：{e}");
                 eprintln!("  画面保持原场景不变（不半途丢弃已加载的场景）");
-                false
+                PendingResult::Nothing
             }
         }
     }
@@ -3457,15 +3480,13 @@ impl SceneState {
     }
 
     /// 模态确认弹窗的独占输入路由（对应 `CGMan::SetRatExclusiveMode`）。
-    fn handle_modal_input(&mut self, event: InputEvent, renderer: &mut Renderer) {
+    fn handle_modal_input(&mut self, event: InputEvent, renderer: &mut Renderer) -> PendingResult {
         let Some(mut modal) = self.modal.take() else {
-            return;
+            return PendingResult::Nothing;
         };
-        modal.resample_tick();
         if modal.fading_out {
             self.modal = Some(modal);
-            let _ = self.apply_pending(renderer);
-            return;
+            return self.apply_pending(renderer);
         }
         let mut resolved_button: Option<i32> = None;
         match event {
@@ -3541,14 +3562,14 @@ impl SceneState {
         } else {
             self.modal = Some(modal);
         }
-        let _ = self.apply_pending(renderer);
+        self.apply_pending(renderer)
     }
 
     pub(super) fn handle(&mut self, event: InputEvent, renderer: &mut Renderer) -> Vec<SpriteDraw> {
-        // 先按墙钟把 tick 推到「此刻」，再处理事件
-        self.resample_tick();
         if self.modal.is_some() {
-            self.handle_modal_input(event, renderer);
+            if self.handle_modal_input(event, renderer) == PendingResult::Freed {
+                return Vec::new();
+            }
             return self.sprites();
         }
 
@@ -3562,16 +3583,22 @@ impl SceneState {
             InputEvent::Confirm => {
                 self.confirm();
                 // 排队换场：这一帧就换掉，不等到下次输入
-                if self.apply_pending(renderer) {
-                    return self.sprites_after_jump();
+                match self.apply_pending(renderer) {
+                    PendingResult::Switched => return self.sprites_after_jump(),
+                    PendingResult::Freed => return Vec::new(),
+                    PendingResult::Nothing => {}
                 }
             }
             InputEvent::Cancel => {
                 // 决定「返回上级 / 请求退出」并**先播取消音效**。
                 // 抽成 [`Self::request_cancel`] 是为了让这条路径能在没有
                 // `Renderer` 的环境里被测到（`on_input` 拿不到 GPU 就没法断言）。
-                if self.request_cancel().is_some() && self.apply_pending(renderer) {
-                    return self.sprites_after_jump();
+                if self.request_cancel().is_some() {
+                    match self.apply_pending(renderer) {
+                        PendingResult::Switched => return self.sprites_after_jump(),
+                        PendingResult::Freed => return Vec::new(),
+                        PendingResult::Nothing => {}
+                    }
                 }
             }
             InputEvent::ToggleUi => {
@@ -3600,8 +3627,10 @@ impl SceneState {
                 // 是两件事，后者没做完不应该让前者也不可用。
                 self.click_button(x, y);
                 // 与 `Confirm` 同样排队换场：这一帧就换掉，不等到下次输入
-                if self.apply_pending(renderer) {
-                    return self.sprites_after_jump();
+                match self.apply_pending(renderer) {
+                    PendingResult::Switched => return self.sprites_after_jump(),
+                    PendingResult::Freed => return Vec::new(),
+                    PendingResult::Nothing => {}
                 }
             }
             InputEvent::Quit => println!("收到 Quit。"),
@@ -3691,6 +3720,16 @@ impl SceneState {
 /// 那会把「谁能改按钮管理器」这件事从类型上抹掉。测试用的小门比永久开放的字段好。
 #[cfg(test)]
 impl SceneState {
+    /// 当前 tick（测试用）。
+    pub(super) fn tick_for_test(&self) -> u32 {
+        self.tick
+    }
+
+    /// 停驻 tick（测试用）。
+    pub(super) fn rest_tick_for_test(&self) -> u32 {
+        self.rest_tick
+    }
+
     /// 场景描述表（造 `ScenePlan` 用）。
     pub(super) fn rat_test(&self) -> fmt_rat::Rat {
         self.scene.rat.clone()
