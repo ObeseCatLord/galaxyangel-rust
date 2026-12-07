@@ -413,28 +413,97 @@ pub enum Action {
     /// 后面还有指令（`gadat001.pak#150` 的 `\exit(5)` 之后还有整段片尾）。
     /// 详见 `docs/78-exit参数语义.md` §4。
     ///
-    /// # `n` 的语义（`docs/78` §1.2、§8）
+    /// # `n` 的语义（`docs/30-Exit参数.md` §0-§2）
     ///
-    /// `n` 由 `0x42363F` 读取 `[adv+0x214]` 后经跳转表 `0x4237A0` 分派，
-    /// 结果是写进 `[save+0x31C].type` 的 **director 类型号** ——
-    /// 即「下一个场景用哪套画面层重建」，不是「退出到哪一层」：
+    /// **`n` 不是 director 类型号。** `sub_420460` 只有一个参数槽位，且全文只在
+    /// `0x4205F6`（`cmp eax, 4`）读过一次 `n`：
     ///
-    /// | `n` | director type | 全库出现 |
-    /// |---|---|---|
-    /// | 1 | 5 | 26 次 |
-    /// | 2 | 2 | 25 次 |
-    /// | 3 | 1（与 `n>5`/`n==0` 共用默认分支）| **0 次** |
-    /// | 4 | 8 | 2 次 |
-    /// | 5 | 6 | 54 次 |
+    /// - 无论 `n` 为何值，`sub_420460` 都无条件快照 VM 状态并置「本场景已 Exit」
+    ///   闩锁 `this+946 = 1`（原版 `sub_421FE0` 见此闩锁后会抑制后续常规对白推进；
+    ///   本移植暂保留继续推进后续指令的行为以待后续仲裁）。
+    /// - **仅当 `n == 4`** 时，`sub_420460` 额外读取 `w004`（1..=5 → `flags_3c` 位 1..=5）
+    ///   与 `w005`（非 0 → `flags_38` 位 1）记录结局旗标并落盘。
+    /// - `n ∈ {1, 2, 5}` 在 `sub_420460` 内**没有任何分支**；差异全在脚本预先写入的
+    ///   `w010` / `w101` / `w098` / `w102` 等全局变量：
     ///
-    /// `n == 0` 表示**未给参数**（原版 `[adv+0x214]` 初值 0，`dec` 后为 -1，
-    /// 走默认分支 ⇒ type 1）。**不做归一化**：`n>5` 也如实保留，
-    /// 上层自己判断，我们不替原版改写。
+    /// | `n` | 全库出现 | `sub_420460` 内部分支 | 脚本侧典型上下文 |
+    /// |---|---|---|---|
+    /// | 1 | 26 次 | 无（仅快照 + 闩锁） | `w004=2`、`\TimeSet`、`w010`（下一场景） |
+    /// | 2 | 25 次 | 无（仅快照 + 闩锁） | `\gFade`、`<9998->IDS31xx`、`w101`（下一场景） |
+    /// | 4 | 2 次 | **唯一分支**：写 `+0x3C` / `+0x38` 结局旗标 | `w004` / `w005`（结局达成位） |
+    /// | 5 | 54 次 | 无（仅快照 + 闩锁） | `w102`、`w098`、`w004=w098`、`w101`（下一场景） |
+    ///
+    /// `n == 0` 表示**未给参数**。**不做归一化**：`n>5` 也如实保留。
     ///
     /// [`Action::Finished`] 才是「VM 已经跑完」的哨兵，两者不是一回事。
     Exit {
         /// `\Exit` 的第 1 个实参，原样保留。`0` = 未给参数。
         n: u8,
+    },
+
+    /// 立绘移动：`\bMove(a, b, c)`（`docs/64` §2.5：3 个 int，状态码 7）。
+    BMove {
+        /// 三个整数参数原文值。
+        args: [i32; 3],
+    },
+
+    /// 字体颜色：`\FontColor(color)`（`docs/64` §2.12：1 个 int，状态码 0）。
+    FontColor {
+        /// 颜色编号。
+        color: i32,
+    },
+
+    /// 字体大小：`\FontSize(size)`（`docs/64` §2.13：1 个 int，状态码 10）。
+    FontSize {
+        /// 字号参数。
+        size: i32,
+    },
+
+    /// 存档点标签：`\SaveLabel(label)`（`docs/64` §2.18：1 个字符串，状态码 0）。
+    SaveLabel {
+        /// 标签文本。
+        label: String,
+    },
+
+    /// 道具窗口：`\ItemWin(value)`（`docs/64` §2.23：1 个 int，状态码 16）。
+    ItemWin {
+        /// 开关/模式参数。
+        value: i32,
+    },
+
+    /// 设置时间：`\TimeSet(time)`（`docs/64` §2.25：1 个字符串，状态码 0）。
+    TimeSet {
+        /// 时间字符串（如 `12:00`）。
+        time: String,
+    },
+
+    /// 增加时间：`\TimeAdd(delta)`（`docs/64` §2.25：1 个字符串，状态码 0）。
+    TimeAdd {
+        /// 时间增量字符串。
+        delta: String,
+    },
+
+    /// 参数窗口：`\ParamWin`（`docs/64` §2.27：0 参数，状态码 19）。
+    ParamWin,
+
+    /// 时间检查：`\TimeCheck(time[, var])`（`docs/64` §2.25：状态码 0）。
+    TimeCheck {
+        /// 目标时间字符串（如 `12:19`）。
+        time: String,
+        /// 可选输出变量名（如 `w004`）。
+        var: Option<String>,
+    },
+
+    /// 章节号：`\Chapter(chapter)`（`docs/64` §2.29：1 个 int，状态码 25）。
+    Chapter {
+        /// 章节编号。
+        chapter: i32,
+    },
+
+    /// 存档可用性开关：`\SaveEnable(value)`（`docs/64` §2.31：1 个 int，状态码 27）。
+    SaveEnable {
+        /// 开关值（非 0 允许存档，0 禁止）。
+        value: i32,
     },
 
     /// **VM 已经跑完、没有更多可执行内容**的哨兵返回值。
@@ -499,6 +568,17 @@ impl Action {
             Self::GShakeStart { .. } => "GShakeStart",
             Self::GShakeOff => "GShakeOff",
             Self::Exit { .. } => "Exit",
+            Self::BMove { .. } => "BMove",
+            Self::FontColor { .. } => "FontColor",
+            Self::FontSize { .. } => "FontSize",
+            Self::SaveLabel { .. } => "SaveLabel",
+            Self::ItemWin { .. } => "ItemWin",
+            Self::TimeSet { .. } => "TimeSet",
+            Self::TimeAdd { .. } => "TimeAdd",
+            Self::ParamWin => "ParamWin",
+            Self::TimeCheck { .. } => "TimeCheck",
+            Self::Chapter { .. } => "Chapter",
+            Self::SaveEnable { .. } => "SaveEnable",
             Self::Finished => "Finished",
             Self::Other { .. } => "Other",
             Self::Unknown { .. } => "Unknown",
@@ -628,6 +708,20 @@ impl fmt::Display for Action {
             } => write!(f, "GShakeStart({amp_x},{amp_y},周期{period}×100ms)"),
             Self::GShakeOff => f.write_str("GShakeOff"),
             Self::Exit { n } => write!(f, "Exit({n})"),
+            Self::BMove { args } => write!(f, "BMove({},{},{})", args[0], args[1], args[2]),
+            Self::FontColor { color } => write!(f, "FontColor({color})"),
+            Self::FontSize { size } => write!(f, "FontSize({size})"),
+            Self::SaveLabel { label } => write!(f, "SaveLabel({label})"),
+            Self::ItemWin { value } => write!(f, "ItemWin({value})"),
+            Self::TimeSet { time } => write!(f, "TimeSet({time})"),
+            Self::TimeAdd { delta } => write!(f, "TimeAdd({delta})"),
+            Self::ParamWin => f.write_str("ParamWin"),
+            Self::TimeCheck { time, var } => match var {
+                Some(v) => write!(f, "TimeCheck({time},{v})"),
+                None => write!(f, "TimeCheck({time})"),
+            },
+            Self::Chapter { chapter } => write!(f, "Chapter({chapter})"),
+            Self::SaveEnable { value } => write!(f, "SaveEnable({value})"),
             Self::Finished => f.write_str("Finished"),
             Self::Other { name, args } => write!(f, "Other({name},{})", args.len()),
             Self::Unknown { name, args } => write!(f, "Unknown({name:?},{})", args.len()),
@@ -697,6 +791,20 @@ mod tests {
             },
             Action::GShakeOff,
             Action::Exit { n: 1 },
+            Action::BMove { args: [0, 0, 0] },
+            Action::FontColor { color: 1 },
+            Action::FontSize { size: 16 },
+            Action::SaveLabel { label: "L1".into() },
+            Action::ItemWin { value: 1 },
+            Action::TimeSet { time: "12:00".into() },
+            Action::TimeAdd { delta: "00:30".into() },
+            Action::ParamWin,
+            Action::TimeCheck {
+                time: "12:19".into(),
+                var: Some("w004".into()),
+            },
+            Action::Chapter { chapter: 1 },
+            Action::SaveEnable { value: 1 },
             Action::Finished,
             Action::Other {
                 name: "RATSHOW".into(),
@@ -731,6 +839,17 @@ mod tests {
                 "GShakeStart",
                 "GShakeOff",
                 "Exit",
+                "BMove",
+                "FontColor",
+                "FontSize",
+                "SaveLabel",
+                "ItemWin",
+                "TimeSet",
+                "TimeAdd",
+                "ParamWin",
+                "TimeCheck",
+                "Chapter",
+                "SaveEnable",
                 "Finished",
                 "Other",
                 "Unknown"
@@ -738,11 +857,11 @@ mod tests {
         );
         assert!(samples[15].is_exit());
         assert!(!samples[15].is_finished(), "\\Exit 指令不是「跑完了」哨兵");
-        assert!(samples[16].is_finished());
-        assert!(!samples[16].is_exit(), "Finished 哨兵不是 \\Exit 指令");
+        assert!(samples[27].is_finished());
+        assert!(!samples[27].is_exit(), "Finished 哨兵不是 \\Exit 指令");
         assert_eq!(samples[15].exit_n(), Some(1));
-        assert_eq!(samples[16].exit_n(), None);
-        assert!(samples[18].is_unknown());
+        assert_eq!(samples[27].exit_n(), None);
+        assert!(samples[29].is_unknown());
         assert_eq!(samples[0].dialogue_line_count(), 0);
 
         // 阻塞语义：只有 `\gFade` 是阻塞的（`\gCut` 必须不是）。

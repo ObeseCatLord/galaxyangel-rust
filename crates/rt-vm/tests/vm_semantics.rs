@@ -683,11 +683,11 @@ fn known_but_unmapped_command_becomes_other_not_unknown() {
     // 找一个**仍然**没有专用动作的已知指令来验证 Other 通道。
     //
     // ⚠ 这里原来用的是 `\SceneChg`，它现在已经是 `Action::SceneChg` 了。
-    // 换成 `\FontColor`：它在 `KNOWN_COMMANDS` 里（`docs/08` 有），
-    // 但没有任何 crate 消费它的颜色值，所以仍然走 Other。
+    // 换成 `\ICatch`：它在 `KNOWN_COMMANDS` 里（`docs/08` 有），
+    // 原版为空实现，没有任何专用动作，所以仍然走 Other。
     let mut vm = vm_of(
         "IDS0001:{\r\n\
-         \\FontColor(2)\r\n\
+         \\ICatch(2)\r\n\
          @1(\r\n之后\r\n@@)\r\n\
          \\Exit(0)\r\n\
          }/\r\n",
@@ -695,7 +695,7 @@ fn known_but_unmapped_command_becomes_other_not_unknown() {
     vm.start("IDS0001").unwrap();
     match vm.step().unwrap() {
         Action::Other { name, args } => {
-            assert_eq!(name, "FONTCOLOR");
+            assert_eq!(name, "ICATCH");
             assert_eq!(args.len(), 1);
         }
         other => panic!("应当是 Other，实际 {other:?}"),
@@ -1526,4 +1526,139 @@ fn finished_sentinel_is_not_an_exit_action() {
     assert_eq!(a.exit_n(), None, "Finished 没有 n");
     assert_eq!(a.kind(), "Finished");
     assert_eq!(a.to_string(), "Finished");
+}
+
+#[test]
+fn randjump_visits_all_unvisited_labels_and_falls_back() {
+    let src = concat!(
+        "IDS0001:{\r\n",
+        ":LOOP\r\n",
+        "\\RandJump(R00001,flg0011,3)\r\n",
+        ":R00001\r\n",
+        "@1(\r\nA\r\n@@)\r\n",
+        ">END\r\n",
+        ":R00002\r\n",
+        "@1(\r\nB\r\n@@)\r\n",
+        ">END\r\n",
+        ":R00003\r\n",
+        "@1(\r\nC\r\n@@)\r\n",
+        ">END\r\n",
+        ":END\r\n",
+        "}/\r\n",
+    );
+    let mut vm = vm_of(src);
+    vm.set_rng_seed(42);
+
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        vm.start("IDS0001").unwrap();
+        match vm.step().unwrap() {
+            Action::Dialogue { lines, .. } => seen.push(lines[0].clone()),
+            other => panic!("expected Dialogue, got {other:?}"),
+        }
+    }
+    seen.sort();
+    assert_eq!(seen, vec!["A", "B", "C"], "must visit all 3 branches without repeat");
+    assert_eq!(vm.var("flg0011"), 1);
+    assert_eq!(vm.var("flg0012"), 1);
+    assert_eq!(vm.var("flg0013"), 1);
+
+    // 4th run: all visited -> fallback to 1..=3
+    vm.start("IDS0001").unwrap();
+    match vm.step().unwrap() {
+        Action::Dialogue { lines, .. } => {
+            assert!(["A", "B", "C"].contains(&lines[0].as_str()));
+        }
+        other => panic!("expected fallback Dialogue, got {other:?}"),
+    }
+}
+
+#[test]
+fn getrand_writes_var_with_original_quirk() {
+    let mut vm = vm_of(
+        "IDS0001:{\r\n\
+         \\GetRand(w001,2,6)\r\n\
+         \\GetRand(w002,0,1)\r\n\
+         @1(\r\nok\r\n@@)\r\n\
+         }/\r\n",
+    );
+    vm.set_rng_seed(12345);
+    vm.start("IDS0001").unwrap();
+    assert!(matches!(vm.step().unwrap(), Action::Dialogue { .. }));
+    let v1 = vm.var("w001");
+    assert!((2..8).contains(&v1), "v1={v1} out of [2, 8) range for rand()%6 + (2 if <2)");
+    assert_eq!(vm.var("w002"), 0);
+}
+
+#[test]
+fn exit_4_records_ending_flags_and_latch() {
+    let mut vm = vm_of(
+        "IDS0001:{\r\n\
+         w004 = 3\r\n\
+         w005 = 1\r\n\
+         \\Exit(4)\r\n\
+         w004 = 5\r\n\
+         \\Exit(2)\r\n\
+         }/\r\n",
+    );
+    vm.start("IDS0001").unwrap();
+    assert!(!vm.is_exit_latched());
+
+    assert_eq!(vm.step().unwrap(), Action::Exit { n: 4 });
+    assert!(vm.is_exit_latched());
+    assert_eq!(vm.ending_flags_3c(), 0x08);
+    assert_eq!(vm.ending_flags_38(), 0x02);
+
+    // n == 2 must not modify ending flags
+    assert_eq!(vm.step().unwrap(), Action::Exit { n: 2 });
+    assert_eq!(vm.ending_flags_3c(), 0x08);
+    assert_eq!(vm.ending_flags_38(), 0x02);
+}
+
+#[test]
+fn dedicated_actions_for_real_commands() {
+    let mut vm = vm_of(
+        "IDS0001:{\r\n\
+         \\Chapter(3)\r\n\
+         \\TimeSet(12:00)\r\n\
+         \\TimeAdd(00:30)\r\n\
+         \\TimeCheck(12:19,w004)\r\n\
+         \\SaveEnable(1)\r\n\
+         \\FontColor(2)\r\n\
+         \\FontSize(24)\r\n\
+         \\SaveLabel(SL01)\r\n\
+         \\ItemWin(1)\r\n\
+         \\ParamWin\r\n\
+         \\bMove(1,2,3)\r\n\
+         }/\r\n",
+    );
+    vm.start("IDS0001").unwrap();
+    let acts = vm.run();
+    assert_eq!(
+        acts,
+        vec![
+            Action::Chapter { chapter: 3 },
+            Action::TimeSet {
+                time: "12:00".into()
+            },
+            Action::TimeAdd {
+                delta: "00:30".into()
+            },
+            Action::TimeCheck {
+                time: "12:19".into(),
+                var: Some("w004".into())
+            },
+            Action::SaveEnable { value: 1 },
+            Action::FontColor { color: 2 },
+            Action::FontSize { size: 24 },
+            Action::SaveLabel {
+                label: "SL01".into()
+            },
+            Action::ItemWin { value: 1 },
+            Action::ParamWin,
+            Action::BMove { args: [1, 2, 3] },
+            Action::Finished,
+        ]
+    );
+    assert_eq!(vm.stats().others, 0);
 }

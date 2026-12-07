@@ -210,6 +210,17 @@ fn run_one(bytes: &[u8]) -> Result<RunSummary, String> {
                     // `\Exit(n)` 是真指令，**不终止脚本**（`docs/78` §4）。
                     // 这里只计数，不 break —— 循环出口是下面的 `Finished`。
                     Action::Exit { .. } => sum.exits += 1,
+                    Action::BMove { .. }
+                    | Action::FontColor { .. }
+                    | Action::FontSize { .. }
+                    | Action::SaveLabel { .. }
+                    | Action::ItemWin { .. }
+                    | Action::TimeSet { .. }
+                    | Action::TimeAdd { .. }
+                    | Action::ParamWin
+                    | Action::TimeCheck { .. }
+                    | Action::Chapter { .. }
+                    | Action::SaveEnable { .. } => {}
                     Action::Finished => {
                         sum.finished += 1;
                         break;

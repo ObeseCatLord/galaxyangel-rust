@@ -2,7 +2,11 @@
 //!
 //! 依据：
 //! - `0x004055D0` (`ApplyConfig`)：将 `GAS1` 的前 `0x38` 字节写入 `[app+0x308]`（`GameData`）。
-//! - `0x004D39F8` / `0x00424DC6..0x00424DDE`：`+0x04` 自动播页速度（按钮 `13→2, 14→1, 15→0`）。
+//! - `0x004D39F8` / `sub_424970` 内偏移 `0x00424DC6..0x00424DDE`：`+0x04` 自动播页翻页延时表
+//!   （按钮 `13→2(2500ms), 14→1(1500ms), 15→0(300ms)`）。
+//!   注意：`sub_424970` 开头（`GA_chs_window.c:28280-28295`）另有一套 `+0x00`（`v25[0]`）延时表
+//!   （`1→1500ms, 2→4000ms, else→0ms`，用于 `case 1` 装行/首屏延时）；两套表字段不同，
+//!   本模块 [`AutoSpeed::delay_ms`] 仅对应 `+0x04` 表，`+0x00` 表暂未建模。
 //! - `0x0040D530` / `0x004112CE`：`+0x08` 画面/过场特效开关（按钮 `16→0, 17→1`）。
 //! - `0x0040D550` / `0x00403D55`：`+0x0C` 纹理位深（按钮 `18→16, 19→32`）。
 //! - `0x0040D5E0` / `0x00416A96`：`+0x10` 3D 精细度（按钮 `20→2, 21→1, 22→0`，缓存至 `[ebx+0x3A18]`）。
@@ -60,7 +64,12 @@ pub(crate) struct RuntimeConfig {
 
 impl Default for RuntimeConfig {
     fn default() -> Self {
-        Self::from_gas(&fmt_save::GasSettings::default())
+        Self {
+            auto_speed: AutoSpeed::Normal,
+            skip_transitions: false,
+            tex_depth: 32,
+            effect_level: 1,
+        }
     }
 }
 
