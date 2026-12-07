@@ -44,5 +44,5 @@
   - 游戏原版资源与分卷容器（`assets/`、`*.pak`、`*.p00..pNN`、`*.exe`、`*.dll`）
   - 构建产物与本地缓存（`target/`、`vendor/`、`reverse/rev.db*`）
   - 临时录屏与截图（`*.mp4`、临时 `shots*` 目录）
-- **反编译伪代码分离**：IDA 反编译伪代码（`target/ida_pseudo/`）存放在独立的私有仓库 `icey9527/galaxyangel-re-dump`，主仓库只保留 Rust 源码、`docs/`、`reverse/symbols.toml`、`tools/` 与 `.agents/skills/iks-re-porting/SKILL.md`。
+- **反编译产物不入主库**：IDA 反编译伪代码（`target/ida_pseudo/`）由本地 `tools/` 脚本按需生成并保存在 `target/`（已忽略），主仓库只保留 Rust 源码、`docs/`、`reverse/symbols.toml`、`tools/` 与 `.agents/skills/iks-re-porting/SKILL.md`。
 - **技能同步**：`.agents/skills/iks-re-porting/SKILL.md` 随主仓库一起维护；每次通过无头逆向解决新问题或修掉系统性漏项后，应把经验总结写入该技能，避免后续模型重犯。
