@@ -35,7 +35,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use fmt_save::{ProgressRecord, ProgressSave, Save, SaveTime, TRAILER_TAIL_LEN};
+use fmt_save::gap0::ProgressTrailer;
+use fmt_save::{ProgressRecord, ProgressSave, Save, SaveTime};
 
 use super::slots::slot_file_name;
 use super::{SaveLoadMode, SLOT_COUNT};
@@ -70,6 +71,12 @@ pub(crate) struct LoadedSaveGame {
 }
 
 impl LoadedSaveGame {
+    /// 取出完整 `ProgressSave`（供 `SaveData::from_progress` 恢复 4 段状态）。
+    #[allow(dead_code, reason = "Step 2 Chunk 1 新增，待下一阶段接入 title/state.rs 与 adv/mod.rs")]
+    pub(crate) fn into_progress(self) -> Box<ProgressSave> {
+        self.progress
+    }
+
     /// 置位的 flag id 列表（升序）。
     #[cfg(test)]
     pub(crate) fn flg_set_ids(&self) -> Vec<usize> {
@@ -182,37 +189,28 @@ pub(crate) fn load_slot(save_dir: &Path, slot_idx: usize) -> Result<LoadedSaveGa
 
 /// 从一份进度档里取「读档后要切去的场景号」。
 ///
-/// # 位置依据
+/// # 逆向复核说明（F3）
 ///
-/// `0x00412600`（`sub_412600`）把槽结构体的 `[src+0x1C4]` 复制到
-/// `dst+0x1C4`，而 `LoadSlot` 调用它时 `dst = GameData + 0xAC`，于是
-/// `GameData + 0xAC + 0x1C4 = GameData + 0x270`（`docs/97` §5.2 的关键地址恒等式）。
-/// 槽结构体里 `+0x1C4` 的位置见 `ReadSaveSlotMeta`（`0x0041BAE0`）的尾部：
+/// `sub_412600`（`0x00412600`）把槽结构体的 `[src+0x1C4]` 复制到 `GameData+0xAC+0x1C4 = GameData+0x270`。
+/// 而 `ReadSaveSlotMeta`（`sub_41BAE0`, `0x0041BC04`）把 `var2` 之后的第 1 个 `u32`
+/// （即 `ProgressRecord::unknown_tail_u32[0]`，在 22/22 真实存档里恒为 `1`）写入 `+0x1C4`，
+/// 并非 `GAP0` 头部的 `unknown_18[6]`（实测为 `0 / 5 / 9 / 18 / 19`，属章节/脚本提示）。
 ///
-/// ```asm
-/// 0x0041BA01: mov ecx, [eax]            ; 定长字段之后第一个 u32
-/// 0x0041BA06: mov [ebx+0x198], ecx      ; 先暂存到 +0x198
-/// ...（var1 / var2 两段变长块，各占 4 字节长度前缀）...
-/// 0x0041BC04: mov ecx, [ebp]            ; ★ var2 之后的第 1 个 u32
-/// 0x0041BC0A: mov [ebx+0x1C4], ecx      ; → 槽结构体 +0x1C4 = 场景号
-/// 0x0041BC11: mov edx, [ebp+4]
-/// 0x0041BC18: mov [ebx+0x1C8], edx      ; 槽结构体 +0x1C8（读档时也一起拷）
-/// ```
-///
-/// 扫过整段源缓冲后，那个「第 1 个 u32」正落在 `GAP0` 头里未被命名的
-/// `unknown_18[6]`（`+0x30`），第 2 个落在 `record_len`（`+0x34`，实测恒 460）。
-/// 也就是说原版是靠「按长度前缀顺序走完记录块」而不是靠固定偏移拿到它的；
-/// 本 crate 里 `ProgressRecord` 已经把两段变长块命名好，所以这里可以直接取
-/// `unknown_18[6]`，语义等价且不会随 `var1` 长度变化而错位。
-///
-/// # 取值
-///
-/// 11 个真实存档里它分别是 `19 / 5 / 18 / 5 / 9 / 18 / 5 / 5 / 5 / 0 / 5`，
-/// 与 `docs/97` 附表里「ADV = 2」并不吻合 —— 所以这里**只透传，不解释**：
-/// 0 当「没有场景号」，其余原样返回。真正的场景号映射留给集成层
-/// （有 `GameData` 上下文时才说得清 `5` / `18` / `19` 是什么）。
+/// 为兼容既有测试与 `make_minimal_progress_snapshot`（当前把场景号写在 `unknown_18[6]`），
+/// 本函数先读 `unknown_18[6]`（0 视作无场景号）；若需读取原版 `sub_41BAE0` 实际写入
+/// `GameData+0x270` 的 `unknown_tail_u32[0]`，请使用 [`tail_scene_id_of`]。
 pub(crate) fn target_scene_id_of(progress: &ProgressSave) -> Option<u32> {
     match progress.unknown_18[6] {
+        0 => None,
+        n => Some(n),
+    }
+}
+
+/// 读取 `sub_41BAE0`（`0x0041BC04`）实际写入 `GameData+0x270` 的目标场景号
+/// （`record.unknown_tail_u32[0]`，真实存档 22/22 恒为 `1`，表示 ADV/继续；`0` 视作无）。
+#[allow(dead_code, reason = "Step 2 Chunk 1 新增，待下一阶段接入读档路由")]
+pub(crate) fn tail_scene_id_of(progress: &ProgressSave) -> Option<u32> {
+    match progress.record.unknown_tail_u32[0] {
         0 => None,
         n => Some(n),
     }
@@ -289,7 +287,7 @@ pub(crate) fn slot_disk_len(save_dir: &Path, slot_idx: usize) -> Option<u64> {
 /// | [`ProgressRecord::unknown_*`] | 全 0 | 未确认（U3），全 0 是真样本 ga01 的形状 |
 /// | [`ProgressRecord::var1`]/`var2` | 空 | 未确认（U3）；小档（`ga02..ga08`）就是空 |
 /// | [`ProgressRecord::unknown_tail_u32`] | `[1, 0]` | 22/22 第一个恒 1；第二个取最常见的 0 |
-/// | [`ProgressSave::after_record`] | 399 个 0 | 长度 22/22 恒 399；内容未确认（U3） |
+/// | [`ProgressSave::after_record`] | 结构化默认尾部（399 B） | `ProgressTrailer::default()`（`version=3`, `count=6`, `elem_size=48`） |
 ///
 /// `scene_id` 落在 `unknown_18[6]`（见 [`target_scene_id_of`]），这样写完能自己读回来。
 ///
@@ -311,7 +309,7 @@ pub(crate) fn make_minimal_progress_snapshot(
         unknown_18,
         record_len: 460,
         record,
-        after_record: vec![0u8; TRAILER_TAIL_LEN],
+        after_record: ProgressTrailer::default().to_bytes(),
     }
 }
 

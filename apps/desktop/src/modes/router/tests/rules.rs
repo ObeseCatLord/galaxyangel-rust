@@ -17,6 +17,33 @@ fn rule_for_the_nine_confirmed_scenes() {
     let config = rule_for(SceneRequest::plain(SceneKind::Config)).unwrap();
     assert_eq!((config.section, config.key), ("TEX32", "CONFIG"));
 
+    let config_v = rule_for(SceneRequest::config(
+        crate::modes::title::config::Restrictions {
+            voice: true,
+            restricted_items: false,
+        },
+    ))
+    .unwrap();
+    assert_eq!((config_v.section, config_v.key), ("TEX32", "DISABLE_V"));
+
+    let config_a = rule_for(SceneRequest::config(
+        crate::modes::title::config::Restrictions {
+            voice: false,
+            restricted_items: true,
+        },
+    ))
+    .unwrap();
+    assert_eq!((config_a.section, config_a.key), ("TEX32", "DISABLE_A"));
+
+    let config_av = rule_for(SceneRequest::config(
+        crate::modes::title::config::Restrictions {
+            voice: true,
+            restricted_items: true,
+        },
+    ))
+    .unwrap();
+    assert_eq!((config_av.section, config_av.key), ("TEX32", "DISABLE_AV"));
+
     let go = rule_for(SceneRequest::plain(SceneKind::GameOver)).unwrap();
     // GAMEOVER 直接写在 ga_base 的 TEX32 段里，不套子表
     assert_eq!(go.table, None);

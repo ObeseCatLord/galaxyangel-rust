@@ -130,6 +130,12 @@ fn real_saves_parse() {
                     "{} 的记录块之后不是 399 字节",
                     path.display()
                 );
+                let trailer = p
+                    .trailer()
+                    .unwrap_or_else(|| panic!("{} 的尾部应符合 ProgressTrailer 结构", path.display()));
+                assert_eq!(trailer.version, fmt_save::gap0::TRAILER_VERSION);
+                assert_eq!(trailer.records.len(), fmt_save::gap0::TRAILER_DEFAULT_RECORDS);
+                assert_eq!(trailer.to_bytes(), p.after_record);
             }
         }
 

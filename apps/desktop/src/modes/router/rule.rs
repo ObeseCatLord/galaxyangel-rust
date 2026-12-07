@@ -200,13 +200,16 @@ pub(crate) fn rule_for(request: SceneRequest) -> Option<RouteRule> {
             "MENU",
             TemplateArg::None,
         )),
-        SceneKind::Config => Some(RouteRule::in_table(
-            "BASE",
-            "CONFIG",
-            "TEX32",
-            "CONFIG",
-            TemplateArg::None,
-        )),
+        SceneKind::Config => {
+            let key = request.config.unwrap_or_default().key_for();
+            Some(RouteRule::in_table(
+                "BASE",
+                "CONFIG",
+                "TEX32",
+                key,
+                TemplateArg::None,
+            ))
+        }
         SceneKind::Dialog => {
             // 没有变体的 dialog 请求是**数据不完整**，不是「随便给一张」：
             // 6 个变体对应 6 种完全不同的确认语义，猜错就是弹错框。

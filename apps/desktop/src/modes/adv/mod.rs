@@ -120,6 +120,8 @@ mod face;
 mod menu;
 mod place;
 mod portrait;
+mod progress;
+mod settings;
 // `\RatShow` / `\RatClear` / `\RatWait` 的 16 槽叠加层。指令类型要跨模块
 // 给 `adv_driver` 用（那边把 `Action::Other` 解析成强类型排队），所以是
 // `pub(crate)` 而不是 `pub(super)`。
@@ -1030,44 +1032,13 @@ fn exit_target_hint(n: u8) -> &'static str {
         1 => "该去 map（director 5）—— 本移植没有 map 场景",
         2 => "该去 slg（director 2）—— 本移植没有 slg 场景",
         3 => "该去 adv（director 1）—— 代码默认分支，数据里 0 次",
-        4 => "该回标题（director 8）—— 本移植未接标题跳转",
+        4 => "该回标题（director 8）—— 已接线 pdscr03 确认后淡 BGM + 清栈",
         5 => "该播过场后进下一章（director 6 / eyecatch）",
         _ => "超出 1..=5，原版走 default 分支（director 1）",
     }
 }
 
-/// 自动播页翻页等待速度档位（`docs/95` §3.2：`[GameData+0x04]`）。
-///
-/// 原版 `0x00424DC6..0x00424DDE` 映射与 Config 表 `0x004D39F8`：
-/// * `0` → `300 ms`
-/// * `1`（默认）→ `1500 ms`
-/// * `2` → `2500 ms`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[allow(dead_code)]
-enum AutoSpeed {
-    Fast,
-    #[default]
-    Normal,
-    Slow,
-}
-
-impl AutoSpeed {
-    const fn delay_ms(self) -> f32 {
-        match self {
-            Self::Fast => 300.0,
-            Self::Normal => 1500.0,
-            Self::Slow => 2500.0,
-        }
-    }
-
-    const fn label(self) -> &'static str {
-        match self {
-            Self::Fast => "快 (300ms)",
-            Self::Normal => "标准 (1500ms)",
-            Self::Slow => "慢 (2500ms)",
-        }
-    }
-}
+use settings::{AutoSpeed, RuntimeConfig};
 
 /// ADV 场景的运行时状态：UI 布局 + 驱动 + 打字机。
 ///
@@ -1100,6 +1071,12 @@ struct AdvScene {
     auto_mode: bool,
     /// 自动播页等待速度档（默认 `Normal = 1500ms`，见 [`AutoSpeed`]）。
     auto_speed: AutoSpeed,
+    /// 从 `GAS1` / `GameData+0x04..+0x10` 同步的运行期设置。
+    runtime_config: RuntimeConfig,
+    /// 跨 Title ↔ ADV ↔ SAVELOAD 生命周期的完整进度状态（`SaveData`）。
+    save_data: progress::SaveData,
+    /// 暂停菜单确认换场后排队的场景请求（由 `AdvSession::take_scene_request` 消费）。
+    menu_request: Option<crate::modes::router::SceneRequest>,
     /// 自动播页翻页倒计时（毫秒）。`Some(ms)` 表示正在倒计时，`None` 表示未启动或已取消。
     auto_left_ms: Option<f32>,
     /// 上一次滚轮方向（`+1`/`-1`），只用于**节流日志**。
@@ -1637,6 +1614,9 @@ impl AdvScene {
             ui_visible: true,
             auto_mode: false,
             auto_speed: AutoSpeed::Normal,
+            runtime_config: RuntimeConfig::default(),
+            save_data: progress::SaveData::default(),
+            menu_request: None,
             auto_left_ms: None,
             wheel_last_dir: None,
             menu_open: false,
@@ -1712,6 +1692,26 @@ impl AdvScene {
     /// 本来就不该留在已关闭的窗口里（与 `title::SceneState::take_sfx` 同形）。
     fn take_sfx(&mut self) -> Option<crate::audio::sys_sfx::SysSfx> {
         self.sfx.take()
+    }
+
+    fn apply_runtime_config(&mut self, settings: &fmt_save::GasSettings) {
+        let cfg = RuntimeConfig::from_gas(settings);
+        self.auto_speed = cfg.auto_speed;
+        self.runtime_config = cfg;
+    }
+
+    fn take_scene_request(&mut self) -> Option<crate::modes::router::SceneRequest> {
+        let req = self.menu_request.take()?;
+        self.menu.close();
+        self.menu_open = false;
+        Some(req)
+    }
+
+    fn snapshot_progress(&self, now: fmt_save::SaveTime) -> fmt_save::ProgressSave {
+        let chapter = parse_chapter_from_script(self.driver.script_name())
+            .or_else(|| (self.save_data.chapter() != 0).then_some(self.save_data.chapter()));
+        let flg = self.driver.export_save_flags();
+        self.save_data.to_progress_save(now, chapter, flg)
     }
 
     /// 当前帧应显示的 A/B/C 按钮组（渲染、点击、热点共用同一判据）。
@@ -2044,9 +2044,17 @@ impl AdvScene {
                 // 我们这边 ADV 状态一直在，把 `pending_page` 稳住即可
                 // （菜单期间打字机被 `tick` 停掉了，见 `AdvScene::tick`）。
                 menu::MenuEvent::Close => println!("  [菜单] 已关闭，回 ADV"),
-                // 其余选项原版会切场景；本移植还没有那些场景，
-                // `Menu::confirm` 已经打印了原因，画面不变。
-                menu::MenuEvent::Chosen(_) | menu::MenuEvent::Ignored => {}
+                menu::MenuEvent::Chosen(action) => {
+                    if let Some(req) = action.scene_request() {
+                        println!(
+                            "  [菜单] 已排队场景请求 {}={}",
+                            req.kind.id(),
+                            req.kind.entry_name()
+                        );
+                        self.menu_request = Some(req);
+                    }
+                }
+                menu::MenuEvent::Ignored => {}
             }
             return;
         }
@@ -4146,6 +4154,15 @@ impl AdvSession {
             initial_adv,
         );
         scene.attach_sfx(sys_sfx);
+        if let Some(ref loaded) = loaded_save {
+            scene.save_data.load_from(&loaded.progress);
+        } else if let Some(ch) = parse_chapter_from_script(scene.driver.script_name()) {
+            scene.save_data.set_chapter(ch);
+        }
+        let gas1_path = crate::modes::title::config::gas1_io::default_settings_path();
+        if let Ok(gas1) = crate::modes::title::config::gas1_io::load_or_default(&gas1_path) {
+            scene.apply_runtime_config(&gas1.settings);
+        }
         Ok(Self(scene))
     }
 
@@ -4176,6 +4193,28 @@ impl AdvSession {
     pub(crate) fn take_sfx(&mut self) -> Option<crate::audio::sys_sfx::SysSfx> {
         self.0.take_sfx()
     }
+
+    pub(crate) fn attach_sfx(&mut self, sfx: Option<crate::audio::sys_sfx::SysSfx>) {
+        self.0.attach_sfx(sfx);
+    }
+
+    pub(crate) fn take_scene_request(&mut self) -> Option<crate::modes::router::SceneRequest> {
+        self.0.take_scene_request()
+    }
+
+    pub(crate) fn apply_runtime_config(&mut self, settings: &fmt_save::GasSettings) {
+        self.0.apply_runtime_config(settings);
+    }
+
+    pub(crate) fn snapshot_progress(&self, now: fmt_save::SaveTime) -> fmt_save::ProgressSave {
+        self.0.snapshot_progress(now)
+    }
+}
+
+fn parse_chapter_from_script(script_name: &str) -> Option<u32> {
+    let prefix = script_name.get(..2)?;
+    let ch: u32 = prefix.parse().ok()?;
+    (1..=10).contains(&ch).then_some(ch)
 }
 
 #[cfg(test)]
@@ -5671,6 +5710,33 @@ mod tests {
         assert_eq!(AutoSpeed::Fast.delay_ms(), 300.0);
         assert_eq!(AutoSpeed::Normal.delay_ms(), 1500.0);
         assert_eq!(AutoSpeed::Slow.delay_ms(), 2500.0);
+    }
+
+    #[test]
+    fn auto_speed_comes_from_unknown_04() {
+        let mut scene = make_scene("IDS0001:{\n@1(\nPage 1\n@@)\n}/");
+        let mut g = fmt_save::GasSettings::default();
+        g.unknown_00[1] = 0;
+        scene.apply_runtime_config(&g);
+        assert_eq!(scene.auto_speed, AutoSpeed::Fast);
+        assert_eq!(scene.runtime_config.auto_speed, AutoSpeed::Fast);
+
+        g.unknown_00[1] = 2;
+        scene.apply_runtime_config(&g);
+        assert_eq!(scene.auto_speed, AutoSpeed::Slow);
+        assert_eq!(scene.runtime_config.auto_speed, AutoSpeed::Slow);
+    }
+
+    #[test]
+    fn snapshot_progress_exports_real_flags_and_chapter() {
+        let mut scene = make_scene("IDS0001:{\n@1(\nPage 1\n@@)\n}/");
+        let mut rec = fmt_save::ProgressRecord::default();
+        rec.flg_set(19);
+        scene.driver.apply_save_flags(&rec);
+        scene.save_data.set_chapter(3);
+        let snap = scene.snapshot_progress(fmt_save::SaveTime::default());
+        assert_eq!(snap.unknown_18[0], 3);
+        assert_eq!(snap.record.flg_set_ids(), vec![19]);
     }
 
     #[test]

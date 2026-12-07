@@ -38,6 +38,7 @@ use rt_rat_scene::RatButtonManager;
 
 use super::mapping::{self, Group, GroupKey, VolumeAction, VolumeRow, BUTTONS, LOCK_RANGE};
 use super::preview::PreviewKind;
+use super::Restrictions;
 
 /// `on_button` 的结果。
 ///
@@ -59,6 +60,11 @@ pub(crate) enum ConfigOutcome {
     ConfirmAndSave(Gas1),
     /// 按钮 `43`：交回**进入前**的设置，调用方把它写回内存即可（**不写盘**）。
     CancelAndRevert(Gas1),
+    /// 按钮当前因 `DISABLE_V` / `DISABLE_A` 被禁用，不能改档。
+    Blocked {
+        button_id: i32,
+        why: &'static str,
+    },
     /// 不归本界面管（`23`、`9`、`999`…），或者这条消息不该有动作。
     Ignored,
 }
@@ -78,24 +84,37 @@ pub(crate) struct ConfigSession {
     original: Gas1,
     /// 当前编辑镜像（按钮 `10..=41` 改它）。
     editing: Gas1,
-    /// 进界面时的默认写盘路径（`None` = 还没定，调用方在 `ConfirmAndSave` 时给）。
+    /// 默认写盘路径（`None` = 还没定，调用方在 `ConfirmAndSave` 时给）。
     ///
     /// 存着只是为了诊断输出能说「会写到哪」；真正的写盘由调用方做，
     /// 因为「会话」不该在测试里偷偷建目录。
     path: Option<PathBuf>,
+    /// 本次会话的能力限制（`DISABLE_V` / `DISABLE_A`）。
+    restrictions: Restrictions,
 }
 
 impl ConfigSession {
-    /// 用进入界面时读到的设置开一个会话。
+    /// 用进入界面时读到的设置开一个无限制会话（标题菜单入口）。
     ///
     /// `original` 与 `editing` 是**两份独立的值**（`Gas1` 是 `Copy`，所以这是
     /// 值语义，不是共享引用）—— 这是「取消能还原」的全部前提。
     pub(crate) fn new(loaded: Gas1) -> Self {
+        Self::new_with(loaded, Restrictions::none())
+    }
+
+    /// 用进入界面时读到的设置与限制标志开一个会话（`DISABLE_V` / `DISABLE_A`）。
+    pub(crate) fn new_with(loaded: Gas1, restrictions: Restrictions) -> Self {
         Self {
             original: loaded,
             editing: loaded,
             path: None,
+            restrictions,
         }
+    }
+
+    /// 本次会话的能力限制。
+    pub(crate) const fn restrictions(&self) -> Restrictions {
+        self.restrictions
     }
 
     /// 带上默认写盘路径（诊断用）。
@@ -133,6 +152,17 @@ impl ConfigSession {
         self.editing != self.original
     }
 
+    /// 判断按钮是否被 `DISABLE_V` / `DISABLE_A` 禁用。
+    fn blocked_reason(&self, button_id: i32) -> Option<&'static str> {
+        if self.restrictions.voice && (30..=35).contains(&button_id) {
+            return Some("DISABLE_V: 语音行已禁用");
+        }
+        if self.restrictions.restricted_items && (20..=22).contains(&button_id) {
+            return Some("DISABLE_A: 游戏内受限项（20..=22）已禁用");
+        }
+        None
+    }
+
     /// 点了一个按钮。
     ///
     /// `button_id` 是 `.rat` 的 `buttonID`（`docs/97` §3.3 的 33 个之一）。
@@ -142,6 +172,9 @@ impl ConfigSession {
         let Some(mapping) = mapping::for_button(button_id) else {
             return ConfigOutcome::Ignored;
         };
+        if let Some(why) = self.blocked_reason(button_id) {
+            return ConfigOutcome::Blocked { button_id, why };
+        }
         match mapping.group {
             Group::ConfirmSave => ConfigOutcome::ConfirmAndSave(self.editing),
             Group::CancelRevert => {
@@ -189,13 +222,18 @@ impl ConfigSession {
             mgr.lock_button(id, false);
         }
         // `sub_40D820`（`0x0040D820`）：静音行启用静音锁并禁用该行 5 档音量按钮（`%sb` 变暗），
-        // 解除静音时恢复该行 5 档音量按钮为可点亮状态。
-        for (row, levels) in [
-            (mapping::VolumeRow::Bgm, 25..=29),
-            (mapping::VolumeRow::Voice, 31..=35),
-            (mapping::VolumeRow::Se, 37..=41),
+        // 解除静音时恢复该行 5 档音量按钮为可点亮状态；
+        // `DISABLE_V` 时整行语音（`30..=35`）禁用；`DISABLE_A` 时受限项（`20..=22`）禁用。
+        mgr.enable_button(30, !self.restrictions.voice);
+        for id in 20..=22 {
+            mgr.enable_button(id, !self.restrictions.restricted_items);
+        }
+        for (row, levels, row_blocked) in [
+            (mapping::VolumeRow::Bgm, 25..=29, false),
+            (mapping::VolumeRow::Voice, 31..=35, self.restrictions.voice),
+            (mapping::VolumeRow::Se, 37..=41, false),
         ] {
-            let enabled = !row.is_muted(&self.editing.settings);
+            let enabled = !row_blocked && !row.is_muted(&self.editing.settings);
             for id in levels {
                 mgr.enable_button(id, enabled);
             }

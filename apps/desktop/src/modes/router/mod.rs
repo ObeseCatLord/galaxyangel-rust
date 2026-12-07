@@ -46,7 +46,7 @@
 //!
 //! * `.rat` 的解析与绘制（[`fmt_rat`] / [`rt_rat_scene`] / [`rt_gfx`]）
 //! * 场景生命周期的切换（谁销毁谁、什么时候销毁）—— 见
-//!   [`crate::modes::title::SceneState::jump_to`]
+//!   [`crate::modes::title::SceneState::apply_pending`]
 //! * 输入映射（在 [`crate::modes::title`]）
 
 // 子模块：一个文件一个职责，见各自文件头的说明。

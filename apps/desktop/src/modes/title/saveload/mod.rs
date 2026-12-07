@@ -72,6 +72,14 @@ pub(crate) use io::{
 pub(crate) use slots::{default_save_dir, slot_file_name, SlotTable, SLOT_COUNT};
 pub(crate) use text_format::render_slots;
 
+impl SlotTable {
+    /// 查找第一个空槽索引（`sub_4152D0`：`0x004152D0`），全满返回 `None`（原版返回 `-1`）。
+    #[allow(dead_code, reason = "Step 2 Chunk 1 新增，待存档自动选槽路径接入")]
+    pub(crate) fn first_free(&self) -> Option<usize> {
+        (0..SLOT_COUNT).find(|&i| self.is_empty(i))
+    }
+}
+
 /// 读档界面的槽位按钮基号（`210` = `0xD2`，`docs/95` §2.2）。
 pub(crate) const LOAD_SLOT_BUTTON_BASE: i32 = 210;
 

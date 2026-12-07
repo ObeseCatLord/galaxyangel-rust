@@ -63,11 +63,26 @@ pub const RECORD_FIXED_LEN: usize = 426;
 /// 记录块定长字段的长度（`+0x000..+0x19A`，410 字节）。
 const RECORD_BODY_LEN: usize = 0x19A;
 
-/// 记录块之后那段**没有解释**的尾部长度。
+/// 记录块之后那段结构化尾部的标准长度（当记录数为 6 时：`111 + 48 * 6 = 399`）。
 ///
-/// 22 个真实进度档**全部**是 399 字节（`docs/52` §七 U3 也记为「剩余 399 字节未解释」）。
-/// 本 crate 把它当不透明字节原样透传；它不是「已知是填充」，只是「已知长度恒为 399」。
+/// 22 个真实进度档**全部**是 399 字节（`111 + 48 * 6`，见 [`ProgressTrailer`]）。
+/// 保留此常量用于长度校验与向后兼容的测试。
 pub const TRAILER_TAIL_LEN: usize = 399;
+
+/// [`ProgressTrailer`] 头部定长部分字节数：`4(version) + 2(word) + 1(byte) + 4(blob_len) + 92(blob) + 4(count) + 4(elem_size) = 111`。
+pub const TRAILER_HEADER_LEN: usize = 111;
+
+/// [`ProgressTrailer`] 版本号（`sub_41BC30`: `*(u32*)q = 3`）。
+pub const TRAILER_VERSION: u32 = 3;
+
+/// [`ProgressTrailer`] 内嵌 blob 长度（`sub_41BC30`: `*(u32*)(q+7) = 92`）。
+pub const TRAILER_BLOB_LEN: usize = 92;
+
+/// [`ProgressTrailer`] 每条记录的字节数（`sub_41BC30`: `*(u32*)(q+107) = 48`）。
+pub const TRAILER_RECORD_SIZE: usize = 48;
+
+/// [`ProgressTrailer`] 默认记录条数（22/22 真实存档均为 6）。
+pub const TRAILER_DEFAULT_RECORDS: usize = 6;
 
 /// 实际出现过的两种载荷长度（`docs/52` §一 1.4，本 crate 全量复核）。
 pub const SMALL_LEN: usize = 881;
@@ -455,6 +470,123 @@ impl Default for ProgressRecord {
     }
 }
 
+/// `GAP0` 记录块之后的结构化尾部（`sub_41BC30` / `sub_415B00`）。
+///
+/// 布局（共 `111 + 48 * records.len()` 字节，当 `records.len() == 6` 时正好 399 字节）：
+///
+/// ```text
+/// +0x00  u32        version    (= 3)
+/// +0x04  u16        word       (SaveData+0x278)
+/// +0x06  u8         byte       (SaveData+0x27A)
+/// +0x07  u32        blob_len   (= 92 = 0x5C)
+/// +0x0B  [u8; 92]   blob       (SaveData+0x27C)
+/// +0x67  u32        count      (= records.len())
+/// +0x6B  u32        elem_size  (= 48)
+/// +0x6F  count*48B  records    (每条 48 字节)
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgressTrailer {
+    /// 尾部版本号（`sub_41BC30` 恒写 `3`）。
+    pub version: u32,
+    /// `SaveData+0x278`（`a2+488`）的 `u16`。
+    pub word: u16,
+    /// `SaveData+0x27A`（`a2+490`）的 `u8`。
+    pub byte: u8,
+    /// `SaveData+0x27C`（`a2+492`）的 92 字节块。
+    pub blob: [u8; TRAILER_BLOB_LEN],
+    /// 变长记录数组，每条 48 字节（22/22 真实存档均为 6 条）。
+    pub records: Vec<[u8; TRAILER_RECORD_SIZE]>,
+}
+
+impl Default for ProgressTrailer {
+    fn default() -> Self {
+        Self {
+            version: TRAILER_VERSION,
+            word: 0,
+            byte: 0,
+            blob: [0; TRAILER_BLOB_LEN],
+            records: vec![[0; TRAILER_RECORD_SIZE]; TRAILER_DEFAULT_RECORDS],
+        }
+    }
+}
+
+impl ProgressTrailer {
+    /// 解析结构化尾部。若字节布局不满足 `version == 3`、`blob_len == 92`、
+    /// `elem_size == 48` 或总长不等于 `111 + 48 * count`，返回 `None`
+    /// （调用方可回退使用不透明的 `after_record`）。
+    pub fn parse(data: &[u8]) -> Option<Self> {
+        if data.len() < TRAILER_HEADER_LEN {
+            return None;
+        }
+        let version = read_u32(data, 0)?;
+        if version != TRAILER_VERSION {
+            return None;
+        }
+        let word = u16::from_le_bytes([data[4], data[5]]);
+        let byte = data[6];
+        let blob_len = read_u32(data, 7)? as usize;
+        if blob_len != TRAILER_BLOB_LEN {
+            return None;
+        }
+        let mut blob = [0u8; TRAILER_BLOB_LEN];
+        blob.copy_from_slice(&data[11..11 + TRAILER_BLOB_LEN]);
+
+        let count = read_u32(data, 103)? as usize;
+        let elem_size = read_u32(data, 107)? as usize;
+        if elem_size != TRAILER_RECORD_SIZE {
+            return None;
+        }
+        let expected_len = count
+            .checked_mul(TRAILER_RECORD_SIZE)
+            .and_then(|n| TRAILER_HEADER_LEN.checked_add(n))?;
+        if data.len() != expected_len {
+            return None;
+        }
+
+        let mut records = Vec::with_capacity(count);
+        for chunk in data[TRAILER_HEADER_LEN..].chunks_exact(TRAILER_RECORD_SIZE) {
+            let mut rec = [0u8; TRAILER_RECORD_SIZE];
+            rec.copy_from_slice(chunk);
+            records.push(rec);
+        }
+
+        Some(Self {
+            version,
+            word,
+            byte,
+            blob,
+            records,
+        })
+    }
+
+    /// 序列化为 `111 + 48 * records.len()` 字节。
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.len());
+        out.extend_from_slice(&self.version.to_le_bytes());
+        out.extend_from_slice(&self.word.to_le_bytes());
+        out.push(self.byte);
+        out.extend_from_slice(&(TRAILER_BLOB_LEN as u32).to_le_bytes());
+        out.extend_from_slice(&self.blob);
+        out.extend_from_slice(&(self.records.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(TRAILER_RECORD_SIZE as u32).to_le_bytes());
+        for rec in &self.records {
+            out.extend_from_slice(rec);
+        }
+        debug_assert_eq!(out.len(), self.len());
+        out
+    }
+
+    /// 序列化后的字节数（`111 + 48 * records.len()`）。
+    pub fn len(&self) -> usize {
+        TRAILER_HEADER_LEN + self.records.len() * TRAILER_RECORD_SIZE
+    }
+
+    /// 恒为 `false`（头部至少 111 字节）。
+    pub fn is_empty(&self) -> bool {
+        false
+    }
+}
+
 /// 一个完整的 `GAP0` 进度存档。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProgressSave {
@@ -563,6 +695,18 @@ impl ProgressSave {
     /// 恒为 `false`（载荷至少有 0x38 字节头）。
     pub fn is_empty(&self) -> bool {
         false
+    }
+
+    /// 尝试把 [`Self::after_record`] 解成结构化尾部 [`ProgressTrailer`]。
+    ///
+    /// 真实存档（22/22）均满足结构化格式；若遇到全零占位或未知扩展尾部则返回 `None`。
+    pub fn trailer(&self) -> Option<ProgressTrailer> {
+        ProgressTrailer::parse(&self.after_record)
+    }
+
+    /// 用结构化尾部覆盖 [`Self::after_record`]。
+    pub fn set_trailer(&mut self, trailer: &ProgressTrailer) {
+        self.after_record = trailer.to_bytes();
     }
 }
 
@@ -848,5 +992,42 @@ mod tests {
         assert_eq!(back, s);
         assert_eq!(back.record.var1.len(), 61_124);
         assert_eq!(back.record.var2.len(), 380);
+    }
+
+    #[test]
+    fn ga02_trailer_decodes_as_structured_progress_trailer() {
+        let s = ProgressSave::parse(&ga02_payload()).unwrap();
+        let t = s
+            .trailer()
+            .expect("真实存档 ga02 的 399 字节尾部必须符合 ProgressTrailer 结构");
+        assert_eq!(t.version, TRAILER_VERSION);
+        assert_eq!(t.records.len(), TRAILER_DEFAULT_RECORDS);
+        assert_eq!(t.len(), TRAILER_TAIL_LEN);
+        assert_eq!(t.to_bytes(), s.after_record);
+    }
+
+    #[test]
+    fn progress_trailer_roundtrips_and_falls_back_on_zeros() {
+        let zeroed = ProgressSave {
+            time: SaveTime::default(),
+            block1_len: 28,
+            unknown_18: [0; 7],
+            record_len: 460,
+            record: ProgressRecord::default(),
+            after_record: vec![0; TRAILER_TAIL_LEN],
+        };
+        assert!(zeroed.trailer().is_none(), "全零占位尾部应回退为 None");
+
+        let mut custom = ProgressTrailer::default();
+        custom.word = 0x1234;
+        custom.byte = 0x56;
+        custom.blob[0] = 0xAA;
+        custom.blob[TRAILER_BLOB_LEN - 1] = 0xBB;
+        custom.records.push([0xCC; TRAILER_RECORD_SIZE]);
+        assert_eq!(custom.len(), TRAILER_HEADER_LEN + 7 * TRAILER_RECORD_SIZE);
+
+        let bytes = custom.to_bytes();
+        let parsed = ProgressTrailer::parse(&bytes).expect("自定义记录数应可解析");
+        assert_eq!(parsed, custom);
     }
 }

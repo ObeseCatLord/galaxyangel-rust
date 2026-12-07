@@ -25,6 +25,28 @@ use super::anim::{initial_tick, rest_tick_for};
 use super::config::gas1_io;
 use super::config::preview::ConfigPreviewAudio;
 use super::config::state::{ConfigOutcome, ConfigSession};
+use super::config::Restrictions;
+
+/// 进入 `CONFIG` 的来源：标题菜单 vs 游戏内（`ADV`）。
+///
+/// 游戏内打开 `CONFIG` 时启用 `DISABLE_A`（禁用 `20..=22` 受限项）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum ConfigOrigin {
+    #[default]
+    Title,
+    InGame,
+}
+
+/// 游戏内叠层（`SaveLoad` / `Config` / `Dialog(GoTitle)`）退出后的目标。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OverlayExit {
+    /// 返回挂起中的父场景（`ADV`）。
+    BackToParent,
+    /// `GoTitle` 确认：丢弃 `ADV` 会话并回到标题画面（`ptscr00.rat`）。
+    ToTitle,
+    /// 退出窗口。
+    Quit,
+}
 use super::label::label_for;
 use super::load::{load_scene, LoadedScene};
 use super::report::JumpReport;
@@ -166,12 +188,16 @@ pub(super) struct SceneState {
     /// 「当前不在设置界面」与「会话里恰好是默认值」必须能分辨，
     /// 否则任何一个误触按钮都可能在标题菜单上改 `GAS1`。
     config: Option<ConfigSession>,
+    /// 进入 `CONFIG` 的来源（标题菜单 vs 游戏内），决定是否启用 `DISABLE_A`。
+    config_origin: ConfigOrigin,
     /// `GAS1` 设置档的读写路径（默认 [`gas1_io::default_settings_path`]；测试注入临时目录）。
     settings_path: Option<PathBuf>,
     /// 三路试听（BGM / VOICE / SE）。`CONFIG` 界面 Drop 时自动停播。
     config_preview: Option<ConfigPreviewAudio>,
     /// `CONFIG` 点 42（确定）后待写盘的设置（等退场动画播完再落盘，对应原版 `18501` + `IsShow==0`）。
     pending_config_save: Option<(PathBuf, fmt_save::Gas1)>,
+    /// `CONFIG` 点 43 / Esc（取消）后待还原的设置（等退场动画播完再 `apply_gas_settings`）。
+    pending_config_revert: Option<fmt_save::Gas1>,
     /// 是否已经把启动时的 `GAS1` 音量/静音配置灌入 `crate::audio`。
     runtime_audio_initialized: bool,
 
@@ -208,6 +234,12 @@ pub(super) struct SceneState {
     slot_glyphs: usize,
     /// 读档成功、待宿主消费的数据包（`main.rs` 看到它就切 ADV）。
     loaded_save: Option<saveload::LoadedSaveGame>,
+    /// 从游戏内 `ADV` 打开 `SAVELOAD` 时暂存的实时进度快照（写入存档槽时使用）。
+    pending_save_snapshot: Option<Box<fmt_save::ProgressSave>>,
+    /// 当前 `SceneState` 是否作为游戏内 `ADV` 的叠层运行（影响退出/取消/回标题语义）。
+    overlay_mode: bool,
+    /// 游戏内叠层退出时的明确去向（`ToTitle` / `Quit`；`None` 时按 `BackToParent`）。
+    overlay_exit_kind: Option<OverlayExit>,
     /// 模态确认弹窗（`pdscrNN.rat`）待加载名（叠在当前父场景之上，不替换 `self.scene`）。
     pending_modal: Option<String>,
     /// 叠在当前父场景之上的实时模态确认弹窗（独立 `CGRatObj` 时间轴与按钮）。
@@ -577,9 +609,11 @@ impl SceneState {
             new_game_requested: false,
             pending_dialog: None,
             config: None,
+            config_origin: ConfigOrigin::Title,
             settings_path: None,
             config_preview: None,
             pending_config_save: None,
+            pending_config_revert: None,
             runtime_audio_initialized: false,
             album: None,
             album_bar: None,
@@ -591,6 +625,9 @@ impl SceneState {
             slot_glyphs: 0,
             gpu_prepared: false,
             loaded_save: None,
+            pending_save_snapshot: None,
+            overlay_mode: false,
+            overlay_exit_kind: None,
             pending_modal: None,
             modal: None,
             modal_resolution: None,
@@ -701,7 +738,15 @@ impl SceneState {
                 crate::audio::apply_gas_settings(&gas1.settings);
                 self.runtime_audio_initialized = true;
             }
-            let session = ConfigSession::new(gas1.clone()).with_path(path.clone());
+            let mut preview = self.open_preview_audio();
+            let voice_unavailable = !self.audio_silent && !preview.is_available();
+            let restrictions = Restrictions {
+                voice: super::config::scene_disables_voice(&self.scene.name) || voice_unavailable,
+                restricted_items: super::config::scene_disables_restricted(&self.scene.name)
+                    || self.config_origin == ConfigOrigin::InGame,
+            };
+            let session =
+                ConfigSession::new_with(gas1.clone(), restrictions).with_path(path.clone());
             // 立刻把当前选中档位的按钮刷成 `%sl`（`docs/97` §3.3）。
             //
             // 不做这一步的后果：玩家一进设置界面看到所有档位都是常态贴图，
@@ -716,7 +761,7 @@ impl SceneState {
                 .iter()
                 .any(|r| r.eq_ignore_ascii_case(&self.scene.name));
             println!(
-                "  [CONFIG] 设置档 {}（{} 个按钮锁定在 %sl；场景{}是 config.tbl 登记的四张变体之一）",
+                "  [CONFIG] 设置档 {}（{} 个按钮锁定在 %sl；场景{}是 config.tbl 登记的四张变体之一；限制={restrictions:?}）",
                 path.display(),
                 session.locked_button_ids().len(),
                 if known { "" } else { "不" }
@@ -738,14 +783,19 @@ impl SceneState {
                     group.len()
                 );
             }
-            if let Some(audio) = self.config_preview.as_ref() {
-                println!(
-                    "  [CONFIG] 试听容器可用 = {}（不可用时所有试听都是空操作）",
-                    audio.is_available()
-                );
-            }
-            let mut preview = self.open_preview_audio();
-            if !mapping::VolumeRow::Bgm.is_muted(&session.editing().settings) {
+            println!(
+                "  [CONFIG] 试听容器可用 = {}（不可用时所有试听都是空操作）",
+                preview.is_available()
+            );
+            if !restrictions.voice
+                && !mapping::VolumeRow::Bgm.is_muted(&session.editing().settings)
+            {
+                preview.play(super::config::preview::PreviewKind::Bgm {
+                    gain: mapping::VolumeRow::Bgm.volume(&session.editing().settings),
+                });
+            } else if restrictions.voice
+                && !mapping::VolumeRow::Bgm.is_muted(&session.editing().settings)
+            {
                 preview.play(super::config::preview::PreviewKind::Bgm {
                     gain: mapping::VolumeRow::Bgm.volume(&session.editing().settings),
                 });
@@ -2201,14 +2251,15 @@ impl SceneState {
                 if let super::config::state::ConfigOutcome::CancelAndRevert(gas1) =
                     session.on_button(43)
                 {
-                    if !self.audio_silent {
-                        crate::audio::apply_gas_settings(&gas1.settings);
-                    }
+                    self.pending_config_revert = Some(gas1);
                 }
             }
             self.pending_config_save = None;
             let parent = self.history.last().cloned();
             self.close_config();
+            if !(self.play_anims && self.fade_out_target > self.rest_tick) || self.exit_requested {
+                self.flush_pending_config_revert();
+            }
             return parent;
         }
 
@@ -2413,7 +2464,11 @@ impl SceneState {
             DialogResolution::Cancelled { return_scene } => {
                 println!("             → 取消，返回 {return_scene}");
                 self.pending_dialog = None;
-                self.leave_via_history_or(return_scene);
+                if self.overlay_mode && self.history.is_empty() {
+                    self.request_exit_with_fade();
+                } else {
+                    self.leave_via_history_or(return_scene);
+                }
             }
             DialogResolution::Confirmed(action) => {
                 self.pending_dialog = None;
@@ -2427,11 +2482,23 @@ impl SceneState {
         match action {
             DialogAction::ExitGame => {
                 println!("             → 播退场后结束进程（SetEffect(2)）");
+                if self.overlay_mode {
+                    self.overlay_exit_kind = Some(OverlayExit::Quit);
+                }
                 self.request_exit_with_fade();
             }
             DialogAction::ReturnToTitle => {
-                println!("             → 回标题画面 {DEFAULT_TITLE_SCENE}");
-                self.leave_via_history_or(DEFAULT_TITLE_SCENE.to_owned());
+                println!("             → 淡出音频 (100ms) 并清栈回标题画面 {DEFAULT_TITLE_SCENE}");
+                if !self.audio_silent {
+                    crate::audio::fade_out_all_ms(crate::audio::STOP_FADE_OUT_MS);
+                }
+                self.clear_scene_stack();
+                if self.overlay_mode {
+                    self.overlay_exit_kind = Some(OverlayExit::ToTitle);
+                    self.request_exit_with_fade();
+                } else {
+                    self.pending = Some(PendingJump::Replace(DEFAULT_TITLE_SCENE.to_owned()));
+                }
             }
             DialogAction::LoadSlot { slot } => {
                 let dir = self.save_directory();
@@ -2465,17 +2532,16 @@ impl SceneState {
             }
             DialogAction::SaveSlot { slot, overwrite } => {
                 let dir = self.save_directory();
-                // 写盘内容 = 「此刻的一份进度快照」。
-                //
-                // 标题模式里没有 `GameData`，所以快照只有「时间 + 场景号(ADV=2)」
-                // 这几项能确定；`flg` / `var1` / `var2` 是未确认字段，
-                // 按 `make_minimal_progress_snapshot` 的文档取「真实样本的常见值」。
-                // 在这里编造章节号 / 变量会把「未查清」伪装成「已实现」。
-                let snapshot = saveload::make_minimal_progress_snapshot(
-                    saveload::now_as_save_time(),
-                    SAVE_SCENE_ID_ADV,
-                    &[],
-                );
+                let now = saveload::now_as_save_time();
+                let snapshot = if let Some(saved) = self.pending_save_snapshot.as_deref() {
+                    let mut snap = saved.clone();
+                    snap.time = now;
+                    snap
+                } else {
+                    // 标题模式里没有 `GameData`，所以快照只有「时间 + 场景号(ADV=2)」
+                    // 这几项能确定；`flg` / `var1` / `var2` 取最小占位。
+                    saveload::make_minimal_progress_snapshot(now, SAVE_SCENE_ID_ADV, &[])
+                };
                 match saveload::write_slot(&dir, slot, &snapshot) {
                     Ok(path) => {
                         println!(
@@ -2609,6 +2675,7 @@ impl SceneState {
                     crate::audio::apply_gas_settings(&gas1.settings);
                 }
                 let path = session.path().cloned().unwrap_or_else(|| self.settings_file());
+                self.pending_config_revert = None;
                 self.pending_config_save = Some((path, gas1));
                 self.close_config();
                 if !(self.play_anims && self.fade_out_target > self.rest_tick) || self.exit_requested
@@ -2618,20 +2685,46 @@ impl SceneState {
             }
             ConfigOutcome::CancelAndRevert(gas1) => {
                 println!(
-                    "  [CONFIG] 取消：不写盘，恢复进入前的设置（音量 A/B/C = {}/{}/{}）",
+                    "  [CONFIG] 取消：不写盘，退场后恢复进入前的设置（音量 A/B/C = {}/{}/{}）",
                     gas1.settings.volume_a, gas1.settings.volume_b, gas1.settings.volume_c
                 );
-                if !self.audio_silent {
-                    crate::audio::apply_gas_settings(&gas1.settings);
-                }
                 self.pending_config_save = None;
+                self.pending_config_revert = Some(gas1);
                 // 与原版一致：不写盘直接退场，保留当前画面按钮态播完 fade_out，不在退出前视觉回跳。
                 self.close_config();
+                if !(self.play_anims && self.fade_out_target > self.rest_tick) || self.exit_requested
+                {
+                    self.flush_pending_config_revert();
+                }
+            }
+            ConfigOutcome::Blocked { button_id, why } => {
+                println!("  [CONFIG] 按钮 {button_id} 已禁用（{why}），忽略");
+                self.config = Some(session);
             }
             ConfigOutcome::Ignored => {
                 println!("  [CONFIG] 按钮 {button_id} 不归设置界面管（原版是空返回），忽略");
                 self.config = Some(session);
             }
+        }
+    }
+
+    /// 退场动画播完后把取消前备份的 `GAS1` 还原到运行期音频。
+    fn flush_pending_config_revert(&mut self) {
+        let Some(gas1) = self.pending_config_revert.take() else {
+            return;
+        };
+        if !self.audio_silent {
+            crate::audio::apply_gas_settings(&gas1.settings);
+        }
+    }
+
+    /// 清空返回栈与挂起模态弹窗（`GoTitle` 回标题时的 `[app+0x31C] = (8,1,1,1)` 清栈语义）。
+    fn clear_scene_stack(&mut self) {
+        self.history.clear();
+        self.pending_modal = None;
+        self.modal_resolution = None;
+        if let Some(closed) = self.modal.take() {
+            closed.collect_all_texture_ids(&mut self.stale_textures);
         }
     }
 
@@ -2984,6 +3077,40 @@ impl SceneState {
         std::mem::take(&mut self.exit_requested)
     }
 
+    /// 游戏内叠层（`SAVELOAD` / `CONFIG` / `DIALOG`）是否已请求退出，并返回目标去向。
+    pub(super) fn take_overlay_exit(&mut self) -> Option<OverlayExit> {
+        if self.take_exit_request() {
+            Some(self.overlay_exit_kind.take().unwrap_or(OverlayExit::BackToParent))
+        } else {
+            None
+        }
+    }
+
+    /// 标记当前 `SceneState` 是否作为游戏内叠层运行。
+    pub(super) fn set_overlay_mode(&mut self, overlay: bool) {
+        self.overlay_mode = overlay;
+    }
+
+    /// 注入来自 `ADV` 的实时进度快照，供游戏内 `SAVELOAD` 写盘。
+    pub(super) fn set_save_snapshot(&mut self, snapshot: fmt_save::ProgressSave) {
+        self.pending_save_snapshot = Some(Box::new(snapshot));
+    }
+
+    /// 直接设置当前独立弹窗场景（如 `pdscr03.rat`）的 `PendingDialog`，不额外叠模态。
+    pub(super) fn set_pending_dialog(
+        &mut self,
+        kind: DialogKind,
+        action: DialogAction,
+        return_scene: impl Into<String>,
+    ) {
+        self.pending_dialog = Some(PendingDialog::new(kind, action, return_scene));
+    }
+
+    /// 标记 `CONFIG` 的打开来源（标题菜单 vs 游戏内）。
+    pub(super) fn set_config_origin(&mut self, origin: ConfigOrigin) {
+        self.config_origin = origin;
+    }
+
     pub(super) fn is_fading_out_to_exit(&self) -> bool {
         self.pending_exit
     }
@@ -3068,6 +3195,7 @@ impl SceneState {
             }
             self.pending_exit = false;
             self.flush_pending_config_save();
+            self.flush_pending_config_revert();
             self.exit_requested = true;
             let mut ids = Vec::new();
             self.collect_all_texture_ids(&mut ids);
@@ -3096,6 +3224,7 @@ impl SceneState {
             return false;
         };
         self.flush_pending_config_save();
+        self.flush_pending_config_revert();
         self.fading_out = false;
         let (entry, kind) = match jump {
             PendingJump::Push(e) => (e, JumpKind::Push),
@@ -3164,8 +3293,10 @@ impl SceneState {
         // 而测试注入的路径 / 静默开关必须跨换场保留。
         next.pending_dialog = self.pending_dialog.take();
         next.config = self.config.take();
+        next.config_origin = self.config_origin;
         next.config_preview = self.config_preview.take();
         next.pending_config_save = self.pending_config_save.take();
+        next.pending_config_revert = self.pending_config_revert.take();
         next.runtime_audio_initialized = self.runtime_audio_initialized;
         next.settings_path = self.settings_path.take();
         next.album = self.album.take();
@@ -3176,6 +3307,9 @@ impl SceneState {
         next.save_dir = self.save_dir.take();
         next.slot_text = self.slot_text.take();
         next.loaded_save = self.loaded_save.take();
+        next.pending_save_snapshot = self.pending_save_snapshot.take();
+        next.overlay_mode = self.overlay_mode;
+        next.overlay_exit_kind = self.overlay_exit_kind;
         next.audio_silent = self.audio_silent;
         next.stale_textures = std::mem::take(&mut self.stale_textures);
         next.cached_assets = self.cached_assets.take();
@@ -3591,6 +3725,22 @@ impl SceneState {
     /// 没有容器意味着**不会真的起播放线程**，但 `counts()` 里的 `requested`
     /// 会如实累加 —— 于是「哪个事件应该播哪个音效」可以被精确断言，
     /// 而不需要声卡、也不会在 CI 上真的发出声音。
+    pub(super) fn pending_config_revert_for_test(&self) -> Option<&fmt_save::Gas1> {
+        self.pending_config_revert.as_ref()
+    }
+
+    pub(super) fn flush_pending_config_revert_for_test(&mut self) {
+        self.flush_pending_config_revert();
+    }
+
+    pub(super) fn history_len_for_test(&self) -> usize {
+        self.history.len()
+    }
+
+    pub(super) fn has_pending_modal_for_test(&self) -> bool {
+        self.pending_modal.is_some()
+    }
+
     pub(super) fn attach_silent_sfx_for_test(&mut self) {
         self.sfx = Some(SysSfx::open_with(Err("测试用：没有容器".to_owned())));
     }
