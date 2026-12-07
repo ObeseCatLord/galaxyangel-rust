@@ -515,7 +515,7 @@ pub const BEHAVIORS: &[Behavior] = &[
     // 三、ADV 模式（`apps/desktop/src/modes/adv/mod.rs`）
     // =====================================================================
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:2091",
+        location: "apps/desktop/src/modes/adv/mod.rs:2131",
         what: "ADV：左键 Click → 先过 `handle_button_click` 按钮命中测试，未命中再推进一页",
         evidence: Evidence::MachineCode {
             doc: "92-CGMan按钮系统逆向.md",
@@ -524,7 +524,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:2097",
+        location: "apps/desktop/src/modes/adv/mod.rs:2137",
         what: "ADV：Confirm → 跳过打字机或推进一页",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
@@ -533,7 +533,25 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:2101",
+        location: "apps/desktop/src/modes/adv/mod.rs:2063",
+        what: "ADV：SkipHeld(false)（外层提前同步释放 `skip_held`，确保菜单/选项打开期间松开 Ctrl 不会卡住快进）",
+        evidence: Evidence::MachineCode {
+            doc: "31-输入映射.md",
+            line: 69,
+            addr: "0x424970",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/adv/mod.rs:2142",
+        what: "ADV：SkipHeld(held) → 按住 Ctrl 无条件解除 `\\Wait` 与阻塞性过渡并每帧推进一屏",
+        evidence: Evidence::MachineCode {
+            doc: "31-输入映射.md",
+            line: 63,
+            addr: "0x41F5E0",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/adv/mod.rs:2164",
         what: "ADV：ToggleAuto → 翻转 `auto_mode` 并重置自动播页计时器",
         evidence: Evidence::MachineCode {
             doc: "95-菜单动画与存取档按钮逆向.md",
@@ -542,7 +560,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:2321",
+        location: "apps/desktop/src/modes/adv/mod.rs:2376",
         what: "ADV：UI 隐藏（`!ui_visible`）时按 `A` 不改写 `auto_mode`（`sub_426540` 守卫）",
         evidence: Evidence::MachineCode {
             doc: "95-菜单动画与存取档按钮逆向.md",
@@ -551,7 +569,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:1977",
+        location: "apps/desktop/src/modes/adv/mod.rs:1980",
         what: "ADV：开启 `auto_mode` 且打字完成、UI 可见、无菜单/选项/过渡/停顿且语音播完后，按 `AutoSpeed`（300/1500/2500 ms）自动翻页",
         evidence: Evidence::MachineCode {
             doc: "95-菜单动画与存取档按钮逆向.md",
@@ -560,7 +578,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:2105",
+        location: "apps/desktop/src/modes/adv/mod.rs:2168",
         what: "ADV：ToggleUi → 翻转 `ui_visible`（同步隐藏/恢复文本框与 A/B/C 按钮栏，对应 `[adv+0xF148]` / `sub_42B010`）",
         evidence: Evidence::MachineCode {
             doc: "93-BC组按钮显示条件逆向.md",
@@ -569,14 +587,14 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:1923",
+        location: "apps/desktop/src/modes/adv/mod.rs:1951",
         what: "ADV：`transition_pending` 期间继续逐帧（过渡刚排队、`fade_running()` 还是 false 的那一帧）",
         evidence: Evidence::Unverified {
             reason: "原版没有「逐帧开关」这个概念：帧循环是 SDK 内部固定帧率的独立驱动（docs/39 §3.2 那 45 个 CD3DFrame 回调），不需要谁来「打开」。`transition_pending` 是移植侧为了在需求驱动的事件循环里不漏帧而引入的判据，属于 docs/01 §3.0 事故 7 的同一形状（「状态存在」≠「过程进行中」），没有也不可能有原版机器码。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:1934",
+        location: "apps/desktop/src/modes/adv/mod.rs:1962",
         what: "ADV：`\\Wait(t)` 停等期间脚本暂停 —— 用 `tick` 的 dt 累减 `wait_left`（原版是 `GetTickCount()+秒×1000` 的截止时刻）",
         // 证据支持的是「停顿按**毫秒时长**计时」，不是「必须用 dt 累减」。
         // 两者语义等价（都是「到点才继续」），但实现机制不同，见 `what` 里的括注。
@@ -587,7 +605,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:2301",
+        location: "apps/desktop/src/modes/adv/mod.rs:2356",
         what: "ADV：`\\Wait(t)` 停等期间**不吃回车**（玩家按键不跳过停顿）",
         // 这是**移植侧取舍**，不是复刻。原版只证明了 Ctrl 能加速（docs/64:674
         // 「完全不设截止时刻，直接返回 2 → 状态码 0 → 本帧照常推进」），
@@ -597,7 +615,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:2629",
+        location: "apps/desktop/src/modes/adv/mod.rs:2696",
         what: "ADV：驱动层报 `Advance::Wait{ms}` → 置 `wait_left` 后**直接 return**，不设 `pending_page`（画面停在这一屏）",
         // 引的是 `docs/04` 的指令总表那一行（`\\Wait` / `\\wait` 共 644 + 140 次，
         // 语义「等待」）—— 它证明的是**这条指令就是停顿**。
@@ -613,35 +631,35 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:2541",
+        location: "apps/desktop/src/modes/adv/mod.rs:2601",
         what: "ADV：`busy()` 决定「下一轮还要不要逐帧」—— 任一时间驱动状态（含 `auto_busy()` 与 `shot_pending`）在跑就得继续",
         evidence: Evidence::Unverified {
             reason: "`busy()` 是移植侧**发明**的判据函数，原版没有对应物：原版帧循环恒跑，不存在「这一帧该不该醒」的问题。它只在「事件循环可以从 Poll 改成 Wait」这个前提成立时才有意义，而那个前提本身就是性能改动的产物。函数文档自己承认这是一份手写 OR 清单、「加第 7 个时间驱动状态时又是一次会不会卡死的赌博」，而这份清单没有任何原版行为可以验证。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:1667",
+        location: "apps/desktop/src/modes/adv/mod.rs:1819",
         what: "ADV：`GA_SHOT_DIR` 截图请求后 `shot_pending` 保活至少 1 帧等待 `flush_shot` 落盘",
         evidence: Evidence::Unverified {
             reason: "GA_SHOT_DIR 是移植侧用于 GPU 帧缓冲读回验收的诊断能力，原版 Direct3D 帧循环恒速运行，不存在按需唤醒保活 1 帧落盘的概念；未设置 GA_SHOT_DIR 时该标志恒为 false。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:793",
+        location: "apps/desktop/src/modes/adv/mod.rs:799",
         what: "ADV：每帧末尾（截图钩子之后）`anim.set(scene.busy())` —— 静止画面关掉逐帧重绘（`rt_gfx::AnimateHandle`）",
         evidence: Evidence::Unverified {
             reason: "原版帧循环是 SDK 内部固定帧率独立运行的（docs/39 §3.2 的 45 个 CD3DFrame 回调），不存在「关掉逐帧」这个开关。`docs/70` 能证明的只是「按键分派只在有消息时走到 `0x4239CF`」，并没有把帧循环本身改成事件驱动 —— 两者不是一个东西，不能拿来给这条当证据。这是纯移植侧的性能机制。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:2023",
+        location: "apps/desktop/src/modes/adv/mod.rs:2060",
         what: "ADV：PointerMove（外层提前更新 `mouse_pos`，确保菜单开着时自绘指针不冻结）",
         evidence: Evidence::Unverified {
             reason: "原版菜单态会销毁 ADV 场景并切入独立菜单场景，各自驱动光标；本移植把菜单盖在 AdvScene 上一层，必须在 menu.handle 消费事件前先记录 mouse_pos 防止自绘指针冻结，属于移植侧窗口适配。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:2155",
+        location: "apps/desktop/src/modes/adv/mod.rs:2218",
         what: "ADV：PointerMove → 只更新指针位置；悬停换图已冻结（`hover` 恒 false）",
         // `docs/63` §4.8 把这条钉死了：原版 ADV 里指针恒为普通态。
         evidence: Evidence::MachineCode {
@@ -651,7 +669,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:2193",
+        location: "apps/desktop/src/modes/adv/mod.rs:2256",
         what: "ADV：Cancel → 进入 `handle_cancel` 四级级联",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
@@ -660,21 +678,21 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:2207",
+        location: "apps/desktop/src/modes/adv/mod.rs:2270",
         what: "ADV：Wheel → 仅按方向节流打印「无 backlog / 未实现」（不推进台词）",
         evidence: Evidence::Unverified {
             reason: "原版 ADV 在状态 5/6/8 下滚轮会调用 sub_425BA0 打开或滚动 Backlog（docs/93:247、docs/39:1103 0x004048A0）；本移植尚未实现 Backlog（[adv+0x130]==0x10），此处仅做节流日志提示未实现而不推进台词。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:2216",
+        location: "apps/desktop/src/modes/adv/mod.rs:2279",
         what: "ADV：BacklogPrev / BacklogNext → 仅打印「backlog 未实现」（不推进台词）",
         evidence: Evidence::Unverified {
             reason: "原版 PgUp/PgDn 在 ADV 下进入或翻页 Backlog 场景态（docs/93:260 sub_425BA0、docs/31:149 0x423A4D 与 sub_425A70）；本移植尚未实现 Backlog（[adv+0x130]==0x10），当前显式打印未实现日志。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:2231",
+        location: "apps/desktop/src/modes/adv/mod.rs:2294",
         what: "ADV：Esc ① —— backlog 开着就关掉（**我们 backlog 未实现**，这一级恒不命中）",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
@@ -683,7 +701,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:2240",
+        location: "apps/desktop/src/modes/adv/mod.rs:2303",
         what: "ADV：Esc ② —— UI 关着时先打开 UI，然后 return",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
@@ -692,7 +710,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:2248",
+        location: "apps/desktop/src/modes/adv/mod.rs:2310",
         what: "ADV：Esc ③ —— 自动播页开着时关掉它（并清计时器），然后 return",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
@@ -701,7 +719,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:2274",
+        location: "apps/desktop/src/modes/adv/mod.rs:2338",
         what: "ADV：Esc ④ —— 其余情况置「请求去菜单」，进菜单态",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
@@ -713,7 +731,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         // 锚在**真正执行**的那两行（`menu_open = true` / `request_open()`），
         // 不是锚在解释偏差的注释上：偏差本身正是「这两行**没有**任何前置 if」，
         // 所以锚在这里才是准的。
-        location: "apps/desktop/src/modes/adv/mod.rs:2275",
+        location: "apps/desktop/src/modes/adv/mod.rs:2339",
         what: "ADV：Esc ④ 缺少原版前置条件 `state ∈ {5,6}` 且 `[eax+0x34] == 3`",
         // 已知行为差异，如实登记为「未验证」而不是装作做到了。
         evidence: Evidence::Unverified {
@@ -721,7 +739,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:2435",
+        location: "apps/desktop/src/modes/adv/mod.rs:2495",
         what: "ADV 选项框：Up → 光标上移（到顶回绕到末项）",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
@@ -730,7 +748,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:2444",
+        location: "apps/desktop/src/modes/adv/mod.rs:2504",
         what: "ADV 选项框：Down → 光标下移（到底回绕到首项）",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
@@ -739,7 +757,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:2453",
+        location: "apps/desktop/src/modes/adv/mod.rs:2513",
         what: "ADV 选项框：Confirm → 先落到第一项，再按一次才真正选定",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
@@ -748,7 +766,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:1722",
+        location: "apps/desktop/src/modes/adv/mod.rs:1589",
         what: "ADV：`button_visibility` 按 Story `@1(`→A / `@0(`→B / `ShipWalk`→无 与 `ui_visible` 解析按钮栏显隐",
         evidence: Evidence::MachineCode {
             doc: "93-BC组按钮显示条件逆向.md",
@@ -757,7 +775,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:3623",
+        location: "apps/desktop/src/modes/adv/mod.rs:3706",
         what: "ADV：`push_buttons` 按 `button_visibility` 与 `button_states` 绘制 A/B 组按钮（含悬停 `f` 态）",
         evidence: Evidence::MachineCode {
             doc: "93-BC组按钮显示条件逆向.md",
@@ -766,7 +784,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/adv_driver.rs:1366",
+        location: "apps/desktop/src/adv_driver.rs:1398",
         what: "驱动层：`\\Wait(t)` 且 `ms > 0` → 报出 `Advance::Wait{ms}` 并**立刻返回**，不让脚本越过停顿",
         // 这条曾经是缺陷：`Action::Wait` 落在 `| Action::Other { .. }` 分支里
         // 被 `..` 吃掉，全库 771 次 `\\Wait` 的停顿全部无声消失。
@@ -784,7 +802,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/adv_driver.rs:1561",
+        location: "apps/desktop/src/adv_driver.rs:1617",
         what: "驱动层：跨文件跳转时把每次 `\\>` 的目标按序记进 `jumps`（**观测点**）",
         // ── 为什么这条的证据不指向测试自己 ────────────────────────────
         //
@@ -808,7 +826,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/effects.rs:546",
+        location: "apps/desktop/src/modes/adv/effects.rs:576",
         what: "表现层：`fade_running()` 只在「在淡**且**还没到点」时为真（淡出到点后遮罩仍保留，但不再阻塞脚本）",
         // 这条保护的是一个真实卡死（docs/01 §3.0 事故 7）：
         // 曾经只判「overlay 里有没有 Fade」，而淡出到点后遮罩**故意保留**
@@ -821,7 +839,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:3687",
+        location: "apps/desktop/src/modes/adv/mod.rs:3770",
         what: "ADV：`cursor_hot_rects` 的悬停热区（自绘指针命中范围）",
         evidence: Evidence::Unverified {
             reason: "mod.rs 里这段自己写明「移植侧的推断，不是逆向结论」，其中选项框整块热区更直接写了「依据是手感取舍，不是逆向」。docs/63 §4.8 又证了原版 ADV 指针恒普通态，所以热区做得再准也没有对应的原版表现。",
@@ -1351,7 +1369,7 @@ pub const PAGE_KEY_EDGE_SITES: &[Behavior] = &[
 /// - `↕` (`pabtn02`) 命中拦截已接线，但 Backlog (`[adv+0x130] == 0x10`) 动作尚未实现（诚实标 `Unverified`）。
 pub const ADV_A_GROUP_CLICK_ACTIONS: &[Behavior] = &[
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:2395",
+        location: "apps/desktop/src/modes/adv/mod.rs:2451",
         what: "ADV：A 组 `Auto` 按钮（pabtn03）点击 → 命中后调用 `toggle_auto()` 翻转自动标志并启用/重置 `AutoSpeed` 计时器（与 B 组共用）",
         evidence: Evidence::MachineCode {
             doc: "93-BC组按钮显示条件逆向.md",
@@ -1360,14 +1378,14 @@ pub const ADV_A_GROUP_CLICK_ACTIONS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:2411",
+        location: "apps/desktop/src/modes/adv/mod.rs:2468",
         what: "ADV：A 组 `↕` 按钮（pabtn02）点击 —— 已命中并拦截穿透，但 Backlog 动作**尚未实现**（仅打日志）",
         evidence: Evidence::Unverified {
             reason: "docs/93:242（0x00424EA8）与实机观察已证实原版点 ↕ 调用 sub_425BA0 进入 Backlog（[adv+0x130]==0x10），且 docs/92 §4.3 证明 ADV 按钮走独立控件 PtCanClick；但本移植尚未实现 Backlog 场景态，当前命中后仅打印未实现日志而不穿透推进台词。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:2399",
+        location: "apps/desktop/src/modes/adv/mod.rs:2456",
         what: "ADV：A 组 `✕` 按钮（pabtn01）点击 → 命中后翻转 `ui_visible` 切换 UI 显隐（与空格 / 右键 / B 组同调 `sub_42B010`）",
         evidence: Evidence::MachineCode {
             doc: "93-BC组按钮显示条件逆向.md",
@@ -1390,10 +1408,10 @@ pub const ADV_A_GROUP_CLICK_ACTIONS: &[Behavior] = &[
 /// 所以：**必须显式列出并写清为什么它不是行为**，而且
 /// [`non_behavior_sites_are_real`] 会反向确认每一条都真的还能被扫到（防死条目）。
 pub const NON_BEHAVIOR_SITES: &[(&str, &str)] = &[(
-    "apps/desktop/src/modes/adv/mod.rs:2005",
+    "apps/desktop/src/modes/adv/mod.rs:2042",
     "这是输入诊断日志的**过滤名单**（`if !matches!(event, Confirm | Up | Down | PointerMove { .. })` 才打印），\
      作用是避免按住方向键或高频移动鼠标时刷屏卡顿，不改变任何行为：被列出的事件照常往下面的 match 走。\
-     真正的按键行为在 `mod.rs:1966`（Confirm 推进）、`mod.rs:2024`（PointerMove）与 `mod.rs:2304`/`2313`（选项框方向键 Up/Down），\
+     真正的按键行为在 `mod.rs:2137`（Confirm 推进）、`mod.rs:2218`（PointerMove）与 `mod.rs:2495`/`2504`（选项框方向键 Up/Down），\
      均已单独登记。",
 )];
 
@@ -1460,7 +1478,7 @@ pub const DOC_CONFLICTS: &[DocConflict] = &[DocConflict {
 /// 所以再加一道：**HEAD 变了，台账就必须由人确认一次**。确认的动作就是
 /// 把 `LEDGER_BASELINE_COMMIT` 改成新 commit —— 改动本身出现在 diff 里，
 /// 审阅的人一眼就能看到「哦，他核对过了」。
-pub const LEDGER_BASELINE_COMMIT: &str = "ecb760f";
+pub const LEDGER_BASELINE_COMMIT: &str = "7cc6d9c";
 
 /// 仓库根目录（`apps/desktop` 往上两级）。
 fn repo_root() -> PathBuf {
@@ -2327,6 +2345,17 @@ pub const ACTION_EVIDENCE: &[ActionEvidence] = &[
     ActionEvidence { variant: "GShakeStart", evidence: Evidence::MachineCode { doc: "64-VM指令逐条核实.md", line: 111, addr: "sub_429450" } },
     ActionEvidence { variant: "GShakeOff", evidence: Evidence::MachineCode { doc: "64-VM指令逐条核实.md", line: 112, addr: "sub_4295D0" } },
     ActionEvidence { variant: "Exit", evidence: Evidence::MachineCode { doc: "INDEX-逆向索引.md", line: 28, addr: "\\Exit" } },
+    ActionEvidence { variant: "BMove", evidence: Evidence::MachineCode { doc: "64-VM指令逐条核实.md", line: 253, addr: "sub_41F4C0" } },
+    ActionEvidence { variant: "FontColor", evidence: Evidence::MachineCode { doc: "64-VM指令逐条核实.md", line: 260, addr: "sub_41F650" } },
+    ActionEvidence { variant: "FontSize", evidence: Evidence::MachineCode { doc: "64-VM指令逐条核实.md", line: 261, addr: "sub_41F710" } },
+    ActionEvidence { variant: "SaveLabel", evidence: Evidence::MachineCode { doc: "64-VM指令逐条核实.md", line: 266, addr: "sub_420020" } },
+    ActionEvidence { variant: "ItemWin", evidence: Evidence::MachineCode { doc: "64-VM指令逐条核实.md", line: 271, addr: "sub_41F5A0" } },
+    ActionEvidence { variant: "TimeSet", evidence: Evidence::MachineCode { doc: "64-VM指令逐条核实.md", line: 273, addr: "sub_420700" } },
+    ActionEvidence { variant: "TimeAdd", evidence: Evidence::MachineCode { doc: "64-VM指令逐条核实.md", line: 274, addr: "sub_4207B0" } },
+    ActionEvidence { variant: "ParamWin", evidence: Evidence::MachineCode { doc: "64-VM指令逐条核实.md", line: 276, addr: "sub_428FF0" } },
+    ActionEvidence { variant: "TimeCheck", evidence: Evidence::MachineCode { doc: "64-VM指令逐条核实.md", line: 277, addr: "sub_4208D0" } },
+    ActionEvidence { variant: "Chapter", evidence: Evidence::MachineCode { doc: "64-VM指令逐条核实.md", line: 281, addr: "sub_41F5A0" } },
+    ActionEvidence { variant: "SaveEnable", evidence: Evidence::MachineCode { doc: "64-VM指令逐条核实.md", line: 283, addr: "sub_41F5A0" } },
     ActionEvidence { variant: "Other", evidence: Evidence::MachineCode { doc: "04-脚本与音频规格.md", line: 340, addr: "HideRat" } },
     ActionEvidence { variant: "Unknown", evidence: Evidence::MachineCode { doc: "64-VM指令逐条核实.md", line: 29, addr: "未登録" } },
 
